@@ -11,7 +11,7 @@ use gpui_kit::*;
 use crate::features::updates::status::{
     Words, main_update_target, pi_update_available, status_rows,
 };
-use crate::shared::language;
+use crate::shared::{language, ui};
 
 use super::super::{
     SettingsView,
@@ -43,9 +43,10 @@ pub(super) fn backend_updates_section(
         status.and_then(|status| main_update_target(&status.gentle_shell, snapshot.managed)),
     );
     let pi = status.is_some_and(|status| pi_update_available(status, snapshot.managed));
-    let check = if view.waiting_for_tab() {
+    let check = view.update_check();
+    let check_label = if view.waiting_for_tab() {
         language::text(cx, "settings.updates.waiting_for_tab")
-    } else if view.shell_reports_updates() == Some(true) {
+    } else if check == Some(true) {
         language::text(cx, "settings.updates.checking")
     } else {
         language::text(cx, "settings.updates.check")
@@ -59,20 +60,25 @@ pub(super) fn backend_updates_section(
         language::text(cx, "settings.updates.backend.versions"),
         snapshot.versions.join(" · "),
     ))
+    // The rows below come from the active tab's Shell; one that runs in
+    // another environment has none that speak for this one.
+    .when_some(view.status_elsewhere(cx), |card, note| {
+        card.child(div().pt_2().text_xs().text_color(ui::muted()).child(note))
+    })
     .children(
         status
             .into_iter()
             .flat_map(|status| status_rows(status, snapshot.managed, &words))
             .map(|(label, text)| row(label, text)),
     )
-    .when_some(view.shell_reports_updates(), |card, checking| {
+    .when_some(check, |card, checking| {
         card.child(
             actions().mt_2().child(
                 ActionButton::new("shell-update-check")
                     .small()
                     .secondary()
                     .icon(Icon::new(IconName::RefreshCw))
-                    .label(check)
+                    .label(check_label)
                     .loading(checking)
                     .disabled(checking)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),

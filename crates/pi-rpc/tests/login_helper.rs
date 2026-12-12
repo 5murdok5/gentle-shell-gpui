@@ -341,6 +341,10 @@ fn published_providers_are_registered_and_listed() {
     assert_eq!(nan["name"], "NaN");
     assert_eq!(nan["oauth"], Value::Null);
     assert_eq!(nan["apiKey"], json!({"interactive": true}));
+    // The dialog says where each provider's requests go: the runtime's own
+    // `baseUrl`, untouched, and null when the runtime has none.
+    assert_eq!(nan["baseUrl"], NAN_BASE_URL);
+    assert_eq!(providers[0]["baseUrl"], Value::Null);
     // Nothing was signed in yet, and nothing crossed from the helper to Rust.
     assert_eq!(nan["configured"], false);
     assert_eq!(nan["source"], Value::Null);

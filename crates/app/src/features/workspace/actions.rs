@@ -245,9 +245,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The agent pane's focus handle is its composer; for other pane kinds
-        // this still focuses the active pane.
+        // For other pane kinds this focuses the active pane.
         self.focus_active(window, cx);
+        // An agent hands the keyboard to a waiting question; this asks for
+        // its composer, the pane's own handle.
+        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id))
+            && let Some(session) = &pane.session
+            && session.read(cx).keyboard_target(cx).is_focused(window)
+        {
+            pane.item.focus.focus(window, cx);
+        }
     }
 
     pub(super) fn on_focus_files(

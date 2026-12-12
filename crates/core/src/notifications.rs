@@ -6,6 +6,9 @@
 //!   whose master switch is off: silence).
 //! - A missing event key is silent; `null` is off; `builtin:<id>` plays the
 //!   bundled tone; `file:<absolute path>` plays that file.
+//! - `file:` paths follow the system that owns the file, not the app's: a
+//!   file in a WSL distro's share (`\\wsl.localhost\<distro>\…`), written by
+//!   the terminal there, holds Linux paths even when the app runs on Windows.
 //! - Context high is a fixed product threshold (`CONTEXT_HIGH_PERCENT`, 90 %,
 //!   `>=`).
 //!
@@ -221,6 +224,13 @@ fn valid_sound(value: &Value, windows: bool, marker: bool) -> bool {
     }
 }
 
+/// Whether `file:` paths in `file` are Windows paths: on Windows, unless the
+/// file is in a WSL distro's share, where the terminal that wrote it runs
+/// Linux (issue #1046).
+fn windows_paths(on_windows: bool, file: &std::path::Path) -> bool {
+    on_windows && crate::backend::Backend::for_folder(&file.to_string_lossy()).is_none()
+}
+
 /// `parseNotificationSettingsFile`: the whole file, or `None` when Gentle
 /// Shell would reject it. The preset is never merged in.
 pub fn parse(raw: &str, windows: bool) -> Option<Value> {
@@ -302,8 +312,14 @@ impl Policy {
     }
 
     pub fn from_read(file: PathBuf, read: std::io::Result<String>) -> Self {
+        Self::from_read_on(cfg!(windows), file, read)
+    }
+
+    /// [`Self::from_read`] as an app running on Windows (`on_windows`) or not
+    /// reads it.
+    fn from_read_on(on_windows: bool, file: PathBuf, read: std::io::Result<String>) -> Self {
         let (state, value) = match read {
-            Ok(raw) => match parse(&raw, cfg!(windows)) {
+            Ok(raw) => match parse(&raw, windows_paths(on_windows, &file)) {
                 Some(value) => (FileState::Valid, value),
                 None => (FileState::Invalid, default_file()),
             },
@@ -346,6 +362,20 @@ impl Policy {
     /// The sound for `alert`, `None` when that event is off or missing.
     pub fn sound(&self, alert: Alert) -> Option<&str> {
         self.value["audio"]["events"][alert.event()].as_str()
+    }
+
+    /// [`Self::sound`] as this computer plays it: a `file:` path from a file
+    /// in a WSL distro's share is a path in that distro (`/home/a/s.wav` is
+    /// `\\wsl.localhost\<distro>\home\a\s.wav`, `/mnt/c/s.wav` is `C:\s.wav`).
+    pub fn playable_sound(&self, alert: Alert) -> Option<String> {
+        let sound = self.sound(alert)?;
+        let wsl = crate::backend::Backend::for_folder(&self.file.to_string_lossy());
+        match (sound.strip_prefix("file:"), wsl) {
+            (Some(path), Some(backend)) if path.starts_with('/') => {
+                Some(format!("file:{}", backend.host_path(path)))
+            }
+            _ => Some(sound.to_string()),
+        }
     }
 
     /// What the alert's tone selector shows: off, one bundled tone, or a
@@ -523,6 +553,60 @@ mod tests {
         let odd = Policy::from_store(PathBuf::from("n.json"), FileState::Valid, Some(&odd));
         assert_eq!(odd.state, FileState::Invalid);
         assert!(!odd.enabled());
+    }
+
+    /// A WSL distro's notifications.json holds the Linux paths its terminal
+    /// writes: on Windows it is still valid, keeps its built-in tones, and a
+    /// custom tone plays from the distro's share (issue #1046).
+    #[test]
+    fn a_wsl_file_with_linux_tone_paths_stays_valid_on_windows_and_plays_from_the_distro() {
+        let wsl = std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\ana\.gentle-shell\config\gentle-ai\notifications.json",
+        );
+        let raw = file_with(
+            true,
+            json!({
+                "agent.completed": "builtin:success",
+                "agent.attention": "file:/home/ana/sounds/S.wav",
+                "context.high": "file:/mnt/c/Users/ana/S.wav",
+                "agent.failed": "file:/tmp/beep.wav"
+            }),
+        );
+        let policy = Policy::from_read_on(true, wsl, Ok(raw));
+        assert_eq!(policy.state, FileState::Valid, "valid for the terminal");
+        assert!(policy.enabled(), "sounds stay on");
+        assert_eq!(
+            policy.playable_sound(Alert::TurnEnded).as_deref(),
+            Some("builtin:success")
+        );
+        assert_eq!(
+            policy.playable_sound(Alert::NeedsYou).as_deref(),
+            Some(r"file:\\wsl.localhost\Ubuntu\home\ana\sounds\S.wav")
+        );
+        assert_eq!(
+            policy.playable_sound(Alert::ContextHigh).as_deref(),
+            Some(r"file:C:\Users\ana\S.wav")
+        );
+        // Off WSL nothing changes: a native Windows file still needs Windows
+        // paths, and a native file plays its own path.
+        let linux_tone = file_with(true, json!({"agent.attention": "file:/home/ana/S.wav"}));
+        let on_windows = Policy::from_read_on(
+            true,
+            r"C:\Users\ana\notifications.json".into(),
+            Ok(linux_tone),
+        );
+        assert_eq!(on_windows.state, FileState::Invalid);
+        let native = Policy::from_read(
+            "notifications.json".into(),
+            Ok(file_with(
+                true,
+                json!({"agent.attention": sound_file("a.wav")}),
+            )),
+        );
+        assert_eq!(
+            native.playable_sound(Alert::NeedsYou),
+            Some(sound_file("a.wav"))
+        );
     }
 
     fn file_with(enabled: bool, events: Value) -> String {

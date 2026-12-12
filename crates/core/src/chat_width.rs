@@ -7,6 +7,10 @@ use serde_json::Value;
 /// Key of the app's `settings.json`.
 pub const SETTINGS_KEY: &str = "chatWidth";
 
+/// The Reading column's width (px at 100 %): the widest a conversation row
+/// gets at [`ChatWidth::Reading`].
+pub const READING_WIDTH: f32 = 760.;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ChatWidth {
     /// A centered column of a comfortable reading width.

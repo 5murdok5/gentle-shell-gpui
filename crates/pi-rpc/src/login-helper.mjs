@@ -31,6 +31,7 @@ function providers() {
 			return {
 				id: p.id,
 				name: p.name ?? p.id,
+				baseUrl: p.baseUrl ?? null,
 				configured: Boolean(status.configured),
 				source: status.source ?? null,
 				oauth: p.auth?.oauth

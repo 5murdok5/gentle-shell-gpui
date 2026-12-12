@@ -23,6 +23,10 @@ const SCRIPT: &str = include_str!("login-helper.mjs");
 pub struct ProviderInfo {
     pub id: String,
     pub name: String,
+    /// Where the provider's requests go, as its runtime config says
+    /// (`baseUrl`); `None` when it has none.
+    #[serde(rename = "baseUrl")]
+    pub base_url: Option<String>,
     pub configured: bool,
     pub source: Option<String>,
     pub oauth: Option<OAuthInfo>,

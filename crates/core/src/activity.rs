@@ -296,6 +296,43 @@ pub fn agent_figures(tokens: Option<u64>, cost: Option<f64>, elapsed: Option<&st
     .join(" · ")
 }
 
+/// A helper's activity thread's auto-follow: the desktop app's docked Agents
+/// panel and Agents window keep the view at the thread's end while new
+/// content arrives (a running helper produces it), pause when the user
+/// scrolls up looking through a longer thread, and resume once they return
+/// to the bottom. Stateful between renders only: each render decides again
+/// from [`ThreadFollow::frame`] what the view then sees of the thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadFollow {
+    /// The thread shows again: reach its end once, however the last one was
+    /// left scrolled.
+    fresh: bool,
+}
+
+impl Default for ThreadFollow {
+    /// A thread just opened: reach its end and follow it from there.
+    fn default() -> Self {
+        Self { fresh: true }
+    }
+}
+
+impl ThreadFollow {
+    /// Decide one render of the thread's surface: `at_bottom` — the scroll
+    /// sits at (within a little tolerance of) the end of what the last draw
+    /// laid out, the same read the session's transcript makes. Returns
+    /// whether the caller must pin the scroll to the thread's end this
+    /// render, and the state the next render decides with.
+    ///
+    /// The pin lands as the frame draws, so it fights no scroll of the view
+    /// anyone reads: scrolling back to the end reaches the end of what that
+    /// draw shows, arriving output holds the view there once it was, and a
+    /// read off the end means the user scrolled there — hold that view until
+    /// they read the end again.
+    pub fn frame(&self, at_bottom: bool) -> (bool, Self) {
+        (self.fresh || at_bottom, Self { fresh: false })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +541,26 @@ mod tests {
         assert_eq!(format_cost(0.0421), "$0.0421");
         assert_eq!(format_cost(0.0), "$0.0000");
         assert_eq!(format_cost(1.5), "$1.5000");
+    }
+
+    #[test]
+    fn auto_follow_reaches_the_end_holds_it_and_pauses_when_scrolled_away() {
+        // A thread just opened: reach its end, however the not-yet-laid-out
+        // scroll reads.
+        let (pin, shown) = ThreadFollow::default().frame(true);
+        assert!(pin);
+        let (pin, shown) = shown.frame(true);
+        assert!(pin, "at the end, the next render follows whatever arrives");
+
+        // The user scrolled away: the view holds there while they read, and
+        // nothing arrives under it moves it.
+        let (pin, paused) = shown.frame(false);
+        assert!(!pin);
+        let (pin, paused) = paused.frame(false);
+        assert!(!pin);
+
+        // Back at the end: follow again, and the pin reaches it.
+        let (pin, _resumed) = paused.frame(true);
+        assert!(pin);
     }
 }
