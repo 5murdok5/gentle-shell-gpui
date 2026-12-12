@@ -5,7 +5,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{INPUT_LINES, OUTPUT, STEP, fold_key, head_slice, tail_slice};
+use super::{INPUT_LINES, OUTPUT, Prepared, STEP, fold_key, head_slice, line_count, tail_slice};
 use crate::features::session::SessionView;
 use crate::shared::language;
 use crate::shared::ui;
@@ -17,9 +17,13 @@ impl SessionView {
         kind: &str,
         text: &str,
         details: &serde_json::Value,
-        lines: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let prepared = match self.list.prepared(ix) {
+            Some(Prepared::Custom(lines, markdown)) => Some((*lines, markdown)),
+            _ => None,
+        };
+        let lines = prepared.map_or_else(|| line_count(text), |(lines, _)| lines);
         let look = custom_look(kind, details, cx);
         let key = fold_key(ix, 0, OUTPUT);
         let open = self.expanded.contains(&key);
@@ -29,6 +33,17 @@ impl SessionView {
         let not_shown = language::text(cx, "session.cards.more_lines_hidden");
         let body = match look.body {
             CustomBody::Markdown => self.markdown.get(&(ix, 0)).map(|(state, ..)| {
+                // The text its Markdown state was made from, made once.
+                let made;
+                let markdown: &str = match prepared {
+                    Some((_, cell)) => {
+                        cell.get_or_init(|| custom_markdown(kind, text).into_owned().into())
+                    }
+                    None => {
+                        made = custom_markdown(kind, text);
+                        &made
+                    }
+                };
                 div()
                     .px_3()
                     .pb_2()
@@ -40,7 +55,7 @@ impl SessionView {
                     })
                     .child(self.markdown_view(
                         state,
-                        text,
+                        markdown,
                         ("mermaid-install-custom", ix),
                         (ix, 0),
                         cx,
@@ -213,9 +228,26 @@ struct CustomLook {
     body: CustomBody,
 }
 
-/// Custom messages whose text is Markdown.
+/// Custom messages whose text is Markdown: every extension message (pi-btw's
+/// `btw-note`, unknown types) is drawn like an answer, formatted and
+/// selectable; only a job notice keeps its monospace tail of output.
 pub(in crate::features::session) fn markdown_custom(kind: &str) -> bool {
-    kind == "gentle-agents.result"
+    kind != "gentle-jobs.notice"
+}
+
+/// The Markdown a custom message's card renders. An extension's own text
+/// shows any HTML-looking fragment as typed (`odd/tasks/<existing>.md`,
+/// `<placeholder>`), as a message you sent does: the renderer would drop the
+/// tag and its text with it. A helper agent's answer renders like any answer.
+pub(in crate::features::session) fn custom_markdown<'a>(
+    kind: &str,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if kind == "gentle-agents.result" {
+        text.into()
+    } else {
+        gentle_core::markdown::literal_html(text)
+    }
 }
 
 fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook {
@@ -224,7 +256,11 @@ fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook 
         title,
         tone,
         badge: None,
-        body: CustomBody::Head,
+        body: if markdown_custom(kind) {
+            CustomBody::Markdown
+        } else {
+            CustomBody::Head
+        },
     };
     match kind {
         // gentle-agents.ts `taskDetails`: `{gentleAgents: {agent, status, …}}`.
@@ -313,7 +349,7 @@ fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook 
 
 #[cfg(test)]
 mod tests {
-    use super::{CustomBody, CustomLook, Tone, custom_look};
+    use super::{CustomBody, CustomLook, Tone, custom_look, markdown_custom};
     use gpui_kit::TestAppContext;
     use serde_json::json;
 
@@ -381,5 +417,39 @@ mod tests {
             ("Verification reminder", Tone::Warning)
         );
         assert_eq!(look(cx, "some.type", &json!({})).title, "some.type");
+    }
+
+    /// An extension's own message (pi-btw's `btw-note`, any unknown type)
+    /// is Markdown, drawn like an answer: formatted and selectable. Only a
+    /// job notice keeps its monospace tail.
+    #[gpui::test]
+    fn extension_messages_render_as_markdown(cx: &mut TestAppContext) {
+        for kind in ["btw-note", "some.type", "gentle-pi.review-preflight"] {
+            assert_eq!(
+                look(cx, kind, &json!({})).body,
+                CustomBody::Markdown,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            look(cx, "gentle-jobs.notice", &json!({})).body,
+            CustomBody::Tail
+        );
+        // The card asks for a Markdown body exactly when the view builds its
+        // Markdown state; otherwise it would draw no body at all.
+        for kind in [
+            "btw-note",
+            "some.type",
+            "gentle-agents.result",
+            "gentle-agents.message",
+            "gentle-jobs.notice",
+            "gentle-pi.exploration-budget",
+        ] {
+            assert_eq!(
+                look(cx, kind, &json!({})).body == CustomBody::Markdown,
+                markdown_custom(kind),
+                "{kind}"
+            );
+        }
     }
 }

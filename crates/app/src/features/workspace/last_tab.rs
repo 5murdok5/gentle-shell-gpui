@@ -113,6 +113,12 @@ impl Workspace {
         );
         let remember = Rc::new(Cell::new(false));
         let this = cx.entity().downgrade();
+        // The dialog gives the keyboard back to what held it when it opened,
+        // here the emptied workspace's root, which an answer may leave
+        // untracked (another workspace shown) and so out of every shortcut
+        // (#830). Both answers focus what they show instead, so it opens
+        // with nothing to restore.
+        window.blur(cx);
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let (close, kept, keep) = (this.clone(), this.clone(), keep.clone());
             let (close_name, kept_name) = (name.clone(), name.clone());
@@ -155,6 +161,7 @@ impl Workspace {
                         {
                             this.close_emptied_workspace(space, window, cx);
                         }
+                        this.focus_active(window, cx);
                     });
                     true
                 })
@@ -167,6 +174,7 @@ impl Workspace {
                         if let Some(space) = this.workspace_named(&kept_name) {
                             keep(this, space, window, cx);
                         }
+                        this.focus_active(window, cx);
                     });
                     true
                 })
@@ -176,5 +184,266 @@ impl Workspace {
     /// Workspace names are unique: they find one again after its index moved.
     fn workspace_named(&self, name: &str) -> Option<usize> {
         self.spaces.iter().position(|space| space.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gentle_core::keymap::DEFAULT_LEADER;
+    use gentle_core::workspaces::LastTabClose;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+        KeyBinding, Render, Styled as _, TestAppContext, VisualTestContext, Window, div,
+    };
+
+    use super::super::{
+        PaneFactories, PaneItem, PaneKind, Space, Workspace, leader,
+        render::tests::drawn_workspaces, tab_panel::tests::space_with,
+    };
+    use super::Choice;
+
+    /// A tab's pane whose element tracks its focus handle, as a real pane's
+    /// view does (the harness's inert one renders no focusable element).
+    struct Pane(FocusHandle);
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().track_focus(&self.0)
+        }
+    }
+
+    fn tracked_panes(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| {
+                    let focus = cx.focus_handle();
+                    PaneItem {
+                        kind: PaneKind::Terminal,
+                        view: cx.new(|_| Pane(focus.clone())).into(),
+                        focus,
+                        title: Rc::new(|_| "Terminal".into()),
+                        unsaved: None,
+                    }
+                })),
+                ..Default::default()
+            });
+        });
+    }
+
+    /// The leader keys bound the way the app binds them (`leader_bindings`,
+    /// with no context, so they start from whatever has the keyboard) and the
+    /// workspace's keystroke interceptor, which a real window installs.
+    fn bind_leader(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let bindings: Vec<KeyBinding> = crate::app::leader_bindings(DEFAULT_LEADER)
+                .into_iter()
+                .map(|(keys, action)| {
+                    KeyBinding::load(&keys, action.boxed_clone(), None, false, None, cx).unwrap()
+                })
+                .collect();
+            cx.bind_keys(bindings);
+            workspace.update(cx, |_, cx| {
+                leader::watch_leader_keys(cx.weak_entity(), cx).detach();
+            });
+            window.activate_window();
+        });
+        cx.run_until_parked();
+    }
+
+    fn tabs_shown(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> usize {
+        workspace.read_with(cx, |ws: &Workspace, _: &gpui_kit::App| {
+            ws.space().map_or(0, |space| space.tabs.len())
+        })
+    }
+
+    /// The leader and its key (`t`, a new terminal tab) open one more tab in
+    /// the shown workspace.
+    fn leader_opens_a_tab(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        let before = tabs_shown(workspace, cx);
+        cx.simulate_keystrokes(&format!("{DEFAULT_LEADER} t"));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            tabs_shown(workspace, cx),
+            before + 1,
+            "the leader's choice must open its tab in the shown workspace"
+        );
+    }
+
+    /// The handle that should hold the keyboard: the shown tab's focused
+    /// pane, or the workspace's root when the shown workspace is empty.
+    fn expected_focus(ws: &Workspace) -> gpui_kit::FocusHandle {
+        ws.focused_pane()
+            .and_then(|id| ws.panes.get(&id))
+            .map_or_else(|| ws.focus.clone(), |pane| pane.item.focus.clone())
+    }
+
+    /// Closes tab 1, the only one of the shown workspace (the first of
+    /// `spaces`), answers "Close the workspace too?" with `key`, and waits
+    /// out the dialog's exit.
+    fn answer_last_tab_dialog(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        key: &str,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        tracked_panes(&mut cx);
+        bind_leader(&workspace, &mut cx);
+        cx.update(|window, cx| {
+            cx.set_global(Choice(LastTabClose::Ask));
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+                ws.focus_active(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(1, window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(!window.has_active_dialog(cx));
+        });
+        (workspace, cx)
+    }
+
+    /// A is emptied with A=[1] shown and B=[2] next.
+    fn two_workspaces() -> Vec<Space> {
+        vec![space_with("A", &[1]), space_with("B", &[2])]
+    }
+
+    /// #830: keeping the emptied workspace leaves the keyboard on its root,
+    /// so the workspace's shortcuts still answer without a click.
+    #[gpui_kit::test]
+    fn keeping_the_workspace_returns_the_keyboard_to_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = answer_last_tab_dialog(cx, two_workspaces(), "escape");
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.spaces.len(), 2, "Keep open keeps the workspace");
+            assert!(ws.spaces[0].tabs.is_empty());
+            assert_eq!(window.focused(cx), Some(expected_focus(ws)));
+        });
+    }
+
+    /// #830: closing the workspace hands the keyboard to the one shown next.
+    #[gpui_kit::test]
+    fn closing_the_workspace_gives_the_keyboard_to_the_next_one(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = answer_last_tab_dialog(cx, two_workspaces(), "enter");
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.spaces.len(), 1, "Close workspace closes it");
+            assert_eq!(ws.space().unwrap().name, "B");
+            assert_eq!(window.focused(cx), Some(expected_focus(ws)));
+        });
+    }
+
+    /// #830: the emptied workspace kept open answers the leader.
+    #[gpui_kit::test]
+    fn the_leader_works_in_the_workspace_kept_open(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = answer_last_tab_dialog(cx, two_workspaces(), "escape");
+        cx.update(|_, cx| assert!(workspace.read(cx).spaces[0].tabs.is_empty()));
+        leader_opens_a_tab(&workspace, &mut cx);
+    }
+
+    /// #830: the workspace shown after closing the emptied one answers it too.
+    #[gpui_kit::test]
+    fn the_leader_works_in_the_workspace_shown_after_closing_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = answer_last_tab_dialog(cx, two_workspaces(), "enter");
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).space().unwrap().name, "B"));
+        leader_opens_a_tab(&workspace, &mut cx);
+    }
+
+    /// #830: "Close workspace" may land on one with no tabs of its own, which
+    /// must answer the leader just the same.
+    #[gpui_kit::test]
+    fn the_leader_works_in_an_empty_workspace_shown_after_closing_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = answer_last_tab_dialog(
+            cx,
+            vec![space_with("A", &[1]), space_with("B", &[])],
+            "enter",
+        );
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.spaces.len(), 1, "Close workspace closes it");
+            assert_eq!(ws.space().unwrap().name, "B");
+            assert!(ws.space().unwrap().tabs.is_empty(), "B has no tabs");
+        });
+        leader_opens_a_tab(&workspace, &mut cx);
+    }
+
+    /// #830: in an empty workspace the guide still parks the keyboard, shows
+    /// its keys, and Esc gives the keyboard back to the workspace's root.
+    #[gpui_kit::test]
+    fn the_leader_guide_parks_and_cancels_in_an_empty_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("A", &[])], 0, 1000., 1.);
+        bind_leader(&workspace, &mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes(DEFAULT_LEADER);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let ws = workspace.read(cx);
+            assert!(ws.leader.is_some(), "the guide is on");
+            assert!(ws.pane_mode_focus.is_focused(window), "keyboard parked");
+            assert!(ws.which_key_hint(cx).is_some(), "the guide shows its keys");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let ws = workspace.read(cx);
+            assert!(ws.leader.is_none(), "Esc ends the guide");
+            assert!(
+                ws.focus.is_focused(window),
+                "the root has the keyboard back"
+            );
+        });
+        leader_opens_a_tab(&workspace, &mut cx);
+    }
+
+    /// #830: an emptied workspace with no dialog at all (the only one) still
+    /// answers the leader: nothing took the keyboard away from it.
+    #[gpui_kit::test]
+    fn the_leader_works_in_a_workspace_emptied_without_a_dialog(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("A", &[1])], 0, 1000., 1.);
+        tracked_panes(&mut cx);
+        bind_leader(&workspace, &mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+                ws.focus_active(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(1, window, cx));
+            assert!(
+                workspace.read(cx).space().unwrap().tabs.is_empty(),
+                "the only tab is gone"
+            );
+            assert!(!window.has_active_dialog(cx), "the only workspace stays");
+        });
+        cx.run_until_parked();
+        leader_opens_a_tab(&workspace, &mut cx);
     }
 }

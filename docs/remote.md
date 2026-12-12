@@ -265,7 +265,7 @@ flowchart LR
 
 ## Sessions
 
-A session is one agent: a `gentle-shell --mode rpc` the server started. A tab on this computer *follows* it: closing the tab ends its agent after a 5-minute undo window (⇧⌘T brings it back); **Leave running in background** only detaches. A paired machine's tab closes the same way: its pairing host answers `hello` with what the server does (`"closeUndo": true`, `"exec": true`, `"engram": true`, `"files": true`, `"login": true`…), as SSH and tailnet clients hear it; a pairing host from before says none of it, and its tab only detaches.
+A session is one agent: a `gentle-shell --mode rpc` the server started. A tab on this computer *follows* it: closing the tab ends its agent after a 5-minute undo window (⇧⌘T brings it back); **Leave running in background** only detaches. A paired machine's tab asks what to do the first time: **Leave it running** only detaches there, **End it** sends the same close (with `undo` when its pairing host answered `"closeUndo": true`, plain otherwise), and **Cancel** keeps the tab. Tick **Remember this answer for other machines** to skip the question next time; Configuration → Remote → **Closing a tab whose agent runs on another machine** puts it back to asking. A server whose `hello` does not offer `"closeUndo"` asks the same question, because its close can't be undone; a session this computer's server runs, or a server that offers the undo window, keeps its undoable close with no question. A machine's `hello` reports what its server does (`"closeUndo": true`, `"exec": true`, `"engram": true`, `"files": true`, `"login": true`…), as SSH and tailnet clients hear it.
 
 ```mermaid
 sequenceDiagram

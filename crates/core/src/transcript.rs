@@ -370,22 +370,30 @@ impl Transcript {
                     self.touch(ix);
                 }
             }
-            "auto_retry_start" => self.notice(
-                NoticeLevel::Warning,
-                format!(
-                    "Retrying ({}/{}): {}",
-                    event["attempt"].as_u64().unwrap_or(0),
-                    event["maxAttempts"].as_u64().unwrap_or(0),
-                    event["errorMessage"].as_str().unwrap_or("provider error")
-                ),
-            ),
-            "auto_retry_end" if event["success"] == false => self.notice(
-                NoticeLevel::Error,
-                event["finalError"]
-                    .as_str()
-                    .unwrap_or("Retries exhausted")
-                    .to_string(),
-            ),
+            "auto_retry_start" => {
+                // The failed attempt before it reads differently once it is
+                // retried (the view leaves explanations to the last word).
+                self.touch(self.items.len().saturating_sub(1));
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Retrying ({}/{}): {}",
+                        event["attempt"].as_u64().unwrap_or(0),
+                        event["maxAttempts"].as_u64().unwrap_or(0),
+                        event["errorMessage"].as_str().unwrap_or("provider error")
+                    ),
+                )
+            }
+            "auto_retry_end" if event["success"] == false => {
+                self.touch(self.items.len().saturating_sub(1));
+                self.notice(
+                    NoticeLevel::Error,
+                    event["finalError"]
+                        .as_str()
+                        .unwrap_or("Retries exhausted")
+                        .to_string(),
+                )
+            }
             "compaction_start" => self.notice(NoticeLevel::Info, "Compacting context…".into()),
             "compaction_end" => {
                 if let Some(error) = event["errorMessage"].as_str() {

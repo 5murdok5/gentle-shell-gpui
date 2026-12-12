@@ -72,172 +72,17 @@
       "file": "crates/app/src/features/workspace/sidebars/machines.rs",
       "literal": "why.to_string()",
       "reason": "an error's own text, raised at runtime by the app, Gentle Shell or the remote host: it has no catalog key to draw"
+    },
+    {
+      "file": "crates/app/src/features/settings/reading_desk.rs",
+      "literal": "View changes",
+      "reason": "sample text in a theme preview tile, like its neighbours (Aa Éé Ññ, Review the latest changes), not interface text"
     }
   ],
   "known_untranslated": [
     {
-      "file": "crates/app/src/app/integration.rs",
-      "literal": "Open an agent to insert paths into its prompt."
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "repo"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "Parent folder (-)"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "Open here"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "enter"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "parent"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "home"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "terminal"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "close"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Open"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Back to the conversation"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "The page wants to open a link"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Cancel"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Open in the browser card"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Sending the page's message to the agent…"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Sent to the agent"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Discard"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Retry"
-    },
-    {
-      "file": "crates/app/src/features/genui/html.rs",
-      "literal": "Runs isolated from your files and the app · messages from the page go to the agent"
-    },
-    {
-      "file": "crates/app/src/features/genui/live.rs",
-      "literal": "Allow this UI to run a command?"
-    },
-    {
-      "file": "crates/app/src/features/genui/live.rs",
-      "literal": "every {} s in {}, while this card is on screen"
-    },
-    {
-      "file": "crates/app/src/features/genui/live.rs",
-      "literal": "Not running {}"
-    },
-    {
-      "file": "crates/app/src/features/genui/refs.rs",
-      "literal": "Open in the file viewer"
-    },
-    {
-      "file": "crates/app/src/features/genui/refs.rs",
-      "literal": "Open in {}"
-    },
-    {
-      "file": "crates/app/src/features/genui/refs.rs",
-      "literal": "Looking for editors…"
-    },
-    {
-      "file": "crates/app/src/features/genui/refs.rs",
-      "literal": "Copy path"
-    },
-    {
-      "file": "crates/app/src/features/genui/templates.rs",
-      "literal": "UI templates"
-    },
-    {
-      "file": "crates/app/src/features/genui/templates.rs",
-      "literal": "Close"
-    },
-    {
-      "file": "crates/app/src/features/genui/templates.rs",
-      "literal": "Rename"
-    },
-    {
-      "file": "crates/app/src/features/genui/templates.rs",
-      "literal": "Delete"
-    },
-    {
-      "file": "crates/app/src/features/genui/templates.rs",
-      "literal": "Insert"
-    },
-    {
-      "file": "crates/app/src/features/genui/templates.rs",
-      "literal": "No templates yet. Save one from a surface's Export menu (Save as template)."
-    },
-    {
-      "file": "crates/app/src/features/session/rpc.rs",
-      "literal": "There is no answer to copy yet."
-    },
-    {
       "file": "crates/app/src/features/settings/bug_report.rs",
       "literal": "Desktop {version}"
-    },
-    {
-      "file": "crates/app/src/features/settings/diagnostics.rs",
-      "literal": "If the app closed by itself, its crash log says what failed: attach it too. Read it first, the error may quote text from the app."
-    },
-    {
-      "file": "crates/app/src/features/settings/diagnostics.rs",
-      "literal": "Show crash log"
-    },
-    {
-      "file": "crates/app/src/features/settings/reading_desk.rs",
-      "literal": "View changes"
-    },
-    {
-      "file": "crates/app/src/features/usage/view/stats.rs",
-      "literal": "Last {} days"
-    },
-    {
-      "file": "crates/app/src/features/usage/view/stats.rs",
-      "literal": "peak {}"
-    },
-    {
-      "file": "crates/app/src/features/usage/view/stats.rs",
-      "literal": "No usage in this range."
-    },
-    {
-      "file": "crates/app/src/features/usage/view/subscription.rs",
-      "literal": "in use"
     }
   ]
 }

@@ -55,13 +55,13 @@ pub fn test(alert: Alert) -> TestOutcome {
             block,
         };
     }
-    let Some(sound) = policy.sound(alert) else {
+    let Some(sound) = policy.playable_sound(alert) else {
         return TestOutcome::Blocked {
             file: policy.file,
             block: TestBlock::AlertOff,
         };
     };
-    match sound::test(sound.to_string()) {
+    match sound::test(sound) {
         Ok(()) => TestOutcome::Played,
         Err(sound::PlaybackError::Busy) => TestOutcome::Busy,
         Err(sound::PlaybackError::CacheUnavailable) => TestOutcome::CacheUnavailable,
@@ -99,8 +99,8 @@ pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {
     if !admitted {
         return;
     }
-    if let Some(sound) = policy.sound(alert) {
-        sound::play(sound.to_string());
+    if let Some(sound) = policy.playable_sound(alert) {
+        sound::play(sound);
     }
     if !window_active {
         // Deferred: `fire` may run inside a window update. Each platform

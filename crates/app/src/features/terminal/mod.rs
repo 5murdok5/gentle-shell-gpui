@@ -204,6 +204,12 @@ pub struct TerminalView {
     double_interrupt: DoubleInterrupt,
     /// Counts the close hints shown, so each one runs its own fade.
     close_hints: u64,
+    /// The shell's output repaints at most ~30 times a second.
+    stream_pace: ui::StreamPace,
+    /// The shell reads sh syntax, so a dropped path is escaped for it:
+    /// everywhere but this Windows computer's own shell (cmd). A backend's
+    /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
+    posix_shell: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -402,6 +408,7 @@ impl TerminalView {
             cell: metrics.size,
             dims,
         };
+        let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
             Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
                 &cwd,
@@ -439,10 +446,17 @@ impl TerminalView {
                     batch.push(event);
                 }
                 let alive = this.update(cx, |this, cx| {
+                    // Output alone repaints at the stream's pace; anything
+                    // else (an exit, a title) at once.
+                    let output = batch.iter().all(|e| matches!(e, TermEvent::Wakeup));
                     for event in batch {
                         this.on_term_event(event, cx);
                     }
-                    cx.notify();
+                    if output {
+                        ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -474,6 +488,8 @@ impl TerminalView {
             shell_idle,
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
+            stream_pace: Default::default(),
+            posix_shell,
         }
     }
 
@@ -524,6 +540,8 @@ impl TerminalView {
                         Ok(Some(TerminalRecord::Output(bytes))) => {
                             parser.advance(&mut *this.term.lock(), &bytes);
                             remote::shell_wrote(&relay.machine, cx);
+                            ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
+                            return true;
                         }
                         Ok(Some(TerminalRecord::Ended)) => {
                             relay.connection = None;
@@ -901,6 +919,24 @@ impl TerminalView {
         else {
             return;
         };
+        self.paste_text(&text, cx);
+    }
+
+    /// Files or folders dropped on the pane, from Finder or the file tree:
+    /// their paths typed at the prompt, escaped for the shell, the way a
+    /// paste would type them. The pane takes the focus, so typing goes on.
+    fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, self.posix_shell) else {
+            return;
+        };
+        self.drop_first_interrupt(cx);
+        window.focus(&self.focus_handle, cx);
+        self.paste_text(&text, cx);
+    }
+
+    /// `text` to the shell as a paste: bracketed when the program asked for
+    /// it, otherwise with its line ends as the Return key.
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         let bytes = if bracketed {
             // Strip ESC so pasted text cannot end the bracket early.
@@ -1321,19 +1357,22 @@ impl Batch {
                 strike: false,
                 ..style.clone()
             };
-            self.push_run(&" ".repeat(self.pending_spaces), &plain);
+            self.text
+                .extend(std::iter::repeat_n(' ', self.pending_spaces));
+            self.push_run(self.pending_spaces, &plain);
             self.next_col += self.pending_spaces;
             self.pending_spaces = 0;
         }
-        self.push_run(text, style);
+        self.text.push_str(text);
+        self.push_run(text.len(), style);
         self.next_col += width;
     }
 
-    fn push_run(&mut self, text: &str, style: &RunStyle) {
-        self.text.push_str(text);
+    /// The last `len` bytes of text drawn in `style`.
+    fn push_run(&mut self, len: usize, style: &RunStyle) {
         match self.runs.last_mut() {
-            Some(last) if style.matches(last) => last.len += text.len(),
-            _ => self.runs.push(style.run(text.len())),
+            Some(last) if style.matches(last) => last.len += len,
+            _ => self.runs.push(style.run(len)),
         }
     }
 }
@@ -1347,7 +1386,7 @@ fn build_frame(
     let cell = metrics.size;
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
-    let overrides = content.colors;
+    let mut palette = colors::FrameColors::new(content.colors);
     let selection = content.selection;
     let cursor = content.cursor;
     let cursor_visible = cursor.shape != CursorShape::Hidden;
@@ -1398,12 +1437,8 @@ fn build_frame(
             1
         };
 
-        let mut fg = colors::hsla(colors::foreground(
-            cell_ref.fg,
-            overrides,
-            flags.contains(Flags::DIM),
-        ));
-        let mut bg = colors::background(cell_ref.bg, overrides).map(colors::hsla);
+        let mut fg = palette.foreground(cell_ref.fg, flags.contains(Flags::DIM));
+        let mut bg = palette.background(cell_ref.bg);
         if flags.contains(Flags::INVERSE) {
             let new_bg = fg;
             fg = bg.unwrap_or(cursor_text);
@@ -1461,11 +1496,20 @@ fn build_frame(
             frame.boxes.push((row, col, c, fg));
             continue;
         }
-        let mut text = String::new();
-        text.push(if c == '\0' { ' ' } else { c });
-        if let Some(zerowidth) = cell_ref.zerowidth() {
-            text.extend(zerowidth.iter());
-        }
+        // A cell's text on the stack; only one with combining marks
+        // allocates.
+        let c = if c == '\0' { ' ' } else { c };
+        let mut utf8 = [0u8; 4];
+        let combined: String;
+        let text: &str = match cell_ref.zerowidth() {
+            None => c.encode_utf8(&mut utf8),
+            Some(zerowidth) => {
+                combined = std::iter::once(c)
+                    .chain(zerowidth.iter().copied())
+                    .collect();
+                &combined
+            }
+        };
         let ascii = text.is_ascii() && width == 1;
         let style = RunStyle {
             color: fg,
@@ -1492,7 +1536,7 @@ fn build_frame(
             batch = Some(Batch::new(row, col, ascii));
         }
         if let Some(b) = batch.as_mut() {
-            b.push(&text, &style, width);
+            b.push(text, &style, width);
         }
     }
     flush_bg(&mut frame, bg_run.take());
@@ -1502,32 +1546,44 @@ fn build_frame(
     frame
 }
 
-fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut App) {
-    for (bounds, color) in &frame.backgrounds {
-        window.paint_quad(fill(*bounds, *color));
-    }
+fn paint_frame(
+    frame: Frame,
+    bounds: Bounds<Pixels>,
+    font_size: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let cursor_color = ui::petal_active();
-    if let Some(cursor) = frame
-        .cursor
-        .as_ref()
-        .filter(|c| c.focused && c.shape == CursorShape::Block)
-    {
-        window.paint_quad(quad(
-            cursor.bounds,
-            px(2.),
-            cursor_color,
-            px(0.),
-            transparent_black(),
-            BorderStyle::default(),
-        ));
-    }
-    let text_system = window.text_system().clone();
-    for batch in &frame.batches {
-        let origin = frame.batch_origin(batch);
-        let line = text_system.shape_line(batch.text.clone().into(), font_size, &batch.runs, None);
-        let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
-    }
-    paint_boxes(&frame, font_size, window);
+    // One layer for the grid: a screen of text is thousands of glyphs, and
+    // each took its own place in the window's draw order on every frame
+    // the shell wrote. Within it backgrounds still go under the text.
+    window.paint_layer(bounds, |window| {
+        for (bounds, color) in &frame.backgrounds {
+            window.paint_quad(fill(*bounds, *color));
+        }
+        if let Some(cursor) = frame
+            .cursor
+            .as_ref()
+            .filter(|c| c.focused && c.shape == CursorShape::Block)
+        {
+            window.paint_quad(quad(
+                cursor.bounds,
+                px(2.),
+                cursor_color,
+                px(0.),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
+        let text_system = window.text_system().clone();
+        for batch in &frame.batches {
+            let origin = frame.batch_origin(batch);
+            let line =
+                text_system.shape_line(batch.text.clone().into(), font_size, &batch.runs, None);
+            let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
+        }
+        paint_boxes(&frame, font_size, window);
+    });
     if let Some(cursor) = frame.cursor {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
@@ -1659,7 +1715,7 @@ impl Render for TerminalView {
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    paint_frame(frame, font_size, window, cx)
+                    paint_frame(frame, bounds, font_size, window, cx)
                 });
             },
         )
@@ -1680,6 +1736,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx);
+            }))
+            .on_drop(cx.listener(
+                |this, drag: &crate::features::files::FileDrag, window, cx| {
+                    this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
+                },
+            ))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1840,6 +1904,66 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
         assert_eq!(told.get(), 2, "told while it wrote nothing");
+    }
+
+    /// A folder dropped from Finder on the pane is typed at the prompt,
+    /// escaped for the shell, as Ghostty does.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_folder_dropped_on_the_pane_types_its_escaped_path(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use alacritty_terminal::grid::Dimensions as _;
+        use alacritty_terminal::index::{Column, Line, Point};
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+
+        // `cat` keeps the line unsent, so the terminal's echo is all it shows.
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        let folder = std::path::PathBuf::from("/tmp/My Folder (1)");
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![folder].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+
+        // The screen's text drops trailing blanks; the space after the path
+        // is covered in `gentle_core::terminal_drop`.
+        let typed = r"/tmp/My\ Folder\ \(1\)";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Point::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Point::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(typed) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(typed),
+            "not typed at the prompt: {screen:?}"
+        );
     }
 
     /// Neither a backend's shell nor another machine's tells it wrote:

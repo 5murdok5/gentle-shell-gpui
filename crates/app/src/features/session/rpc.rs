@@ -26,6 +26,7 @@ use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
+use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
@@ -278,6 +279,11 @@ impl SessionView {
     /// Send the next queued config request once the channel is free, then
     /// collect the default model and pump the reads queue. Both queues share one slot.
     pub(super) fn sync_config(&mut self, cx: &mut Context<Self>) {
+        // A sleeping session starts its agent for any message: the tab asks
+        // it nothing of its own (`sleep.rs`).
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.config_pump();
         if !applied.sends.is_empty() || applied.report.is_some() {
             self.apply_config(applied, cx);
@@ -316,6 +322,9 @@ impl SessionView {
 
     /// Send an owed job output or thread read once the channel is free.
     pub(super) fn sync_output(&mut self, cx: &mut Context<Self>) {
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.output_pump();
         if !applied.sends.is_empty() {
             self.apply_output(applied, cx);
@@ -381,6 +390,9 @@ impl SessionView {
 
     /// Send what the review slice owes once the channel is free.
     pub(super) fn sync_review(&mut self, cx: &mut Context<Self>) {
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.review_pump();
         if !applied.sends.is_empty() || applied.report.is_some() {
             self.apply_review(applied, cx);
@@ -961,7 +973,7 @@ impl SessionView {
     }
 
     /// What `get_state` says of the model, thinking, name and compaction.
-    fn apply_state(&mut self, state: &Value) {
+    pub(super) fn apply_state(&mut self, state: &Value) {
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
@@ -981,6 +993,7 @@ impl SessionView {
     /// the events that said so may never have reached the tab.
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         self.reconnecting = false;
+        self.waking = None;
         let all = snapshot["messages"].as_array();
         let messages = all.filter(|messages| !messages.is_empty());
         let session = &snapshot["state"]["sessionId"];
@@ -1447,9 +1460,10 @@ impl SessionView {
                 };
                 match data["text"].as_str().filter(|t| !t.trim().is_empty()) {
                     Some(text) => this.copy_text(text.to_string(), cx),
-                    None => {
-                        this.toast(Notification::warning("There is no answer to copy yet."), cx)
-                    }
+                    None => this.toast(
+                        Notification::warning(language::text(cx, "session.copy.no_answer")),
+                        cx,
+                    ),
                 }
             },
         );

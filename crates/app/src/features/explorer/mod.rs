@@ -731,9 +731,12 @@ impl ExplorerView {
     }
 
     /// A list header: "Recent", or the folder shown above its entries.
-    fn render_header(&self, recent: bool) -> Stateful<Div> {
+    fn render_header(&self, recent: bool, cx: &App) -> Stateful<Div> {
         let (id, label) = if recent {
-            ("explorer-recent-header", "Recent".to_string())
+            (
+                "explorer-recent-header",
+                crate::shared::language::text(cx, "explorer.recent"),
+            )
         } else {
             (
                 "explorer-entries-header",
@@ -856,7 +859,12 @@ impl ExplorerView {
                     }),
             )
             .when(repo, |d| {
-                d.child(div().text_xs().text_color(ui::muted()).child("repo"))
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(crate::shared::language::text(cx, "explorer.repo")),
+                )
             })
     }
 
@@ -886,14 +894,14 @@ impl ExplorerView {
                 "explorer-windows",
                 IconName::Monitor,
                 "Windows".to_string(),
-                "Browse this computer's folders".to_string(),
+                crate::shared::language::text(cx, "explorer.browse_local"),
             )
         } else {
             (
                 "explorer-distro",
                 IconName::Server,
                 distro.clone(),
-                format!("Browse {distro} (WSL), where agents run"),
+                crate::shared::language::text(cx, "explorer.browse_distro").replace("{}", distro),
             )
         };
         Some(
@@ -948,10 +956,15 @@ impl Render for ExplorerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = if self.rows() == 0 {
             let text = match (&self.typed, &self.error) {
-                (_, Some(error)) => format!("Can't read this folder: {error}"),
-                (Some(path), None) => format!("↵ goes to {}", self.display_path(path).display()),
-                (None, None) if self.entries.is_empty() => "Empty folder".into(),
-                (None, None) => "No matches".into(),
+                (_, Some(error)) => {
+                    crate::shared::language::text(cx, "explorer.read_error").replace("{}", error)
+                }
+                (Some(path), None) => crate::shared::language::text(cx, "explorer.goes_to")
+                    .replace("{}", &self.display_path(path).display().to_string()),
+                (None, None) if self.entries.is_empty() => {
+                    crate::shared::language::text(cx, "explorer.empty_folder")
+                }
+                (None, None) => crate::shared::language::text(cx, "explorer.no_matches"),
             };
             v_flex()
                 .id("explorer-list")
@@ -986,12 +999,12 @@ impl Render for ExplorerView {
                     range
                         .map(|at| match at.checked_sub(usize::from(recent > 0)) {
                             _ if recent == 0 => this.render_row(at, at, &this.shown[at], cx),
-                            None => this.render_header(true),
+                            None => this.render_header(true, cx),
                             Some(i) if i < recent => {
                                 let folder = this.recent[i].clone();
                                 this.render_recent(i, &folder, cx)
                             }
-                            Some(i) if i == recent => this.render_header(false),
+                            Some(i) if i == recent => this.render_header(false, cx),
                             Some(_) => {
                                 let i = at - recent - 2;
                                 this.render_row(i + recent, i, &this.shown[i], cx)
@@ -1052,13 +1065,22 @@ impl Render for ExplorerView {
                 .icon(Icon::new(IconName::Check))
                 .label(crate::shared::language::text(cx, "explorer.pick"))
         } else {
-            open_here.icon(Icon::new(IconName::Bot)).label("Open here")
+            open_here
+                .icon(Icon::new(IconName::Bot))
+                .label(crate::shared::language::text(cx, "explorer.open_here"))
         };
         let agent_hint = if pick {
             crate::shared::language::text(cx, "explorer.pick_hint")
         } else {
             "Gentle Shell".to_string()
         };
+        let (hint_enter, hint_parent, hint_home, hint_terminal, hint_close) = (
+            crate::shared::language::text(cx, "explorer.hint.enter"),
+            crate::shared::language::text(cx, "explorer.hint.parent"),
+            crate::shared::language::text(cx, "explorer.hint.home"),
+            crate::shared::language::text(cx, "explorer.hint.terminal"),
+            crate::shared::language::text(cx, "explorer.hint.close"),
+        );
 
         let panel = v_flex()
             .id("explorer")
@@ -1087,7 +1109,7 @@ impl Render for ExplorerView {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::ArrowUp))
-                            .tooltip("Parent folder (-)")
+                            .tooltip(crate::shared::language::text(cx, "explorer.parent_tip"))
                             .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
                     )
                     .child(self.render_crumbs(cx))
@@ -1154,9 +1176,9 @@ impl Render for ExplorerView {
                     .child(
                         ui::hint_row(
                             [
-                                ui::hint([ui::kbd("↵")], "enter"),
-                                ui::hint([ui::kbd("-")], "parent"),
-                                ui::hint([ui::kbd("~")], "home"),
+                                ui::hint([ui::kbd("↵")], hint_enter),
+                                ui::hint([ui::kbd("-")], hint_parent),
+                                ui::hint([ui::kbd("~")], hint_home),
                                 ui::hint(
                                     [ui::key_button("explorer-agent", format!("{secondary} ↵"))
                                         .debug_selector(|| "explorer-agent".into())
@@ -1171,7 +1193,7 @@ impl Render for ExplorerView {
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.open_terminal(cx)),
                                         )],
-                                    "terminal",
+                                    hint_terminal,
                                 ),
                             ]
                             .into_iter()
@@ -1183,7 +1205,7 @@ impl Render for ExplorerView {
                         [ui::key_button("explorer-close", "esc")
                             .debug_selector(|| "explorer-close".into())
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))],
-                        "close",
+                        hint_close,
                     )),
             );
 
