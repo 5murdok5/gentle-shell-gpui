@@ -3327,6 +3327,7 @@
   "setup.shell.missing": "gentle-shell isn't installed",
   "setup.shell.no_pi": "Pi wasn't found next to gentle-shell",
   "setup.shell.no_version": "didn't report its version (Node.js or Pi may be missing)",
+  "setup.shell.source_checkout": "is a local checkout with no release version; update it directly instead.",
   "setup.shell.no_npm": "npm wasn't found. Install Node.js first.",
   "setup.shell.needs_go_prefix": "On Windows gentle-pi builds its Gentle AI companion with Go",
   "setup.shell.needs_go_suffix": "or newer. Install Go first, then try again.",
