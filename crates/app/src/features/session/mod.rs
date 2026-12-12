@@ -102,6 +102,8 @@ pub enum SessionEvent {
     /// The session's Engram status was clicked: the Memory screen on the
     /// project and memory it names.
     OpenMemory(gentle_core::engram::MemoryTarget),
+    /// Configuration on Where agents run (a WSL distro's Engram port).
+    OpenRunsOn,
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),

@@ -25,6 +25,7 @@ pub mod display_server;
 pub mod docs;
 pub mod double_interrupt;
 pub mod engram;
+pub mod engram_port;
 pub mod explorer;
 pub mod fonts;
 pub mod fuzzy;

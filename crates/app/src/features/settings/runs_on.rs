@@ -11,9 +11,13 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use gentle_core::engram_port::{DEFAULT_PORT, Source};
+
 use super::SettingsView;
 use super::layout::{Tone, note, section, setting, stacked};
 use crate::features::backend;
+use crate::features::backend::engram::State as EngramState;
+use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +72,13 @@ pub(super) struct RunsOn {
     check: Task<()>,
     /// Pointing Configuration at the new backend's Gentle Shell home.
     homes: Task<()>,
+    /// What the saved WSL distro's Engram uses, once checked.
+    engram: Option<EngramState>,
+    /// Looking for a free port for it (Change).
+    engram_changing: bool,
+    /// What the last Change did.
+    engram_note: Option<(Tone, String)>,
+    engram_task: Task<()>,
 }
 
 impl RunsOn {
@@ -101,6 +112,10 @@ impl RunsOn {
             task: Task::ready(()),
             check: Task::ready(()),
             homes: Task::ready(()),
+            engram: None,
+            engram_changing: false,
+            engram_note: None,
+            engram_task: Task::ready(()),
         }
     }
 }
@@ -135,6 +150,7 @@ impl SettingsView {
 
     /// Whether the saved backend has `gentle-shell`.
     fn check_runs_on(&mut self, cx: &mut Context<Self>) {
+        self.check_engram(cx);
         let choice = self.runs_on.choice.clone();
         if choice == Backend::Local {
             self.runs_on.found = None;
@@ -158,6 +174,78 @@ impl SettingsView {
                 }
             });
         });
+    }
+
+    /// Open on Where agents run (a tab's Engram port notice).
+    pub(crate) fn show_runs_on(&mut self, cx: &mut Context<Self>) {
+        self.navigate_to(super::navigation::SettingsPage::GeneralBackend, cx);
+    }
+
+    /// Which port the saved WSL distro's Engram uses: asked as its first
+    /// agent asks ([`backend::engram`]), so a conflict found here is the
+    /// one an agent would meet.
+    fn check_engram(&mut self, cx: &mut Context<Self>) {
+        let choice = self.runs_on.choice.clone();
+        self.runs_on.engram = None;
+        self.runs_on.engram_note = None;
+        if !matches!(choice, Backend::Wsl { .. }) {
+            self.runs_on.engram_task = Task::ready(());
+            return;
+        }
+        self.runs_on.engram_task = cx.spawn(async move |this, cx| {
+            let state = cx
+                .background_executor()
+                .spawn({
+                    let choice = choice.clone();
+                    async move { backend::engram::state(&choice) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.runs_on.choice == choice {
+                    this.runs_on.engram = state;
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Change: a free port for the distro's Engram, kept as the person's.
+    fn change_engram_port(&mut self, cx: &mut Context<Self>) {
+        let choice = self.runs_on.choice.clone();
+        self.runs_on.engram_changing = true;
+        self.runs_on.engram_note = None;
+        self.runs_on.engram_task = cx.spawn(async move |this, cx| {
+            let (port, state) = cx
+                .background_executor()
+                .spawn({
+                    let choice = choice.clone();
+                    async move {
+                        let port = backend::engram::change(&choice);
+                        (port, backend::engram::state(&choice))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.runs_on.choice != choice {
+                    return;
+                }
+                this.runs_on.engram_changing = false;
+                this.runs_on.engram = state;
+                this.runs_on.engram_note = Some(match port {
+                    Some(port) => (
+                        Tone::Success,
+                        language::text(cx, "settings.general.runs_on.engram_changed")
+                            .replace("{port}", &port.to_string()),
+                    ),
+                    None => (
+                        Tone::Warning,
+                        language::text(cx, "settings.general.runs_on.engram_no_free"),
+                    ),
+                });
+                cx.notify();
+            });
+        });
+        cx.notify();
     }
 
     /// Save where new agent tabs run, check it has `gentle-shell`, and read
@@ -231,7 +319,11 @@ impl SettingsView {
         });
         let detail: AnyElement = match self.runs_on.kind {
             Kind::Local => div().into_any_element(),
-            Kind::Wsl => self.render_distros(cx).into_any_element(),
+            Kind::Wsl => v_flex()
+                .w_full()
+                .child(self.render_distros(cx))
+                .child(self.render_engram_port(cx))
+                .into_any_element(),
             Kind::Command => stacked(
                 language::text(cx, "settings.general.runs_on.command"),
                 None,
@@ -344,6 +436,72 @@ impl SettingsView {
             None,
             v_flex().w_full().min_w_0().gap_px().children(rows),
         )
+    }
+
+    /// The port the saved WSL distro's Engram uses, who chose it, and
+    /// Change (not for a bundled Gentle Shell, which picks its own).
+    fn render_engram_port(&self, cx: &mut Context<Self>) -> Div {
+        if !matches!(self.runs_on.choice, Backend::Wsl { .. }) {
+            return div();
+        }
+        let state = self.runs_on.engram;
+        let hint = match state.and_then(|state| state.taken) {
+            Some(taken) => language::text(cx, "settings.general.runs_on.engram_taken")
+                .replace("{port}", &taken.to_string()),
+            None => language::text(cx, "settings.general.runs_on.engram_hint"),
+        };
+        let control = match state {
+            Some(state) if !self.runs_on.engram_changing => {
+                let (key, port) = match (state.source, state.port) {
+                    (Source::Url, _) => ("settings.general.runs_on.engram_env_url", None),
+                    (Source::Port, port) => ("settings.general.runs_on.engram_env_port", port),
+                    (Source::Chosen, port) => ("settings.general.runs_on.engram_by_you", port),
+                    (Source::Bundled, port) => ("settings.general.runs_on.engram_bundled", port),
+                    (Source::Managed, Some(DEFAULT_PORT)) => (
+                        "settings.general.runs_on.engram_default",
+                        Some(DEFAULT_PORT),
+                    ),
+                    (Source::Managed, port) => ("settings.general.runs_on.engram_by_app", port),
+                };
+                let value = language::text(cx, key).replace(
+                    "{port}",
+                    &port.map(|port| port.to_string()).unwrap_or_default(),
+                );
+                h_flex()
+                    .gap_2()
+                    .child(div().text_xs().text_color(ui::muted()).child(value))
+                    .when(state.source != Source::Bundled, |row| {
+                        row.child(
+                            ActionButton::new("runs-on-engram-change")
+                                .secondary()
+                                .small()
+                                .label(language::text(cx, "settings.general.runs_on.engram_change"))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_engram_port(cx)),
+                                ),
+                        )
+                    })
+            }
+            _ => h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(Spinner::new().xsmall().color(ui::muted()))
+                .child(format!(
+                    "{}…",
+                    language::text(cx, "settings.general.runs_on.checking")
+                )),
+        };
+        v_flex()
+            .w_full()
+            .child(setting(
+                language::text(cx, "settings.general.runs_on.engram"),
+                Some(hint.into()),
+                control,
+            ))
+            .when_some(self.runs_on.engram_note.clone(), |column, (tone, text)| {
+                column.child(div().pt_2().child(note(tone, text)))
+            })
     }
 
     /// Whether the saved backend has `gentle-shell`, under the controls.

@@ -1176,6 +1176,14 @@ impl Workspace {
         }
     }
 
+    /// Configuration on Where agents run.
+    pub(super) fn open_runs_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_runs_on(cx));
+        }
+    }
+
     /// Configuration on Remote access.
     pub(super) fn open_remote_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);

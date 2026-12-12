@@ -353,6 +353,7 @@ impl Workspace {
             SessionEvent::OpenMemory(target) => {
                 self.open_memory(Some(session), target.clone(), window, cx)
             }
+            SessionEvent::OpenRunsOn => self.open_runs_on(window, cx),
             SessionEvent::Effort(level) => {
                 if let Some(level) = crate::shared::surge::Level::of(level) {
                     self.play_surge(level, cx)

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
@@ -223,6 +224,90 @@ impl SessionView {
         {
             self.restart_for_update(window, cx);
         }
+    }
+
+    /// Say what the check of a WSL distro's Engram port found before this
+    /// tab's agent started ([`crate::features::backend::engram`]).
+    pub(super) fn engram_notice(
+        &mut self,
+        notice: crate::features::backend::engram::Notice,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::backend::engram::{self, Notice};
+        use gentle_core::backend::Backend;
+        use gentle_core::engram_port::Source;
+        let text = |cx: &Context<Self>, key: &'static str| language::text(cx, key);
+        let environment = |cx: &Context<Self>, distro: &str| {
+            Backend::Wsl {
+                distro: distro.to_string(),
+            }
+            .label_text(&|key| language::text(cx, key))
+        };
+        let tab = cx.entity().downgrade();
+        let note = match notice {
+            Notice::Moved {
+                distro,
+                taken,
+                port,
+            } => {
+                let title = text(cx, "session.lifecycle.engram_title")
+                    .replace("{environment}", &environment(cx, &distro));
+                let message = text(cx, "session.lifecycle.engram_moved")
+                    .replace("{taken}", &taken.to_string())
+                    .replace("{port}", &port.to_string());
+                let open = text(cx, "session.lifecycle.engram_open_settings");
+                Notification::info(message)
+                    .title(title)
+                    .action(move |_, _, cx| {
+                        let tab = tab.clone();
+                        Button::new("engram-port-settings")
+                            .label(open.clone())
+                            .on_click(cx.listener(move |note, _, window, cx| {
+                                let _ = tab
+                                    .update(cx, |_, cx| cx.emit(super::SessionEvent::OpenRunsOn));
+                                note.dismiss(window, cx);
+                            }))
+                    })
+            }
+            Notice::Taken {
+                distro,
+                taken,
+                source,
+                free,
+            } => {
+                let key = match source {
+                    Source::Managed => "session.lifecycle.engram_taken_managed",
+                    Source::Url => "session.lifecycle.engram_taken_url",
+                    Source::Port => "session.lifecycle.engram_taken_port",
+                    Source::Chosen => "session.lifecycle.engram_taken_chosen",
+                    Source::Bundled => "session.lifecycle.engram_taken_bundled",
+                };
+                let title = text(cx, "session.lifecycle.engram_title_blocked")
+                    .replace("{environment}", &environment(cx, &distro));
+                let message = text(cx, key).replace("{taken}", &taken.to_string());
+                let note = Notification::warning(message).title(title).autohide(false);
+                match free {
+                    None => note,
+                    Some(free) => {
+                        let label = text(cx, "session.lifecycle.engram_use_free")
+                            .replace("{port}", &free.to_string());
+                        let backend = Backend::Wsl { distro };
+                        note.action(move |_, _, cx| {
+                            let (tab, backend) = (tab.clone(), backend.clone());
+                            Button::new("engram-port-use-free")
+                                .primary()
+                                .label(label.clone())
+                                .on_click(cx.listener(move |note, _, window, cx| {
+                                    engram::keep_chosen(&backend, free);
+                                    let _ = tab.update(cx, |this, cx| this.reload(cx));
+                                    note.dismiss(window, cx);
+                                }))
+                        })
+                    }
+                }
+            }
+        };
+        self.in_window(cx, move |_, window, cx| window.push_notification(note, cx));
     }
 
     /// `/reload`: a fresh backend on the same conversation (picks up new
@@ -489,6 +574,10 @@ impl SessionView {
                         .map(|file| (crate::features::canvas::AGENT_ENV.to_string(), file))
                         .into_iter()
                         .collect();
+                    // A WSL distro's Engram on a port no other installation
+                    // holds (asked before the distro's first agent).
+                    let mut env = env;
+                    env.extend(crate::features::backend::engram::launch_env(&runs_on));
                     let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
@@ -513,6 +602,14 @@ impl SessionView {
                     return;
                 }
             };
+            let notices = crate::features::backend::engram::take_notices();
+            if !notices.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    for notice in notices {
+                        this.engram_notice(notice, cx);
+                    }
+                });
+            }
             let started = match launch {
                 Some(launch) => {
                     let asked = this.update(cx, |_, cx| {

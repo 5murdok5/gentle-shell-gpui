@@ -4,6 +4,8 @@
 //! computer, and what runs through it: `gentle-shell` (agent tabs and its
 //! commands), terminals and `git`.
 
+pub mod engram;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,11 +31,11 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// `gentle-shell`); a tab starting meanwhile waits for those probes in
 /// flight ([`Probed`]) instead of asking again.
 ///
-/// Lock order, never the reverse: [`SYNCING`] → a [`SHELLS`] key's probe →
-/// a [`PATHS`] key's probe (`own_shell` asks through `run`, which reads
-/// `login_path`). [`SYNCED`], [`HOMES_OF`], each cache's kept answers and
-/// its map of per-key probe locks are only held briefly, with nothing taken
-/// inside them.
+/// Lock order, never the reverse: [`SYNCING`] → an [`engram`] plan's probe
+/// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
+/// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
+/// cache's kept answers and its map of per-key probe locks are only held
+/// briefly, with nothing taken inside them.
 pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
