@@ -29,6 +29,10 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
 }
 
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 /// On-screen app windows (layer 0), frontmost first, as the window server
 /// orders them.
 pub fn windows() -> Result<Vec<Window>, String> {
@@ -134,11 +138,16 @@ pub fn parent(pid: u32) -> Option<u32> {
 }
 
 pub fn alive(pid: u32) -> bool {
-    std::process::Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` with `pid > 0` sends no signal; it only checks
+    // whether the process exists and whether this user may signal it.
+    let result = unsafe { kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
 /// Posting events needs Accessibility; asking also shows macOS's prompt.
@@ -365,4 +374,27 @@ fn keycode(key: Key) -> Option<u16> {
             _ => return None,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alive;
+
+    #[test]
+    fn alive_treats_current_and_other_user_process_as_alive() {
+        assert!(alive(std::process::id()), "current process must be alive");
+        assert!(
+            alive(1),
+            "PID 1 owned by another user (EPERM) must count as alive"
+        );
+        assert!(!alive(0), "PID 0 must not count as alive");
+        assert!(!alive(u32::MAX), "overflowing PID must not count as alive");
+
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        assert!(!alive(dead_pid), "reaped child PID must not be alive");
+    }
 }

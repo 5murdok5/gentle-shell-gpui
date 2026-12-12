@@ -156,8 +156,6 @@ fn main() {
     // agents get on PATH; create them before that PATH is computed.
     platform::shims::install();
     platform::gsd::refresh();
-    // Remove leftover pasted-image PNGs left behind by crashed launches.
-    features::terminal::sweep_stale_temp_images();
     // What every agent is told about opening pages and devices in the app.
     pi_rpc::set_system_prompt(features::devices::agent_instructions(
         setup::devices::prefs(),

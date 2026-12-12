@@ -11,7 +11,6 @@ mod keys;
 mod paste;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
-pub(crate) use paste::sweep_stale_temp_images;
 
 use card::{Hovered, PathBounds, PathPaint, hovered_path, paint_card, path_spans};
 use images::{
@@ -486,6 +485,14 @@ fn mono_font() -> Font {
 /// the first terminal installing them once.
 pub(crate) fn bind_keys(cx: &mut App) {
     keys::bind_keys(cx);
+}
+
+/// Starts background maintenance for terminal panes (sweeping leftover
+/// pasted-image PNGs from crashed launches without blocking startup).
+pub(crate) fn init(cx: &mut App) {
+    cx.background_executor()
+        .spawn(async { paste::sweep_stale_temp_images() })
+        .detach();
 }
 
 impl TerminalView {
@@ -1091,7 +1098,7 @@ impl TerminalView {
     /// alternate screen, without bracketed paste), or else saved for the shell
     /// and typed as its path so resting the pointer on the path shows the
     /// picture.
-    fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, _: &keys::Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
         let Some(item) = cx.read_from_clipboard() else {
             return;
@@ -1106,7 +1113,7 @@ impl TerminalView {
                 ) {
                     self.shell_key(keys::CTRL_V, cx);
                 } else {
-                    self.paste_images(images, cx);
+                    self.paste_images(images, window, cx);
                 }
             }
             ClipboardPaste::Nothing => {}
@@ -1126,10 +1133,20 @@ impl TerminalView {
         }
     }
 
-    /// Files or folders dropped on the pane, from Finder or the file tree:
-    /// their paths typed at the prompt, escaped for the shell, the way a
-    /// paste would type them. The pane takes the focus, so typing goes on.
+    /// Files or folders dropped on the pane from Finder: their paths typed at
+    /// the prompt, escaped for the shell, the way a paste would type them. The
+    /// pane takes the focus, so typing goes on. Skipped with a short notice on
+    /// remote panes whose shell runs on another machine.
     fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            if !self.exited && !paths.is_empty() {
+                window.push_notification(
+                    Notification::info(language::text(cx, "terminal.relay.drop_paths_skipped")),
+                    cx,
+                );
+            }
+            return;
+        }
         let translated: Vec<PathBuf> = paths
             .iter()
             .map(|path| PathBuf::from(self.shell_side_path(path)))
@@ -1158,10 +1175,17 @@ impl TerminalView {
     }
 
     /// Saves each image where the shell can open it and types the paths, as
-    /// a text paste; the pane then shows each path as a token. Skipped on
-    /// remote panes whose shell runs on another machine.
-    fn paste_images(&mut self, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
-        if self.exited || self.is_remote() {
+    /// a text paste; the pane then shows each path as a token. Skipped with a
+    /// short notice on remote panes whose shell runs on another machine.
+    fn paste_images(&mut self, images: Vec<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited {
+            return;
+        }
+        if self.is_remote() {
+            window.push_notification(
+                Notification::info(language::text(cx, "terminal.relay.paste_image_skipped")),
+                cx,
+            );
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -2414,7 +2438,8 @@ mod tests {
     }
 
     /// Pasting an image into a remote (relay) pane does nothing: it writes
-    /// no local temp file and sends no local path over the relay.
+    /// no local temp file, sends no local path over the relay, and tells the
+    /// user why with a short notice.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn pasting_an_image_on_a_remote_pane_is_skipped(cx: &mut gpui::TestAppContext) {
@@ -2422,19 +2447,30 @@ mod tests {
         use std::net::{TcpListener, TcpStream};
         use std::time::{Duration, Instant};
 
-        use gpui_kit::{ClipboardEntry, ClipboardItem, Focusable as _, Image, ImageFormat};
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{
+            AppContext as _, ClipboardEntry, ClipboardItem, Focusable as _, Image, ImageFormat,
+        };
         use pi_rpc::remote::{Connection, Stream};
 
         cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_nonblocking(true).unwrap();
         let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
-        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
-            let terminal = crate::features::remote::RelayTerminal::for_test(connection, "shell");
-            super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            });
+            built = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
         });
+        let view = built.expect("the terminal was built");
         cx.update(|window, cx| {
             window.activate_window();
             view.focus_handle(cx).focus(window, cx);
@@ -2459,7 +2495,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let (temp_count, pasted_count) = view.read_with(&cx, |view, _| {
+        let (temp_count, pasted_count) = view.read_with(cx, |view, _| {
             (view.temp_images.0.len(), view.pasted.borrow().len())
         });
         assert_eq!(temp_count, 0, "remote paste must not create temp PNGs");
@@ -2471,6 +2507,78 @@ mod tests {
         assert!(
             !sent.contains("terminal_input") && !sent.contains("gentle-shell-image"),
             "remote paste must not send local paths over the relay: {sent:?}"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "remote image paste must show a short notice explaining why it was skipped"
+        );
+    }
+
+    /// Dropping Finder files (`ExternalPaths`) on a remote (relay) pane is
+    /// skipped so local host paths are never typed into another machine's
+    /// shell, and a short notice tells the user why.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_finder_drop_on_a_remote_pane_is_skipped_with_a_notice(cx: &mut gpui::TestAppContext) {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, ExternalPaths, FileDropEvent};
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        let local_file = std::path::PathBuf::from("/tmp/My Local File.txt");
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![local_file].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("My Local File"),
+            "relay Finder drop must not send local host paths over the relay: {sent:?}"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "relay Finder drop must show a short notice explaining why it was skipped"
         );
     }
 

@@ -104,10 +104,17 @@ fn image_dimensions_within_cap(bytes: &[u8]) -> Option<(usize, usize)> {
 /// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
 /// they aren't an image, or are over the cap.
 pub(super) fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
+    as_png_with_decoder(bytes, image::load_from_memory)
+}
+
+fn as_png_with_decoder(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8]) -> image::ImageResult<image::DynamicImage>,
+) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     // Reject oversized dimensions from the header before allocating pixel buffers.
     image_dimensions_within_cap(bytes)?;
-    let picture = image::load_from_memory(bytes).ok()?;
+    let picture = decode(bytes).ok()?;
     let rgba = picture.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     if !within_image_cap(width, height) {
@@ -156,7 +163,7 @@ fn write_image(dir: &Path, bytes: &[u8], pid: u32, serial: u64) -> Option<String
 
 /// Removes leftover `gentle-shell-image-*.png` files left in the temp folder
 /// by crashed or force-quit launches, without touching active instances.
-pub(crate) fn sweep_stale_temp_images() {
+pub(super) fn sweep_stale_temp_images() {
     sweep_stale_temp_images_in(
         &std::env::temp_dir(),
         std::process::id(),
@@ -446,6 +453,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sweep_stale_temp_images_keeps_other_users_live_pid_on_macos() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs-terminal-sweep-pid1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid1_file = dir.join("gentle-shell-image-1-1.png");
+        std::fs::write(&pid1_file, b"png").unwrap();
+
+        super::sweep_stale_temp_images_in(
+            &dir,
+            std::process::id(),
+            crate::features::screen::process_alive,
+            std::time::SystemTime::now(),
+        );
+        let survived = pid1_file.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            survived,
+            "PID 1 (EPERM on macOS) must be treated as alive and not swept"
+        );
+    }
+
     #[test]
     fn as_png_rejects_oversized_header_before_decoding() {
         fn crc32(bytes: &[u8]) -> u32 {
@@ -502,6 +538,34 @@ mod tests {
         );
         let huge = ihdr_only_png(50_000, 50_000);
         assert_eq!(super::image_dimensions_within_cap(&huge), None);
-        assert!(super::as_png(&huge).is_none());
+        assert!(
+            super::as_png_with_decoder(&huge, |_| {
+                panic!("decoder must not run for an oversized header")
+            })
+            .is_none()
+        );
+
+        let over_cap = super::super::images::MAX_IMAGE_SIDE + 1;
+        let mut valid_wide = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(over_cap as u32, 1, vec![0; 4 * over_cap])
+            .unwrap()
+            .write_to(&mut valid_wide, image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            super::as_png_with_decoder(valid_wide.get_ref(), |_| {
+                panic!("decoder must not run for a valid oversized PNG")
+            })
+            .is_none()
+        );
+        assert!(super::as_png(valid_wide.get_ref()).is_none());
+
+        let small = super::super::tests::png_bytes(2);
+        let mut decoded = false;
+        let converted = super::as_png_with_decoder(&small, |bytes| {
+            decoded = true;
+            image::load_from_memory(bytes)
+        });
+        assert!(decoded, "in-cap PNG must proceed to the decoder");
+        assert!(converted.is_some());
     }
 }
