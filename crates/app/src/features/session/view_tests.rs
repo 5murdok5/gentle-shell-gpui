@@ -74,6 +74,27 @@ fn tab_in(
     })
 }
 
+/// [`tab`] as the workspace draws a pane: its live layer over it, where the
+/// conversation's indicators are painted.
+fn pane_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let cwd = std::env::temp_dir();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        Pane(cx.new(|cx| {
+            let mut view = SessionView::new(cwd, None, window, cx, false);
+            view.backend.started = true;
+            view.usage.context_test_ready = true;
+            view.usage.context_stats_received = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |pane, _| pane.0.clone());
+    (view, cx)
+}
+
 /// The same tab in a window with the app's root, so a warning it raises is
 /// shown (and can be counted): [`warnings`].
 fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
@@ -6542,10 +6563,8 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
 
 /// A tab as the workspace pane draws it: the agent's view, cached, with its
 /// live layer over it.
-#[cfg(unix)]
 struct Pane(Entity<SessionView>);
 
-#[cfg(unix)]
 impl gpui_kit::Render for Pane {
     fn render(
         &mut self,
@@ -7012,6 +7031,136 @@ fn task_panel_warning_is_below_its_title(cx: &mut TestAppContext) {
         note.top() >= title.bottom(),
         "warning follows the title on a second line"
     );
+}
+
+/// #909: the drawer rises from behind the composer over the end of the
+/// conversation, where the Working indicator sits. The sheet covers the
+/// indicator instead of the indicator painting on top of it.
+#[gpui::test]
+fn the_task_drawer_covers_the_working_indicator(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Drawer, cx)
+    });
+    view.update(cx, |view, cx| {
+        for i in 0..12 {
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(format!("Answer {i}."))],
+                streaming: false,
+                error: None,
+            });
+        }
+        // Between tool calls: the pulse at the end of the conversation.
+        view.transcript.running = true;
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    cx.run_until_parked();
+    let indicator = cx
+        .debug_bounds("working-indicator")
+        .expect("the Working indicator is drawn");
+
+    // Tasks arrive; the drawer's ring opens the sheet over that place.
+    let task = |title: &str, status: &str| gentle_core::tools::TodoTask {
+        title: title.into(),
+        status: status.into(),
+        note: None,
+    };
+    view.update(cx, |view, cx| {
+        view.apply_todo(
+            vec![
+                task("Read the code", "done"),
+                task("Write the fix", "in_progress"),
+                task("Run the tests", "pending"),
+            ],
+            cx,
+        );
+        view.todo.open = true;
+        view.todo.motion_from = 1.;
+        view.todo.motion_to = 1.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let sheet = cx
+        .debug_bounds("todo-drawer-sheet")
+        .expect("the drawer is open");
+    assert!(
+        sheet.contains(&indicator.center()),
+        "the open drawer lies over the Working indicator: sheet {sheet:?}, indicator {indicator:?}"
+    );
+    assert!(
+        !drawn(cx, "working-indicator"),
+        "the drawer covers the Working indicator"
+    );
+
+    // Shut, the indicator is back where it was.
+    view.update(cx, |view, cx| {
+        view.todo.open = false;
+        view.todo.motion_from = 0.;
+        view.todo.motion_to = 0.;
+        cx.notify();
+    });
+    assert_eq!(cx.debug_bounds("working-indicator"), Some(indicator));
+}
+
+/// The drawer's sheet tucks under the top of the composer, which paints
+/// over that strip: the light round Pill's Stop button, near the top, stays
+/// lit while the sheet is open and while it slides out from under the box.
+#[gpui::test]
+fn the_task_drawer_leaves_the_composers_action_ring_lit(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Drawer, cx);
+        super::input_style::set_test_style(gentle_core::input_style::InputStyle::Pill, cx);
+    });
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let ring = cx
+        .debug_bounds("action-ring")
+        .expect("the agent works: the ring runs round Stop");
+
+    let task = |title: &str, status: &str| gentle_core::tools::TodoTask {
+        title: title.into(),
+        status: status.into(),
+        note: None,
+    };
+    view.update(cx, |view, cx| {
+        view.apply_todo(
+            vec![
+                task("Write the fix", "in_progress"),
+                task("Run the tests", "pending"),
+            ],
+            cx,
+        );
+        view.todo.open = true;
+    });
+    // Open, then early in the rise, when the sheet is still mostly under
+    // the composer.
+    for morph in [1., 0.1] {
+        view.update(cx, |view, cx| {
+            view.todo.motion_from = morph;
+            view.todo.motion_to = morph;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let sheet = cx
+            .debug_bounds("todo-drawer-sheet")
+            .expect("the drawer is out");
+        let composer = cx.debug_bounds("composer-box").expect("the composer");
+        assert_eq!(
+            cx.debug_bounds("action-ring"),
+            Some(ring),
+            "at {morph}: the ring stays lit; sheet {sheet:?}, composer {composer:?}, ring {ring:?}"
+        );
+    }
 }
 
 #[gpui::test]

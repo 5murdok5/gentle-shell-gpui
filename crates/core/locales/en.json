@@ -2890,6 +2890,7 @@
   "memory.empty.no_match": "No memories match.",
   "memory.empty.nothing": "Nothing remembered for this project yet. el Gentleman saves decisions, bugs and discoveries here as you work.",
   "memory.error.answered_prefix": "Engram answered",
+  "memory.error.no_answer_prefix": "Engram didn't answer",
   "memory.error.not_running": "Engram is not running. Gentle Shell starts it with the first session.",
   "memory.error.without_json": "without JSON",
   "memory.header.all_projects": "Engram · all projects",

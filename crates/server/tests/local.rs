@@ -479,7 +479,17 @@ fn an_exiting_shell_leaves_its_background_jobs() {
 fn closing_a_terminal_leaves_what_ignores_hangup_in_the_background() {
     let (_state, client, terminal) = shell_terminal("term-nohup", "/bin/sh");
     let plain = background_job(&client, &terminal, "sleep 300");
-    let nohup = background_job(&client, &terminal, "nohup sleep 300 >/dev/null 2>&1");
+    // The shell's `$!` is the job before `nohup` runs, so a marker taken
+    // from it would let the close below beat the hangup handler. This job
+    // prints its own PID instead: the shell `nohup` execs writes it after
+    // `nohup` made it ignore hangup, and that reading survives the `exec`
+    // that turns it into the `sleep`. Writing to `/dev/tty` keeps it out
+    // of the output `nohup` redirects.
+    let nohup = job(
+        &client,
+        &terminal,
+        "nohup sh -c 'printf \"job-%s-end\\n\" $$ >/dev/tty; exec sleep 300' >/dev/null 2>&1 &\n",
+    );
     let foreground = job(
         &client,
         &terminal,

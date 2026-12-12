@@ -1370,6 +1370,7 @@ impl SessionView {
                         .right_0()
                         .bottom(rems(-offset / 16.))
                         .h(rems(sheet_h / 16.))
+                        .debug_selector(|| "todo-drawer-sheet".into())
                         .rounded_t_xl()
                         .bg(ui::popover_bg())
                         .border_1()
@@ -1422,6 +1423,20 @@ impl SessionView {
                                 .pb(rems(DRAWER_TUCK / 16.))
                                 .gap(rems(TODO_ROW_GAP / 16.))
                                 .children(rows),
+                        )
+                        // The conversation's live indicators (the Working pulse
+                        // at its end) don't show through the sheet. Only its
+                        // part above the composer's top covers: the composer
+                        // paints over the rest, and its own indicators (the
+                        // ring round Stop) stay lit.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom(rems((DRAWER_TUCK + offset) / 16.))
+                                .child(self.live_slots.cover()),
                         ),
                 )
                 .into_any_element(),
