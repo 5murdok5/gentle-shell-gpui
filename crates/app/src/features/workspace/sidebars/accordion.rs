@@ -39,7 +39,7 @@ impl Workspace {
         }
         let sections = self.sidebar_project_sections();
         for section in &sections {
-            let members = section.visible_members(&self.collapsed_project_groups, searching);
+            let members = self.section_members(section, searching);
             let rows = members
                 .iter()
                 .filter_map(|&index| {

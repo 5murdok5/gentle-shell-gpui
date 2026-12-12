@@ -196,7 +196,7 @@ impl Workspace {
 
     /// Workspace indexes in the order the sidebar draws them: a project
     /// group's members together, at its first member's place.
-    fn workspace_sidebar_order(&self) -> Vec<usize> {
+    pub(super) fn workspace_sidebar_order(&self) -> Vec<usize> {
         gentle_core::workspaces::sidebar_order(
             self.spaces
                 .iter()
@@ -495,24 +495,20 @@ impl Workspace {
             .max_by_key(|i| self.spaces[*i].last_active)
     }
 
-    /// Drag a workspace row in the vertical sidebar to reorder workspaces.
+    /// Drag a workspace row in the vertical sidebar to reorder workspaces:
+    /// put them in `order` (`order[new_index]` is the old index).
     /// The shown workspace is tracked by identity and every
     /// workspace-indexed state is remapped (dropped when it has no new
     /// index). Open menus and the badge picker close, since they hold
     /// workspace indexes.
-    pub(super) fn move_workspace(
+    pub(super) fn apply_workspace_order(
         &mut self,
-        from: usize,
-        to: usize,
+        order: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if from == to || from >= self.spaces.len() || to >= self.spaces.len() {
-            return;
-        }
         self.close_popups(window, cx);
-        let order = gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to);
-        let remap = gentle_core::workspaces::workspace_index_remap(&order);
+        let remap = gentle_core::workspaces::workspace_index_remap(order);
 
         let mut old: Vec<Option<Space>> = self.spaces.drain(..).map(Some).collect();
         self.spaces = order
@@ -865,6 +861,23 @@ mod tests {
             assert_eq!(ws.spaces.len(), 1);
             assert_eq!(ws.spaces[ws.current].root, root);
             assert!(ws.overlay.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn grouping_a_folder_targets_its_new_or_existing_workspace(cx: &mut TestAppContext) {
+        let folder = Folder::new("group-folder");
+        let root = folder.0.clone();
+        with_workspace(cx, spaces(&["A"]), 0, move |ws, window, cx| {
+            for group in ["P", "Q"] {
+                ws.show_folder(root.clone(), window, cx);
+                ws.assign_workspace_to_group(ws.current, group, cx);
+                assert_eq!(ws.spaces.len(), 2);
+                assert_eq!(ws.spaces[0].project_group, None);
+                assert_eq!(ws.spaces[ws.current].root, root);
+                assert_eq!(ws.spaces[ws.current].project_group.as_deref(), Some(group));
+                ws.switch_workspace(0, window, cx);
+            }
         });
     }
 

@@ -1957,6 +1957,7 @@
   "workspace.layout.restore_split_why": "Show all panes",
   "workspace.group.badge": "Icon or logo…",
   "workspace.group.choose_logo": "Choose image…",
+  "workspace.group.logo_rejected": "That image can’t be used as a logo. Choose a PNG, JPEG, GIF, WebP, ICO or SVG file of up to 1 MB.",
   "workspace.group.logo_label": "Logo image",
   "workspace.group.new_workspace": "Open folder in group…",
   "workspace.group.rename": "Rename group",

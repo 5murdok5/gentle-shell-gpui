@@ -690,10 +690,11 @@ impl Workspace {
         }
     }
 
-    /// Cancel the workspace rename without moving focus (used when the UI
+    /// Cancel the workspace or group rename without moving focus (used when the UI
     /// context that held the field is going away, e.g. layout toggle).
     pub(super) fn cancel_workspace_rename_state(&mut self, cx: &mut Context<Self>) {
-        if self.workspace_rename.take().is_some() {
+        let group = self.group_rename.take().is_some();
+        if self.workspace_rename.take().is_some() || group {
             cx.notify();
         }
     }
@@ -862,8 +863,24 @@ impl Workspace {
         let Some(group) = self.spaces.get(to).map(|space| space.project_group.clone()) else {
             return;
         };
+        let drawn = self.workspace_sidebar_order();
+        let (Some(from_at), Some(to_at)) = (
+            drawn.iter().position(|&index| index == from),
+            drawn.iter().position(|&index| index == to),
+        ) else {
+            return;
+        };
+        // Leaving a project puts the workspace before the loose row. Removing
+        // the source first shifts that row up one place on a downward drag.
+        let leaving = self.spaces[from].project_group.is_some() && group.is_none();
+        let target = if leaving && from_at < to_at {
+            to_at - 1
+        } else {
+            to_at
+        };
         self.spaces[from].project_group = group;
-        self.move_workspace(from, to, window, cx);
+        let order = gentle_core::workspaces::reorder_drawn(&drawn, from_at, target);
+        self.apply_workspace_order(&order, window, cx);
     }
 
     /// A workspace dropped on a group's header joins it as its last member,
@@ -881,14 +898,16 @@ impl Workspace {
         if space.project_group.as_deref() == Some(name) {
             return;
         }
-        let last = self
-            .spaces
+        let drawn = self.workspace_sidebar_order();
+        let last = drawn
             .iter()
-            .rposition(|space| space.project_group.as_deref() == Some(name));
+            .rposition(|&index| self.spaces[index].project_group.as_deref() == Some(name));
+        let from_at = drawn.iter().position(|&index| index == from);
         self.assign_workspace_to_group(from, name, cx);
-        if let Some(last) = last {
-            let to = if from < last { last } else { last + 1 };
-            self.move_workspace(from, to, window, cx);
+        if let (Some(last), Some(from_at)) = (last, from_at) {
+            let to = if from_at < last { last } else { last + 1 };
+            let order = gentle_core::workspaces::reorder_drawn(&drawn, from_at, to);
+            self.apply_workspace_order(&order, window, cx);
         }
     }
 
@@ -924,23 +943,9 @@ impl Workspace {
                 return;
             };
             let Some(path) = paths.pop() else { return };
-            let root = workspaces::root_key(path);
             let _ = this.update_in(cx, |this, window, cx| {
-                let existing = this
-                    .spaces
-                    .iter()
-                    .position(|space| workspaces::root_key(space.root.clone()) == root);
-                let index = match existing {
-                    Some(index) => {
-                        this.switch_workspace(index, window, cx);
-                        index
-                    }
-                    None => {
-                        this.create_workspace(None, root, window, cx);
-                        this.current
-                    }
-                };
-                this.assign_workspace_to_group(index, &name, cx);
+                this.show_folder(path, window, cx);
+                this.assign_workspace_to_group(this.current, &name, cx);
             });
         })
         .detach();
@@ -1084,5 +1089,148 @@ mod tests {
             let named_x = ws.project_group_styles.iter().filter(|s| s.name == "X");
             assert_eq!(named_x.count(), 1);
         });
+    }
+
+    /// Saved order [w1(P), w2, w3(P), w4], drawn as P{w1, w3}, w2, w4.
+    fn grouped_four(ws: &mut Workspace) {
+        let names = ["w1", "w2", "w3", "w4"];
+        ws.spaces = names
+            .iter()
+            .map(|name| Space::new((*name).into(), std::env::temp_dir()))
+            .collect();
+        ws.spaces[0].project_group = Some("P".into());
+        ws.spaces[2].project_group = Some("P".into());
+        ws.current = 0;
+    }
+
+    /// Names in saved order, each with its group, and the saved order must
+    /// equal the order the sidebar draws.
+    fn saved(ws: &Workspace) -> Vec<(String, Option<String>)> {
+        assert_eq!(
+            ws.workspace_sidebar_order(),
+            (0..ws.spaces.len()).collect::<Vec<_>>(),
+            "saved order differs from the drawn one"
+        );
+        ws.spaces
+            .iter()
+            .map(|s| (s.name.clone(), s.project_group.clone()))
+            .collect()
+    }
+
+    fn entry(name: &str, group: Option<&str>) -> (String, Option<String>) {
+        (name.into(), group.map(Into::into))
+    }
+
+    /// Dragging a row up onto another takes its place, as it does without
+    /// groups: w2 lands above w3, inside P.
+    #[::gpui::test]
+    fn dropping_up_on_a_row_lands_above_it(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update(&mut cx, |ws, _| grouped_four(ws));
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(1, 2, window, cx)));
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w1", Some("P")),
+                    entry("w2", Some("P")),
+                    entry("w3", Some("P")),
+                    entry("w4", None)
+                ]
+            );
+        });
+    }
+
+    /// Leaving P for a loose row places w3 immediately before w2.
+    #[::gpui::test]
+    fn dropping_down_out_of_a_project_lands_above_the_loose_row(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update(&mut cx, |ws, _| grouped_four(ws));
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(2, 1, window, cx)));
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w1", Some("P")),
+                    entry("w3", None),
+                    entry("w2", None),
+                    entry("w4", None)
+                ]
+            );
+        });
+    }
+
+    #[::gpui::test]
+    fn dropping_down_within_a_project_lands_below_the_target(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update(&mut cx, |ws, _| grouped_four(ws));
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(0, 2, window, cx)));
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w3", Some("P")),
+                    entry("w1", Some("P")),
+                    entry("w2", None),
+                    entry("w4", None)
+                ]
+            );
+            assert_eq!(ws.current, 1);
+        });
+    }
+
+    /// A drop on a group header appends to the group as drawn.
+    #[::gpui::test]
+    fn dropping_on_a_group_joins_it_as_its_last_member(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update(&mut cx, |ws, _| grouped_four(ws));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_workspace_on_group(3, "P", window, cx))
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w1", Some("P")),
+                    entry("w3", Some("P")),
+                    entry("w4", Some("P")),
+                    entry("w2", None)
+                ]
+            );
+        });
+        // Draw w2 above the entire group: w2, P{w1, w3}, w4.
+        ws.update(&mut cx, |ws, _| {
+            grouped_four(ws);
+            ws.spaces.swap(0, 1);
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_workspace_on_group(0, "P", window, cx))
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w1", Some("P")),
+                    entry("w3", Some("P")),
+                    entry("w2", Some("P")),
+                    entry("w4", None)
+                ]
+            );
+        });
+    }
+
+    /// Switching layouts drops a group rename too: its field is no longer
+    /// drawn, so it must not stay alive.
+    #[::gpui::test]
+    fn cancelling_the_rename_state_drops_a_group_rename(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.start_group_rename("G".into(), window, cx);
+                assert!(ws.group_rename.is_some());
+                ws.cancel_workspace_rename_state(cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert!(ws.group_rename.is_none()));
     }
 }

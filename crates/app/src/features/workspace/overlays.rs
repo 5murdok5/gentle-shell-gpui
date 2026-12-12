@@ -87,11 +87,12 @@ impl Workspace {
         self.show_overlay(Overlay::Palette(view), subscription, window, cx);
     }
 
-    /// Every workspace as the switcher lists it, with what its agents do.
+    /// Every workspace as the switcher lists it, in the order the sidebar
+    /// draws them, with what its agents do.
     pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
-        self.spaces
-            .iter()
-            .enumerate()
+        self.workspace_sidebar_order()
+            .into_iter()
+            .map(|index| (index, &self.spaces[index]))
             .map(|(index, space)| WorkspaceRow {
                 index,
                 name: space.name.clone(),

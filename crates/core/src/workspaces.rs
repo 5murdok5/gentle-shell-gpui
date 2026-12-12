@@ -201,6 +201,17 @@ pub fn reorder_workspaces(count: usize, from: usize, to: usize) -> Vec<usize> {
     order
 }
 
+/// The stored order after moving the workspace drawn at `from` to the drawn
+/// position `to`, as [`reorder_workspaces`] does for stored positions.
+/// `drawn` is [`sidebar_order`]; the result is a stored order (position
+/// `new_index` holds the old index that now sits there).
+pub fn reorder_drawn(drawn: &[usize], from: usize, to: usize) -> Vec<usize> {
+    reorder_workspaces(drawn.len(), from, to)
+        .into_iter()
+        .map(|at| drawn[at])
+        .collect()
+}
+
 /// One step from `current` (forward or back, wrapping around) to the nearest
 /// other item `marked` holds as `true`: every workspace in sidebar order, or
 /// a workspace's agent tabs. `None` when no other item is marked (zero or one
@@ -1014,6 +1025,18 @@ mod tests {
         assert_eq!(reorder_workspaces(5, 3, 0), vec![3, 0, 1, 2, 4]);
         assert_eq!(reorder_workspaces(3, 1, 1), vec![0, 1, 2]);
         assert_eq!(reorder_workspaces(3, 5, 0), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn reorder_drawn_moves_within_the_drawn_order() {
+        // Stored [w0(P), w1, w2(P), w3] is drawn 0, 2, 1, 3.
+        let drawn = [0, 2, 1, 3];
+        // w1 (drawn at 2) onto w2 (drawn at 1) takes its place.
+        assert_eq!(reorder_drawn(&drawn, 2, 1), vec![0, 1, 2, 3]);
+        // These are final positions, after the caller chooses the drop side.
+        assert_eq!(reorder_drawn(&drawn, 1, 2), vec![0, 1, 2, 3]);
+        assert_eq!(reorder_drawn(&drawn, 3, 1), vec![0, 3, 2, 1]);
+        assert_eq!(reorder_drawn(&drawn, 1, 1), vec![0, 2, 1, 3]);
     }
 
     #[test]

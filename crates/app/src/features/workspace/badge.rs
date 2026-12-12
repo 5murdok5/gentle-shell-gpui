@@ -30,8 +30,11 @@ pub(super) enum BadgeTarget {
 }
 
 /// Where a project group's copied logos live: `<app data>/group-logos/`.
+/// Resolved once: every header with a logo asks for it on each render.
 pub(super) fn group_logo_dir() -> Option<PathBuf> {
-    crate::shared::data_dir::app().map(|dir| dir.join("group-logos"))
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| crate::shared::data_dir::app().map(|dir| dir.join("group-logos")))
+        .clone()
 }
 
 /// A saved logo's path. Only plain file names the app wrote are accepted.
@@ -286,7 +289,7 @@ impl Workspace {
     }
 
     /// Pick an image for project group `name`'s logo. A file that is not a
-    /// supported image leaves the group as it was.
+    /// supported image (or is too large) leaves the group as it was and says so.
     fn choose_group_logo(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -305,6 +308,10 @@ impl Workspace {
                 .spawn(async move { save_group_logo(&path) })
                 .await;
             let Ok(file) = saved else {
+                let _ = cx.update(|window, cx| {
+                    let text = language::text(cx, "workspace.group.logo_rejected");
+                    window.push_notification(Notification::error(text), cx);
+                });
                 return;
             };
             let _ = this.update(cx, |this, cx| {
