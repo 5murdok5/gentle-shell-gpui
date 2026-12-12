@@ -28,8 +28,31 @@ const STDERR_LINES: usize = 40;
 
 impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
-    /// repaint once.
+    /// repaint at once (tests feed batches this way).
+    #[cfg(test)]
     pub(super) fn handle_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = Incoming>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_batch(batch, window, cx);
+        cx.notify();
+    }
+
+    /// [`Self::handle_batch`] for the backend's stream: the repaint comes at
+    /// the stream's pace ([`crate::shared::ui::repaint_stream`]).
+    pub(super) fn stream_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = Incoming>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_batch(batch, window, cx);
+        crate::shared::ui::repaint_stream(self, |this| &mut this.stream_pace, cx);
+    }
+
+    fn apply_batch(
         &mut self,
         batch: impl IntoIterator<Item = Incoming>,
         window: &mut Window,
@@ -48,7 +71,6 @@ impl SessionView {
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
-        cx.notify();
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -123,7 +145,11 @@ impl SessionView {
                     }
                 }
             }
-            Some(pi_rpc::remote::RECONNECTING) => self.reconnecting = true,
+            Some(pi_rpc::remote::RECONNECTING) => {
+                self.reconnecting = true;
+                self.waking = None;
+                self.wake_asked = false;
+            }
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }

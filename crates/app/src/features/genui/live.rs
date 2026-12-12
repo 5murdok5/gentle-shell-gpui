@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use super::diagram::SendState;
 use super::panel::{Body, PanelView};
 use crate::features::git;
-use crate::shared::ui;
+use crate::shared::{language, ui};
 
 /// How often a live card looks at the clock: it reads a source that is
 /// due and redraws ("updated … ago"; a redraw also tells it is on screen).
@@ -596,11 +596,18 @@ impl PanelView {
         } else {
             ui::success()
         };
-        let tip = state
-            .error
-            .clone()
-            .unwrap_or_else(|| format!("From {}", source_text(&state.spec)));
+        let tip = state.error.clone().unwrap_or_else(|| {
+            language::text(cx, "genui.live.from").replace("{}", &source_text(&state.spec))
+        });
         let consented = state.gate.as_ref().is_none_or(Gate::may_run);
+        let pause_tip = language::text(
+            cx,
+            if state.paused {
+                "genui.live.resume"
+            } else {
+                "genui.live.pause"
+            },
+        );
         Some(
             h_flex()
                 .flex_shrink_0()
@@ -634,7 +641,7 @@ impl PanelView {
                                 } else {
                                     IconName::Pause
                                 }))
-                                .tooltip(if state.paused { "Resume" } else { "Pause" })
+                                .tooltip(pause_tip)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
                         ),
                     )
@@ -657,6 +664,8 @@ impl PanelView {
                 .child(text)
         };
         let panel = div().absolute().left_2().right_2().top_2();
+        let workspace = language::text(cx, "genui.live.workspace");
+        let cwd = command.cwd.as_deref().unwrap_or(&workspace);
         match gate.consent() {
             Consent::Ask => Some(
                 panel
@@ -674,7 +683,7 @@ impl PanelView {
                                     .text_size(rems(12. / 16.))
                                     .text_color(ui::warning())
                                     .child(Icon::new(IconName::Terminal).xsmall())
-                                    .child("Allow this UI to run a command?"),
+                                    .child(language::text(cx, "genui.live.consent_title")),
                             )
                             .child(
                                 v_flex()
@@ -682,11 +691,11 @@ impl PanelView {
                                     .text_size(rems(12. / 16.))
                                     .text_color(ui::muted())
                                     .child(code(command.cmd.clone()).whitespace_normal())
-                                    .child(format!(
-                                        "every {} s in {}, while this card is on screen",
-                                        state.spec.interval,
-                                        command.cwd.as_deref().unwrap_or("the workspace")
-                                    )),
+                                    .child(
+                                        language::text(cx, "genui.live.every")
+                                            .replacen("{}", &state.spec.interval.to_string(), 1)
+                                            .replacen("{}", cwd, 1),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -694,7 +703,7 @@ impl PanelView {
                                     .child(div().flex_1())
                                     .child(consent_button(
                                         "genui-live-deny",
-                                        "Deny",
+                                        language::text(cx, "genui.live.deny"),
                                         false,
                                         cx.listener(|this, _, _, cx| {
                                             this.decide(Decision::Deny, cx)
@@ -702,7 +711,7 @@ impl PanelView {
                                     ))
                                     .child(consent_button(
                                         "genui-live-allow-session",
-                                        "Always for this session",
+                                        language::text(cx, "genui.live.allow_session"),
                                         false,
                                         cx.listener(|this, _, _, cx| {
                                             this.decide(Decision::Session, cx)
@@ -710,7 +719,7 @@ impl PanelView {
                                     ))
                                     .child(consent_button(
                                         "genui-live-allow-once",
-                                        "Allow once",
+                                        language::text(cx, "genui.live.allow_once"),
                                         true,
                                         cx.listener(|this, _, _, cx| {
                                             this.decide(Decision::Once, cx)
@@ -735,15 +744,14 @@ impl PanelView {
                             .text_color(ui::muted())
                             .child(Icon::new(IconName::Ban).xsmall())
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("Not running {}", command.cmd)),
+                                div().flex_1().min_w_0().truncate().child(
+                                    language::text(cx, "genui.live.not_running")
+                                        .replace("{}", &command.cmd),
+                                ),
                             )
                             .child(consent_button(
                                 "genui-live-ask-again",
-                                "Ask again",
+                                language::text(cx, "genui.live.ask_again"),
                                 false,
                                 cx.listener(|this, _, _, cx| this.ask_again(cx)),
                             )),
@@ -757,7 +765,7 @@ impl PanelView {
 
 fn consent_button(
     id: &'static str,
-    label: &'static str,
+    label: String,
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {

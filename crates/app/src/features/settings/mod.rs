@@ -471,6 +471,9 @@ impl SettingsView {
         if self.page != page {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
+            if page == SettingsPage::RemoteAccess {
+                crate::features::remote::refresh_idle_timeouts(cx);
+            }
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);
@@ -537,6 +540,7 @@ impl SettingsView {
     /// serve.
     fn reload_with(&mut self, refresh_updates: bool, cx: &mut Context<Self>) {
         self.ask_shell_status(cx);
+        let refresh_updates = self.follow_runs_on(refresh_updates, cx).retry;
         let shell_updates = self.ask_update_status(refresh_updates, cx);
         if !shell_updates {
             self.shell_updates.status = None;

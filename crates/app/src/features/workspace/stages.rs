@@ -801,6 +801,16 @@ impl Workspace {
                 .filter(|id| self.panes.get(id).is_some_and(|p| p.session.is_some()))
                 .collect()
         };
+        // Every agent pane hears what its server last listed of its session
+        // (asleep: it starts its agent for any message of the tab), and the
+        // one on screen wakes it. Both only act on a change.
+        for (id, pane) in &self.panes {
+            let Some(session) = &pane.session else {
+                continue;
+            };
+            let on_screen = shown.contains(id);
+            session.update(cx, |session, cx| session.sync_sleep(on_screen, cx));
+        }
         if shown == self.web_shown {
             return;
         }

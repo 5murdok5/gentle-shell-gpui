@@ -169,7 +169,7 @@ impl Seen {
                     Activity::Working if !reached => Activity::Idle,
                     state => state,
                 };
-                json!({
+                let mut entry = json!({
                     "id": session.id,
                     "title": session.title,
                     "cwd": session.cwd,
@@ -177,7 +177,11 @@ impl Seen {
                     "since": session.since,
                     "error": session.error,
                     "restored": session.restored,
-                })
+                });
+                if session.hibernated {
+                    entry["hibernated"] = json!(true);
+                }
+                entry
             })
             .collect();
         json!({
@@ -1256,7 +1260,8 @@ fn host_name() -> String {
     named(
         status.as_ref().ok().and_then(|status| status.machine()),
         || {
-            let mut command = std::process::Command::new("hostname");
+            // No console window of its own on Windows, like the tailscale CLI.
+            let mut command = pi_rpc::command("hostname");
             command.stdin(std::process::Stdio::null());
             pi_rpc::output_within(&mut command, Duration::from_secs(5))
                 .filter(|(ok, _)| *ok)
@@ -1370,6 +1375,29 @@ mod tests {
             (&json!("connected"), &json!(10_000), &json!("linux"))
         );
         assert_eq!(entry["sessions"][0]["state"], "working");
+    }
+
+    #[test]
+    fn the_phone_feed_only_marks_hibernated_sessions() {
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        seen.listed(wire::parse_sessions(&json!({
+            "type": "sessions",
+            "sessions": [
+                {"id": "asleep", "title": "Asleep", "state": "idle", "hibernated": true},
+                {"id": "awake", "title": "Awake", "state": "idle"},
+            ],
+        })));
+
+        let entry = seen.to_json(THIS, "studio", true);
+        let sessions = entry["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["id"], "asleep");
+        assert_eq!(sessions[0]["state"], "idle");
+        assert_eq!(sessions[0]["hibernated"], true);
+        assert_eq!(sessions[1]["id"], "awake");
+        assert_eq!(sessions[1]["state"], "idle");
+        assert_eq!(sessions[1].get("hibernated"), None);
     }
 
     #[test]

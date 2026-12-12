@@ -110,18 +110,20 @@ impl SettingsView {
                     .rounded_lg()
                     .bg(ui::warning().opacity(0.08))
                     .text_xs()
-                    .child(div().text_color(ui::muted()).child(
-                        "If the app closed by itself, its crash log says what failed: \
-                         attach it too. Read it first, the error may quote text from \
-                         the app.",
-                    ))
+                    .child(div().text_color(ui::muted()).child(language::text(
+                        cx,
+                        "settings.general.diagnostics.crash_hint",
+                    )))
                     .child(
                         h_flex().child(
                             ActionButton::new("diagnostics-crash-log")
                                 .secondary()
                                 .small()
                                 .icon(Icon::new(IconName::FileText))
-                                .label("Show crash log")
+                                .label(language::text(
+                                    cx,
+                                    "settings.general.diagnostics.show_crash_log",
+                                ))
                                 .on_click(move |_, _, cx| cx.reveal_path(&path)),
                         ),
                     ),

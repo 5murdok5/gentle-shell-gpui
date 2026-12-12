@@ -1,6 +1,6 @@
 //! Manual intake, replies and durable run intent for an existing bot.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -39,12 +39,12 @@ pub fn definition(paths: &Paths, bot_id: &str) -> Result<BotDefinition, String> 
 pub fn check_deletable(
     paths: &Paths,
     bot_id: &str,
-    launching: &HashSet<String>,
+    launching: &HashMap<String, String>,
 ) -> Result<(), String> {
     definition(paths, bot_id)?;
     let history = paths.bot_assignments(bot_id);
     for assignment in list(&history, bot_id)? {
-        if launching.contains(&assignment.id) {
+        if launching.contains_key(&assignment.id) {
             return Err(
                 "a private bot assignment is being launched; try again once it has started".into(),
             );
@@ -364,15 +364,15 @@ mod tests {
             &|_, _| false,
         )
         .unwrap();
-        let mut launching = HashSet::new();
+        let mut launching = HashMap::new();
         assert_eq!(check_deletable(&paths, &bot, &launching), Ok(()));
-        launching.insert(assignment.id);
+        launching.insert(assignment.id, "fedcba0987654321".into());
         assert_eq!(
             check_deletable(&paths, &bot, &launching),
             Err("a private bot assignment is being launched; try again once it has started".into())
         );
         assert_eq!(
-            check_deletable(&paths, "0123456789abcdef", &HashSet::new()),
+            check_deletable(&paths, "0123456789abcdef", &HashMap::new()),
             Err("private bot not found".into())
         );
         let _ = fs::remove_dir_all(&dir);

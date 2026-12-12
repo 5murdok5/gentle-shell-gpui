@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 gentle-core = { path = "../core" }
 pi-rpc = { path = "../pi-rpc" }
-gpui-kit = { version = "0.9.0", features = ["syntect"] }
+gpui-kit = { version = "0.9.1", features = ["syntect"] }
 smol = "2"
 dirs = "7"
 regex.workspace = true
@@ -40,7 +40,7 @@ tar = "0.4"
 # its macOS and Linux builds come as .tar.xz (lzma-rs).
 fontdb = "0.23"
 lzma-rs = "0.3"
-rquickjs = "0.14.0"
+rquickjs = "0.15.0"
 # Theme scene previews for agents: a frame's shapes as SVG, rasterized to PNG
 # (the same resvg GPUI draws icons with).
 resvg = { version = "0.46", default-features = false, features = ["text", "raster-images"] }
@@ -59,7 +59,7 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # own `test-support`: the Kit's also names its optional `gpui-fast` backend,
 # whose pinned dependencies Cargo would then resolve into the lockfile.
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
 
 # The X11 window icon (GPUI's `WindowOptions::icon`), and the in-app browser
 # for the Gentle Design canvas: WebKitGTK as a child of the X11 window (GTK's

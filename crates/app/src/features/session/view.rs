@@ -23,7 +23,7 @@ use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
-use gentle_core::todo_view::TodoStyle;
+use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_visible};
@@ -32,6 +32,7 @@ mod activity;
 mod cards;
 mod composer;
 mod dialogs;
+mod editor_keys;
 mod effort;
 mod history_picker;
 mod links;
@@ -47,13 +48,11 @@ mod session_details;
 mod slash_menu;
 mod todo_board;
 mod todo_island;
-/// Room the message rail takes on the conversation's left edge.
-const RAIL_GUTTER: f32 = 18.;
 pub(super) mod todo_styles;
 mod transcript_list;
 
 pub(super) use activity::parse_rate_limit;
-pub(super) use cards::markdown_custom;
+pub(super) use cards::{custom_markdown, markdown_custom};
 use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -340,24 +339,26 @@ impl SessionView {
         let mut jobs = Vec::new();
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
-            let texts: Vec<(usize, &str)> = match item {
+            let texts: Vec<(usize, std::borrow::Cow<str>)> = match item {
                 Item::Assistant { blocks, .. } => blocks
                     .iter()
                     .enumerate()
                     .filter_map(|(ix, block)| match block {
-                        Block::Text(text) => Some((ix, text.as_str())),
+                        Block::Text(text) => Some((ix, text.as_str().into())),
                         _ => None,
                     })
                     .collect(),
                 // Helpers answer in Markdown, like the assistant.
-                Item::Custom { kind, text, .. } if markdown_custom(kind) => vec![(0, text)],
+                Item::Custom { kind, text, .. } if markdown_custom(kind) => {
+                    vec![(0, custom_markdown(kind, text))]
+                }
                 _ => continue,
             };
             for (block_ix, text) in texts {
                 if !self.markdown.contains_key(&(item_ix, block_ix)) {
                     continue;
                 }
-                let (shown, drawn) = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                let (shown, drawn) = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
                 sync_markdown_block(&mut self.markdown, (item_ix, block_ix), (&shown, drawn), cx);
             }
         }
@@ -387,7 +388,8 @@ impl SessionView {
             Some(Item::Custom { kind, text, .. })
                 if markdown_custom(kind) && !self.markdown.contains_key(&(ix, 0)) =>
             {
-                let shown = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                let text = custom_markdown(kind, text);
+                let shown = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
                 ensure_markdown_block(&mut self.markdown, (ix, 0), (&shown.0, shown.1), cx);
             }
             _ => {}
@@ -1389,6 +1391,9 @@ impl SessionView {
                 if let Some(error) = error {
                     column = column.child(notice_card(NoticeLevel::Error, error));
                 }
+                if let Some(hint) = self.balance_hint(ix, cx) {
+                    column = column.child(hint);
+                }
                 if !*streaming && has_text {
                     column = column
                         .group("assistant")
@@ -1433,13 +1438,7 @@ impl SessionView {
                 kind,
                 text,
                 details,
-            } => {
-                let lines = match self.list.prepared(ix) {
-                    Some(Prepared::Lines(lines)) => *lines,
-                    _ => line_count(text),
-                };
-                self.render_custom(ix, kind, text, details, lines, cx)
-            }
+            } => self.render_custom(ix, kind, text, details, cx),
             Item::CommandOutput { command, notices } => {
                 let lines = match self.list.prepared(ix) {
                     Some(Prepared::Lines(lines)) => *lines,
@@ -1447,8 +1446,44 @@ impl SessionView {
                 };
                 self.render_command_output(ix, command, notices, lines, cx)
             }
-            Item::Notice { level, text } => notice_card(*level, text).into_any_element(),
+            Item::Notice { level, text } => match self.balance_hint(ix, cx) {
+                Some(hint) => v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(notice_card(*level, text))
+                    .child(hint)
+                    .into_any_element(),
+                None => notice_card(*level, text).into_any_element(),
+            },
         }
+    }
+
+    /// Under a request that failed with Z.AI's balance error (code 1113),
+    /// what it means in plain words: the endpoint answered, so the key has no
+    /// plan or balance there. Once per failure: an attempt that is retried
+    /// (the next item repeats the error) leaves it to the last word.
+    fn balance_hint(&self, ix: usize, cx: &App) -> Option<Div> {
+        use gentle_core::provider_region::is_balance_error;
+        let items = &self.transcript.items;
+        let failed = match items.get(ix)? {
+            Item::Assistant {
+                error: Some(error), ..
+            } => is_balance_error(error),
+            Item::Notice {
+                level: NoticeLevel::Error,
+                text,
+            } => is_balance_error(text),
+            _ => false,
+        };
+        let retried =
+            matches!(items.get(ix + 1), Some(Item::Notice { text, .. }) if is_balance_error(text));
+        (failed && !retried).then(|| {
+            notice_card(
+                NoticeLevel::Info,
+                &language::text(cx, "session.view.balance_hint"),
+            )
+            .debug_selector(move || format!("balance-hint-{ix}"))
+        })
     }
 
     /// How far answer `ix` has settled: 0 while the agent writes, rising
@@ -2515,7 +2550,10 @@ impl SessionView {
                     .min_w_0()
                     // The reading width, or the pane's (Configuration ›
                     // Appearance › Conversation width).
-                    .when_some(super::chat_width::cap(760., cx), |d, max| d.max_w(max))
+                    .when_some(
+                        super::chat_width::cap(gentle_core::chat_width::READING_WIDTH, cx),
+                        |d, max| d.max_w(max),
+                    )
                     .map(|d| if narrow { d.px_3() } else { d.px_6() })
                     // The column's top padding before each row.
                     .when(!tight, |d| d.pt(rems(24. / 16.)))
@@ -2581,7 +2619,7 @@ impl Render for SessionView {
         }
         // Where the task list shows (Configuration › Appearance).
         let todo_look = self.todo_style_now(rem_size, cx);
-        let todo_floats = self.todo_panel_floats(rem_size);
+        let todo_floats = self.todo_panel_floats(rem_size, cx);
         let main = v_flex()
             .relative()
             .flex_1()
@@ -2658,6 +2696,28 @@ impl Render for SessionView {
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
                         .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        // A plain click on the conversation's text takes the
+                        // keyboard into that text view, where typing goes
+                        // nowhere: it goes back to the composer (or the
+                        // question waiting for an answer). A selection keeps
+                        // it, for the copy that follows. A field, a button or
+                        // a link the click focused keeps its focus: this runs
+                        // last, after theirs, and only undoes a text view's.
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                let in_text = window
+                                    .context_stack()
+                                    .last()
+                                    .is_some_and(|context| context.contains("TextView"));
+                                if in_text
+                                    && gpui_kit::base::TextSelection::selected_text(window, cx)
+                                        .is_empty()
+                                {
+                                    window.focus(&this.keyboard_target(cx), cx);
+                                }
+                            }),
+                        )
                         // A gutter for the message rail on the left edge.
                         .child(
                             div()

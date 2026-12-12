@@ -231,11 +231,7 @@ impl Workspace {
                 self.run_install(crate::platform::gsd::install, window, cx)
             }
             #[cfg(target_os = "linux")]
-            PaletteAction::DesktopEntry { install } => self.run_install(
-                move || crate::platform::desktop_entry::run(install),
-                window,
-                cx,
-            ),
+            PaletteAction::DesktopEntry { install } => self.run_desktop_entry(install, window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
@@ -618,6 +614,40 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 let note = match result {
                     Ok(message) => Notification::success(message),
+                    Err(message) => Notification::error(message),
+                };
+                window.push_notification(note, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Install or remove the launcher entry. A failed launcher-cache refresh
+    /// leaves the change in place, so it is a warning that stays on screen.
+    #[cfg(target_os = "linux")]
+    fn run_desktop_entry(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::platform::desktop_entry::run(install) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let note = match result {
+                    Ok(outcome) => {
+                        let text = crate::shared::language::text(cx, outcome.key);
+                        match outcome.refresh_error {
+                            None => Notification::success(text),
+                            Some(error) => Notification::warning(
+                                crate::shared::language::text(
+                                    cx,
+                                    "palette.desktop_entry.refresh_failed",
+                                )
+                                .replacen("{}", &text, 1)
+                                .replacen("{}", &error, 1),
+                            )
+                            .autohide(false),
+                        }
+                    }
                     Err(message) => Notification::error(message),
                 };
                 window.push_notification(note, cx);
@@ -1142,6 +1172,14 @@ impl Workspace {
         self.open_settings(window, cx);
         if let Some((Overlay::Settings(view), _)) = &self.overlay {
             view.update(cx, |view, cx| view.show_bug_report(hint, window, cx));
+        }
+    }
+
+    /// Configuration on Where agents run.
+    pub(super) fn open_runs_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_runs_on(cx));
         }
     }
 

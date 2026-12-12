@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // Configuration → Agent UI.
+        Shapes,
         // Configuration → Water reminder.
         Droplets,
         // Configuration → Keyboard.
@@ -374,5 +376,20 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_ui_shapes_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Shapes.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Agent UI icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
     }
 }

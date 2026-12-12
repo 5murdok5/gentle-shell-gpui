@@ -153,6 +153,7 @@ impl MemoryView {
     }
 
     /// The folder it reads for.
+    #[cfg(test)]
     pub fn folder(&self) -> &Folder {
         &self.folder
     }

@@ -14,8 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::store;
-use crate::shared::ui;
 use crate::shared::ui::ScrollArea as _;
+use crate::shared::{language, ui};
 
 pub enum TemplatesEvent {
     /// Show this template in the conversation.
@@ -106,7 +106,9 @@ impl TemplatesView {
         let result = store::dir(cx)
             .ok_or_else(|| "no data folder".to_string())
             .and_then(|dir| store::rename_template(&dir, path, name).map_err(|e| e.to_string()));
-        self.error = result.err().map(|e| format!("Couldn't rename it: {e}"));
+        self.error = result.err().map(|e| {
+            language::text(cx, "genui.templates.rename_failed").replace("{}", &e.to_string())
+        });
         self.reload(cx);
         cx.notify();
     }
@@ -115,9 +117,9 @@ impl TemplatesView {
         let Some((path, _)) = self.list.get(ix) else {
             return;
         };
-        self.error = store::delete_template(path)
-            .err()
-            .map(|e| format!("Couldn't delete it: {e}"));
+        self.error = store::delete_template(path).err().map(|e| {
+            language::text(cx, "genui.templates.delete_failed").replace("{}", &e.to_string())
+        });
         self.reload(cx);
         cx.notify();
     }
@@ -149,7 +151,7 @@ impl Render for TemplatesView {
                     .text_size(rems(14. / 16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::fg())
-                    .child("UI templates"),
+                    .child(language::text(cx, "genui.templates.title")),
             )
             .child(
                 ActionButton::new("genui-templates-close")
@@ -157,7 +159,7 @@ impl Render for TemplatesView {
                     .xsmall()
                     .text_color(ui::muted())
                     .icon(Icon::new(IconName::X))
-                    .tooltip("Close")
+                    .tooltip(language::text(cx, "genui.templates.close"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TemplatesEvent::Close))),
             );
         let rows = self.list.iter().enumerate().map(|(ix, (path, template))| {
@@ -214,7 +216,7 @@ impl Render for TemplatesView {
                         .xsmall()
                         .text_color(ui::muted())
                         .icon(Icon::new(IconName::Pencil))
-                        .tooltip("Rename")
+                        .tooltip(language::text(cx, "genui.templates.rename"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_rename(ix, window, cx)
                         })),
@@ -225,14 +227,14 @@ impl Render for TemplatesView {
                         .xsmall()
                         .text_color(ui::muted())
                         .icon(Icon::new(IconName::Trash))
-                        .tooltip("Delete")
+                        .tooltip(language::text(cx, "genui.templates.delete"))
                         .on_click(cx.listener(move |this, _, _, cx| this.delete(ix, cx))),
                 )
                 .child(
                     ActionButton::new(("genui-template-insert", ix))
                         .secondary()
                         .xsmall()
-                        .label("Insert")
+                        .label(language::text(cx, "genui.templates.insert"))
                         .on_click(cx.listener(move |this, _, _, cx| this.insert(ix, cx))),
                 )
         });
@@ -257,10 +259,7 @@ impl Render for TemplatesView {
                                 .text_size(rems(12. / 16.))
                                 .text_color(ui::muted())
                                 .whitespace_normal()
-                                .child(
-                                    "No templates yet. Save one from a surface's Export menu \
-                                     (Save as template).",
-                                ),
+                                .child(language::text(cx, "genui.templates.empty")),
                         )
                     }),
             )

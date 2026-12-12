@@ -13,6 +13,7 @@ use crate::features::files::FileView;
 use crate::features::history::HistoryView;
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
+use crate::shared::language;
 use crate::shared::pane::{OpenCommitDiff, PaneFactories, PaneItem, PaneKind};
 
 /// The git work tree containing `path` (FileView::diff runs git there).
@@ -189,9 +190,10 @@ pub fn attach_sidebar(
                     FileTreeEvent::InsertPath(text) => {
                         if !workspace.insert_into_composer(text, window, cx) {
                             window.push_notification(
-                                Notification::info(
-                                    "Open an agent to insert paths into its prompt.",
-                                ),
+                                Notification::info(language::text(
+                                    cx,
+                                    "files.insert_path.no_agent",
+                                )),
                                 cx,
                             );
                         }

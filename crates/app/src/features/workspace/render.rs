@@ -515,7 +515,11 @@ impl Render for Workspace {
             } else {
                 "GentleWorkspace"
             })
-            .when(self.leader.is_some(), |this| {
+            // The guide parks the keyboard on its own handle. An empty
+            // workspace's root keeps tracking the workspace's handle instead:
+            // the choice gives the keyboard back to it and dispatches before
+            // another frame is drawn, so it must stay in the frame (#830).
+            .when(self.leader.is_some() && self.tab().is_some(), |this| {
                 this.track_focus(&self.pane_mode_focus)
             })
             .when(self.pane_mode, |this| {
@@ -1179,14 +1183,22 @@ pub(super) mod tests {
         width: f32,
         scale: f32,
     ) -> (Entity<Workspace>, VisualTestContext) {
+        drawn_workspaces(cx, space.into().into_iter().collect(), 0, width, scale)
+    }
+
+    /// [`drawn_workspace`] with several workspaces, `current` shown.
+    pub(in crate::features::workspace) fn drawn_workspaces(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        current: usize,
+        width: f32,
+        scale: f32,
+    ) -> (Entity<Workspace>, VisualTestContext) {
         let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
         let found = slot.clone();
-        with_workspace(
-            cx,
-            space.into().into_iter().collect(),
-            0,
-            move |_, _, cx| *found.borrow_mut() = Some(cx.entity()),
-        );
+        with_workspace(cx, spaces, current, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
         let workspace = slot.borrow_mut().take().unwrap();
         cx.update(|cx| {
             crate::shared::themes::init(cx);

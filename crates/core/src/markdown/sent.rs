@@ -43,9 +43,9 @@ pub fn trim_folded(head: &str) -> &str {
 /// a fragment ends inside raw text the parser kept (an HTML block or code
 /// running past it) holding what could start markup: escaping the fragment
 /// uncovers it.
-fn literal_html(text: &str) -> String {
+pub fn literal_html(text: &str) -> Cow<'_, str> {
     if !text.contains('<') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let mut options = markdown::ParseOptions::gfm();
     // TextView reparses unclaimed math containing markup as ordinary prose.
@@ -56,7 +56,7 @@ fn literal_html(text: &str) -> String {
     let mut from = 0;
     loop {
         let Ok(root) = markdown::to_mdast(&text, &options) else {
-            return text.into_owned();
+            return text;
         };
         let (mut html, mut raw) = (Vec::new(), Vec::new());
         raw_nodes(&root, &mut html, &mut raw);
@@ -83,7 +83,7 @@ fn literal_html(text: &str) -> String {
         }
         out.push_str(&text[copied..]);
         let Some(at) = resume else {
-            return out;
+            return Cow::Owned(out);
         };
         (text, from) = (Cow::Owned(out), at);
     }

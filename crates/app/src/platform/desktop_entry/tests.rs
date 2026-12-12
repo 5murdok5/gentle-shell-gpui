@@ -277,3 +277,66 @@ fn quotes_reserved_exec_characters() {
             .any(|line| line == r#"Exec="/opt/\\"\\\\\\$\\`" %f"#)
     );
 }
+
+#[test]
+fn a_second_install_reports_nothing_changed() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    assert!(matches!(
+        change(&root.0, Some(&exe), true).unwrap(),
+        Change::Applied
+    ));
+    let entry = root.0.join(ENTRY);
+    let icon = root.0.join(ICON);
+    let before = [&entry, &icon].map(|p| fs::read(p).unwrap());
+    assert!(matches!(
+        change(&root.0, Some(&exe), true).unwrap(),
+        Change::Unchanged
+    ));
+    assert_eq!(before, [&entry, &icon].map(|p| fs::read(p).unwrap()));
+}
+
+#[test]
+fn removing_when_nothing_is_installed_reports_nothing_changed() {
+    let root = DataHome::new();
+    assert!(matches!(
+        change(&root.0, None, false).unwrap(),
+        Change::Unchanged
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn notices_say_what_happened() {
+    let key = |change, install| finish(change, install, Ok(())).key;
+    assert_eq!(
+        key(Change::Applied, true),
+        "palette.desktop_entry.installed"
+    );
+    assert_eq!(key(Change::Applied, false), "palette.desktop_entry.removed");
+    assert_eq!(
+        key(Change::Unchanged, true),
+        "palette.desktop_entry.already_installed"
+    );
+    assert_eq!(
+        key(Change::Unchanged, false),
+        "palette.desktop_entry.already_removed"
+    );
+    assert_eq!(
+        key(Change::PreservedUnmarked, true),
+        "palette.desktop_entry.unmarked_kept"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_cache_refresh_travels_beside_the_notice() {
+    let outcome = finish(Change::Applied, true, Err("exit status: 1".into()));
+    assert_eq!(outcome.key, "palette.desktop_entry.installed");
+    assert_eq!(outcome.refresh_error.as_deref(), Some("exit status: 1"));
+    assert!(
+        finish(Change::Applied, true, Ok(()))
+            .refresh_error
+            .is_none()
+    );
+}

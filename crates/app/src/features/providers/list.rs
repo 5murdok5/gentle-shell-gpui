@@ -1,6 +1,7 @@
 //! Provider list: grouping, filtering and one row per provider.
 
 use crate::shared::button::ActionButton;
+use gentle_core::provider_region;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -108,7 +109,11 @@ impl ProvidersView {
                 Some("environment") => (language::text(cx, "providers.row.env"), ui::info()),
                 _ => (language::text(cx, "providers.row.signed_in"), ui::success()),
             });
-        let detail = provider
+        // What a row says under its name: how it is signed in, then where its
+        // requests go — the region when the host places it in one, and the
+        // host itself. Both stay on the line when both are known.
+        let mut details = Vec::with_capacity(3);
+        let sign_in = provider
             .oauth
             .as_ref()
             .map(|o| o.label.clone())
@@ -119,6 +124,12 @@ impl ProvidersView {
                     .filter(|s| provider.configured && *s != "stored" && *s != "environment")
                     .map(|s| format!("{} {s}", language::text(cx, "providers.row.via_prefix")))
             });
+        details.extend(sign_in);
+        if let Some(host) = provider.base_url.as_deref().and_then(provider_region::host) {
+            details.extend(provider_region::region(host).map(|region| language::text(cx, region)));
+            details.push(host.to_string());
+        }
+        let detail = (!details.is_empty()).then(|| details.join(" · "));
         let row = h_flex()
             // An id, so the row lights up as the pointer enters it.
             .id(SharedString::from(format!("provider-row-{}", provider.id)))

@@ -10,7 +10,7 @@ mod segmentation;
 mod sent;
 
 pub use segmentation::{MarkdownPlan, MarkdownSegment, SegmentKind, segment_source};
-pub use sent::{sent_message, trim_folded};
+pub use sent::{literal_html, sent_message, trim_folded};
 
 /// A fenced ` ```mermaid ` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
