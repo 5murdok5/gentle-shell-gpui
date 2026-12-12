@@ -7108,6 +7108,61 @@ fn the_task_drawer_covers_the_working_indicator(cx: &mut TestAppContext) {
     assert_eq!(cx.debug_bounds("working-indicator"), Some(indicator));
 }
 
+/// The drawer's sheet tucks under the top of the composer, which paints
+/// over that strip: the light round Pill's Stop button, near the top, stays
+/// lit while the sheet is open and while it slides out from under the box.
+#[gpui::test]
+fn the_task_drawer_leaves_the_composers_action_ring_lit(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Drawer, cx);
+        super::input_style::set_test_style(gentle_core::input_style::InputStyle::Pill, cx);
+    });
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let ring = cx
+        .debug_bounds("action-ring")
+        .expect("the agent works: the ring runs round Stop");
+
+    let task = |title: &str, status: &str| gentle_core::tools::TodoTask {
+        title: title.into(),
+        status: status.into(),
+        note: None,
+    };
+    view.update(cx, |view, cx| {
+        view.apply_todo(
+            vec![
+                task("Write the fix", "in_progress"),
+                task("Run the tests", "pending"),
+            ],
+            cx,
+        );
+        view.todo.open = true;
+    });
+    // Open, then early in the rise, when the sheet is still mostly under
+    // the composer.
+    for morph in [1., 0.1] {
+        view.update(cx, |view, cx| {
+            view.todo.motion_from = morph;
+            view.todo.motion_to = morph;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let sheet = cx
+            .debug_bounds("todo-drawer-sheet")
+            .expect("the drawer is out");
+        let composer = cx.debug_bounds("composer-box").expect("the composer");
+        assert_eq!(
+            cx.debug_bounds("action-ring"),
+            Some(ring),
+            "at {morph}: the ring stays lit; sheet {sheet:?}, composer {composer:?}, ring {ring:?}"
+        );
+    }
+}
+
 #[gpui::test]
 fn task_board_packs_agents_beside_activity_without_todos(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);

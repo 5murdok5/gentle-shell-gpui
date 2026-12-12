@@ -47,7 +47,9 @@ impl SessionView {
         self.busy().then(|| {
             self.live_slots
                 .slot("action-ring", move || {
-                    ui::orbit(ui::petal(), radius).into_any_element()
+                    ui::orbit(ui::petal(), radius)
+                        .debug_selector(|| "action-ring".into())
+                        .into_any_element()
                 })
                 .absolute()
                 .top(px(-GAP))

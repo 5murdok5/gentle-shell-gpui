@@ -1425,8 +1425,19 @@ impl SessionView {
                                 .children(rows),
                         )
                         // The conversation's live indicators (the Working pulse
-                        // at its end) don't show through the open sheet.
-                        .child(self.live_slots.cover()),
+                        // at its end) don't show through the sheet. Only its
+                        // part above the composer's top covers: the composer
+                        // paints over the rest, and its own indicators (the
+                        // ring round Stop) stay lit.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom(rems((DRAWER_TUCK + offset) / 16.))
+                                .child(self.live_slots.cover()),
+                        ),
                 )
                 .into_any_element(),
         )
