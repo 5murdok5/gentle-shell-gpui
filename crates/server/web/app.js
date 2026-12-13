@@ -1915,6 +1915,8 @@ export function conversation(machineId, sessionId) {
         drawThumbs();
       } }, icon('x')))));
     thumbs.hidden = !images.length;
+    // A photo is something to send: Send, not Stop, while the agent works.
+    drawAct();
   }
 
   // -- plan
