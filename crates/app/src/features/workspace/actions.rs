@@ -3,6 +3,19 @@
 use super::*;
 
 impl Workspace {
+    /// `handler` for a shortcut that acts on what a screen covers: it does
+    /// nothing while one is open, so nothing behind the screen reacts
+    /// (#1179). Shortcuts that open a screen replace the open one instead.
+    pub(super) fn behind_screen<A: 'static>(
+        handler: impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
+        move |this, action, window, cx| {
+            if this.overlay.is_none() {
+                handler(this, action, window, cx);
+            }
+        }
+    }
+
     /// A file pane's preview followed a link to another Markdown file: show
     /// it in that pane, or beside it while the pane has unsaved edits.
     pub(super) fn on_show_in_pane(
@@ -374,6 +387,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A screen is open: ⌘W closes it, as Esc does, never the pane behind
+        // it (#1179).
+        if self.overlay.is_some() {
+            self.dismiss_overlay(window, cx);
+            return;
+        }
         // Pane mode's selection is a card: leave the hidden pane alone.
         if self.pane_mode_card(cx).is_some() {
             return;
@@ -754,25 +773,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &self.overlay {
-            // An install is running: the screen stays until it ends.
-            Some((Overlay::Onboarding(view), _)) if view.read(cx).busy() => {}
-            Some((Overlay::Welcome(view), _)) if view.read(cx).busy(cx) => {}
-            Some(_) => {
-                self.close_overlay(window, cx);
+        if self.overlay.is_some() {
+            if self.dismiss_overlay(window, cx) {
                 self.escape_closed_over_active(cx);
             }
-            None => {
-                if let Some(session) = self.agents_overlay_session(cx) {
-                    session.update(cx, |session, cx| session.close_agents_panel(cx));
-                    self.focus_active(window, cx);
-                    self.escape_closed_over_active(cx);
-                    cx.notify();
-                } else {
-                    cx.propagate();
-                }
-            }
+        } else if let Some(session) = self.agents_overlay_session(cx) {
+            session.update(cx, |session, cx| session.close_agents_panel(cx));
+            self.focus_active(window, cx);
+            self.escape_closed_over_active(cx);
+            cx.notify();
+        } else {
+            cx.propagate();
         }
+    }
+
+    /// Close the open screen, unless an install running in it keeps it
+    /// until it ends; whether it closed.
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let busy = match &self.overlay {
+            None => return false,
+            Some((Overlay::Onboarding(view), _)) => view.read(cx).busy(),
+            Some((Overlay::Welcome(view), _)) => view.read(cx).busy(cx),
+            Some(_) => false,
+        };
+        if !busy {
+            self.close_overlay(window, cx);
+        }
+        !busy
     }
 
     /// The Esc that closed something over the focused agent pane must not
@@ -849,5 +876,285 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_palette(Category::Workspaces, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Action, Entity, FocusHandle, KeyBinding, TestAppContext, VisualTestContext};
+
+    use super::super::last_tab::tests::tracked_panes;
+    use super::super::render::tests::drawn_workspaces;
+    use super::super::tab_panel::tests::space_with;
+    use super::super::{
+        ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
+        ActivateTab7, ActivateTab8, ActivateTab9, ClosePane, CloseTab, ExitPaneMode, FocusChanges,
+        FocusComposer, FocusFiles, FocusNextPane, FocusPaneDown, FocusPaneLeft, FocusPaneRight,
+        FocusPaneUp, FocusPrevPane, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+        GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9,
+        NewCanvasTab, NewTerminalPane, NewTerminalTab, NextAgent, NextTab, NextWorkspace,
+        PrevAgent, PrevTab, PrevWorkspace, ReopenClosed, ResizePaneDown, ResizePaneLeft,
+        ResizePaneRight, ResizePaneUp, SplitAxis, SplitDown, SplitLeft, SplitRight, SplitUp,
+        TabLayout, TilePane, ToggleCompactSidebar, TogglePaneMode, TogglePaneZoom, ToggleSidebar,
+        Workspace,
+    };
+    use crate::features::workspaces::SavedState;
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Workspace A with three tabs, the middle one shown and split into two
+    /// terminals (the right one has the keyboard), and workspace B with one
+    /// tab; tabs drawn vertically.
+    fn workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let spaces = vec![space_with("A", &[1, 2, 3]), space_with("B", &[4])];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        tracked_panes(&mut cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(1, window, cx);
+                ws.split(SplitAxis::Horizontal, None, false, window, cx);
+            })
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    /// Everything a shortcut can change: the saved layout (workspaces, tabs,
+    /// panes, sidebars), pane mode, the open screen and who has the keyboard.
+    fn state(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> (SavedState, bool, bool, Option<FocusHandle>) {
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            (
+                ws.snapshot(cx),
+                ws.pane_mode,
+                ws.overlay.is_some(),
+                window.focused(cx),
+            )
+        })
+    }
+
+    fn open_screen(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        draw(cx);
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.overlay.is_some() && ws.focus.is_focused(window));
+        });
+    }
+
+    fn dispatch(action: &dyn Action, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
+        draw(cx);
+    }
+
+    /// The workspace's shortcuts that act on what a screen covers. New agent
+    /// tabs and panes are left out: they would start an agent here.
+    fn background_shortcuts() -> Vec<Box<dyn Action>> {
+        vec![
+            Box::new(NewTerminalTab),
+            Box::new(NewCanvasTab),
+            Box::new(CloseTab),
+            Box::new(NextTab),
+            Box::new(PrevTab),
+            Box::new(ActivateTab1),
+            Box::new(ActivateTab2),
+            Box::new(ActivateTab3),
+            Box::new(ActivateTab4),
+            Box::new(ActivateTab5),
+            Box::new(ActivateTab6),
+            Box::new(ActivateTab7),
+            Box::new(ActivateTab8),
+            Box::new(ActivateTab9),
+            Box::new(NextWorkspace),
+            Box::new(PrevWorkspace),
+            Box::new(GoToWorkspace1),
+            Box::new(GoToWorkspace2),
+            Box::new(GoToWorkspace3),
+            Box::new(GoToWorkspace4),
+            Box::new(GoToWorkspace5),
+            Box::new(GoToWorkspace6),
+            Box::new(GoToWorkspace7),
+            Box::new(GoToWorkspace8),
+            Box::new(GoToWorkspace9),
+            Box::new(NextAgent),
+            Box::new(PrevAgent),
+            Box::new(FocusComposer),
+            Box::new(FocusFiles),
+            Box::new(FocusChanges),
+            Box::new(SplitRight),
+            Box::new(TilePane),
+            Box::new(TogglePaneZoom),
+            Box::new(SplitDown),
+            Box::new(NewTerminalPane),
+            Box::new(ReopenClosed),
+            Box::new(FocusNextPane),
+            Box::new(FocusPrevPane),
+            Box::new(ToggleSidebar),
+            Box::new(ToggleCompactSidebar),
+            Box::new(FocusPaneLeft),
+            Box::new(FocusPaneRight),
+            Box::new(FocusPaneUp),
+            Box::new(FocusPaneDown),
+            Box::new(ResizePaneLeft),
+            Box::new(ResizePaneRight),
+            Box::new(ResizePaneUp),
+            Box::new(ResizePaneDown),
+            Box::new(SplitLeft),
+            Box::new(SplitUp),
+            Box::new(TogglePaneMode),
+            Box::new(ExitPaneMode),
+        ]
+    }
+
+    /// #1179: with a screen open, a shortcut that acts on what it covers
+    /// does nothing: the tabs, panes, workspaces and sidebars stay as they
+    /// were, the screen stays open and keeps the keyboard.
+    #[gpui_kit::test]
+    fn background_shortcuts_do_nothing_under_a_screen(cx: &mut TestAppContext) {
+        for action in background_shortcuts() {
+            let (workspace, mut cx) = workspace(cx);
+            open_screen(&workspace, &mut cx);
+            let before = state(&workspace, &mut cx);
+            dispatch(action.as_ref(), &mut cx);
+            assert_eq!(
+                state(&workspace, &mut cx),
+                before,
+                "{} acted behind the screen",
+                action.name()
+            );
+        }
+    }
+
+    /// With no screen open the same shortcuts still act. Each one listed here
+    /// changes something in [`workspace`]'s layout; the others have nothing
+    /// to act on there (one agent-less workspace, no closed pane, ...).
+    #[gpui_kit::test]
+    fn background_shortcuts_still_act_with_no_screen(cx: &mut TestAppContext) {
+        let acting: Vec<Box<dyn Action>> = vec![
+            Box::new(NewTerminalTab),
+            Box::new(CloseTab),
+            Box::new(NextTab),
+            Box::new(PrevTab),
+            Box::new(ActivateTab1),
+            Box::new(ActivateTab3),
+            Box::new(ActivateTab9),
+            Box::new(NextWorkspace),
+            Box::new(PrevWorkspace),
+            Box::new(GoToWorkspace2),
+            Box::new(GoToWorkspace9),
+            Box::new(FocusFiles),
+            Box::new(FocusChanges),
+            Box::new(SplitRight),
+            Box::new(TilePane),
+            Box::new(SplitDown),
+            Box::new(NewTerminalPane),
+            Box::new(ClosePane),
+            Box::new(FocusNextPane),
+            Box::new(FocusPrevPane),
+            Box::new(ToggleSidebar),
+            Box::new(ToggleCompactSidebar),
+            Box::new(FocusPaneLeft),
+            Box::new(ResizePaneLeft),
+            Box::new(ResizePaneRight),
+            Box::new(SplitLeft),
+            Box::new(SplitUp),
+            Box::new(TogglePaneMode),
+        ];
+        for action in acting {
+            let (workspace, mut cx) = workspace(cx);
+            let before = state(&workspace, &mut cx);
+            dispatch(action.as_ref(), &mut cx);
+            assert_ne!(
+                state(&workspace, &mut cx),
+                before,
+                "{} did nothing with no screen open",
+                action.name()
+            );
+        }
+    }
+
+    /// #1179: ⌘W with a screen open closes the screen, as Esc does, and
+    /// never the pane behind it, which gets the keyboard back. With no
+    /// screen open it closes the focused pane, as before.
+    #[gpui_kit::test]
+    fn close_pane_closes_the_screen_and_keeps_the_pane(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = workspace(cx);
+        cx.update(|_, cx| cx.bind_keys([KeyBinding::new("cmd-w", ClosePane, None)]));
+        let (panes, focused) = cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            (ws.tab().unwrap().leaves(), ws.focused_pane().unwrap())
+        });
+        assert_eq!(panes.len(), 2);
+        open_screen(&workspace, &mut cx);
+
+        cx.simulate_keystrokes("cmd-w");
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.overlay.is_none(), "⌘W closed the screen");
+            assert_eq!(ws.tab().unwrap().leaves(), panes, "and no pane");
+            assert!(ws.panes[&focused].item.focus.is_focused(window));
+        });
+
+        cx.simulate_keystrokes("cmd-w");
+        draw(&mut cx);
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.tab().unwrap().leaves().len(), 1, "⌘W closed the pane");
+            assert!(!ws.panes.contains_key(&focused));
+        });
+    }
+
+    /// #1179: showing a pane or a tab behind an open screen (a notification's
+    /// Reveal, an agent's command, a workspace switch) never takes the
+    /// keyboard from the screen; closing the screen hands it to the pane
+    /// shown then.
+    #[gpui_kit::test]
+    fn showing_a_pane_behind_a_screen_keeps_its_keyboard(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = workspace(cx);
+        let left = cx.update(|_, cx| workspace.read(cx).tab().unwrap().leaves()[0]);
+        open_screen(&workspace, &mut cx);
+        let screen_keeps_it = |cx: &mut VisualTestContext, what: &str| {
+            cx.update(|window, cx| {
+                let ws = workspace.read(cx);
+                assert!(ws.overlay.is_some(), "{what}: the screen is open");
+                assert!(ws.focus.is_focused(window), "{what} took the keyboard");
+            });
+        };
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.reveal_pane(left, window, cx)));
+        screen_keeps_it(&mut cx, "reveal_pane");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(0, window, cx)));
+        screen_keeps_it(&mut cx, "activate");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
+        screen_keeps_it(&mut cx, "switch_workspace");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(0, window, cx)));
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.focus_pane(left, window, cx)));
+        screen_keeps_it(&mut cx, "focus_pane");
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let shown = ws.focused_pane().unwrap();
+            assert!(ws.panes[&shown].item.focus.is_focused(window));
+        });
+        // With no screen, showing a pane hands it the keyboard, as before.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(1, window, cx)));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.reveal_pane(left, window, cx));
+            let ws = workspace.read(cx);
+            assert!(ws.panes[&left].item.focus.is_focused(window));
+        });
     }
 }

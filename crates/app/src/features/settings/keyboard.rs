@@ -604,7 +604,9 @@ mod capture_tests {
         };
         cx.simulate_keystrokes("f7");
         assert_eq!(captured(&cx).as_deref(), Some("f7"));
-        cx.simulate_click(button, Modifiers::none());
+        // The title bar takes no click under a screen (#1179): its shortcut's
+        // action opens the floating terminal over Configuration.
+        cx.dispatch_action(crate::features::workspace::ToggleFloatingTerminal);
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
@@ -655,13 +657,13 @@ mod capture_tests {
             !crate::shared::keymap::path().unwrap().exists(),
             "no binding saved without Save"
         );
-        cx.simulate_click(button, Modifiers::none());
+        cx.dispatch_action(crate::features::workspace::ToggleFloatingTerminal);
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         assert!(
             cx.debug_bounds("floating-terminal").is_some(),
-            "the same title-bar button responds again"
+            "the floating terminal opens again"
         );
         for (width, height) in [(720., 480.), (1280., 820.)] {
             for scale in [0.8, 1., 1.5] {
