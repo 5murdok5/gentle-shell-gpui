@@ -78,7 +78,9 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.live.model_picker {
+        // Keys typed in a screen over this tab, or in another tab, aren't
+        // the picker's.
+        if !self.live.model_picker || !self.focus_handle.contains_focused(window, cx) {
             return false;
         }
         let m = &keystroke.modifiers;

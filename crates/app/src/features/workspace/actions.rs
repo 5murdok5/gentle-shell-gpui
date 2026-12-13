@@ -758,16 +758,32 @@ impl Workspace {
             // An install is running: the screen stays until it ends.
             Some((Overlay::Onboarding(view), _)) if view.read(cx).busy() => {}
             Some((Overlay::Welcome(view), _)) if view.read(cx).busy(cx) => {}
-            Some(_) => self.close_overlay(window, cx),
+            Some(_) => {
+                self.close_overlay(window, cx);
+                self.escape_closed_over_active(cx);
+            }
             None => {
                 if let Some(session) = self.agents_overlay_session(cx) {
                     session.update(cx, |session, cx| session.close_agents_panel(cx));
                     self.focus_active(window, cx);
+                    self.escape_closed_over_active(cx);
                     cx.notify();
                 } else {
                     cx.propagate();
                 }
             }
+        }
+    }
+
+    /// The Esc that closed something over the focused agent pane must not
+    /// reach it as it gets the keyboard back (#1179).
+    fn escape_closed_over_active(&self, cx: &mut Context<Self>) {
+        let session = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| pane.session.clone());
+        if let Some(session) = session {
+            session.update(cx, |session, _| session.escape_closed_over());
         }
     }
 
