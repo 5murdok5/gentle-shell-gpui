@@ -1096,6 +1096,12 @@ fn review_long_lines_keep_decisions_in_view(cx: &mut TestAppContext) {
         cx.simulate_resize(gpui_kit::size(px(width), px(700.)));
         cx.update(|window, _| window.set_rem_size(px(rem)));
         host.update(cx, |_, cx| cx.notify());
+        // Leave room for the filename between the status chip and counts.
+        let file = bounds(cx, "genui-review-file-src/auth.rs");
+        assert!(
+            file.size.width >= px(6. * rem),
+            "file row collapsed: {file:?}"
+        );
         for selector in [
             "genui-review-accept-all",
             "genui-review-accept-file-src/auth.rs",

@@ -624,17 +624,22 @@ impl PanelView {
                     cx.listener(move |this, _, window, cx| this.select_file(&path, window, cx)),
                 )
         });
-        v_flex()
-            .id("genui-review-files")
+        // The scroll wrapper copies width constraints onto its content.
+        div()
             .w(rems(FILES_W / 16.))
             .max_w(relative(0.2))
             .flex_shrink_0()
             .h_full()
-            .scroll_y()
-            .p_1p5()
-            .gap_0p5()
-            .bg(ui::well())
-            .children(rows)
+            .child(
+                v_flex()
+                    .id("genui-review-files")
+                    .size_full()
+                    .scroll_y()
+                    .p_1p5()
+                    .gap_0p5()
+                    .bg(ui::well())
+                    .children(rows),
+            )
             .into_any_element()
     }
 }
