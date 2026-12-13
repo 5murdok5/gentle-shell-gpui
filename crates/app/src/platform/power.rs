@@ -75,7 +75,12 @@ mod imp {
         if profile.is_ok_and(|p| p.trim() == "low-power") {
             return Power::Saving;
         }
-        if discharging(std::path::Path::new("/sys/class/power_supply")) {
+        power_from(std::path::Path::new("/sys/class/power_supply"))
+    }
+
+    /// The power state the supplies in `dir` describe.
+    fn power_from(dir: &std::path::Path) -> Power {
+        if discharging(dir) {
             Power::Battery
         } else {
             Power::Plugged
