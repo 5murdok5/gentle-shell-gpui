@@ -273,6 +273,19 @@ impl SessionView {
                 method: request.method,
             });
             if first {
+                if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
+                    // Tab titles, including restored ones, can be the first prompt.
+                    let name = if let Some(at) = &self.remote {
+                        format!("{} · {}", at.session, at.machine_name)
+                    } else {
+                        self.session_name
+                            .clone()
+                            .unwrap_or_else(|| crate::shared::ui::split_path(&self.cwd).1)
+                    };
+                    let attention = language::text(cx, "settings.general.status.needs_attention");
+                    let note = Notification::info(format!("{name} · {attention}"));
+                    window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
+                }
                 self.prepare_dialog(window, cx);
             }
             return;
@@ -652,26 +665,30 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
-    /// Point keyboard focus at the front dialog: its text field, or the
-    /// session itself so typing does not leak into the composer.
+    /// Initialize even off screen, but only move the keyboard within this
+    /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
-            Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
-            Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
-            Some(_) => {
-                window.focus(&self.focus_handle, cx);
-                return;
-            }
-            None => {
-                self.focus_composer(window, cx);
-                return;
-            }
+        let field = match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { placeholder, .. }) => Some((None, placeholder.clone())),
+            Some(UiMethod::Editor { prefill, .. }) => Some((prefill.clone(), None)),
+            _ => None,
         };
-        self.dialog_input.update(cx, |state, cx| {
-            state.set_value(text.unwrap_or_default(), window, cx);
-            state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
-            state.focus(window, cx);
-        });
+        if let Some((text, placeholder)) = field {
+            self.dialog_input.update(cx, |state, cx| {
+                state.set_value(text.unwrap_or_default(), window, cx);
+                state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
+            });
+        }
+        // A field focused and resolved in one batch isn't in the last rendered tree yet.
+        if self.focus_handle.contains_focused(window, cx)
+            || self
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            window.focus(&self.keyboard_target(cx), cx);
+        }
     }
 
     /// Answer the front dialog and show the next one.
