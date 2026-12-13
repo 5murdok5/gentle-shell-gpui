@@ -486,7 +486,7 @@ impl SessionView {
     }
 
     /// A new list from the agent: show it, draw in what just finished and,
-    /// with Task notices on, announce what finished or blocked.
+    /// with Task notices on, announce only finished tasks.
     pub(crate) fn apply_todo(&mut self, tasks: Vec<TodoTask>, cx: &mut Context<Self>) {
         let changes = self.todo.apply(tasks);
         if self.todo.drawing() {
@@ -497,19 +497,13 @@ impl SessionView {
         }
         let progress = Progress::of(&self.todo.tasks);
         let done = language::text(cx, "session.todo.task_done.prefix");
-        let blocked = language::text(cx, "session.todo.blocked.prefix");
-        let waiting = language::text(cx, "session.todo.waiting");
         for change in changes {
             let note = match change {
                 Change::Done(title) => {
                     Notification::success(title).title(format!("{done} {}", progress.label()))
                 }
-                Change::Blocked(title, why) => {
-                    Notification::warning(why.unwrap_or_else(|| waiting.clone()))
-                        .title(format!("{blocked} {title}"))
-                        // It waits on you: it stays until you look.
-                        .autohide(false)
-                }
+                // A task can wait on a tool while the session continues.
+                Change::Blocked(..) => continue,
             };
             // A click only shows the agent: unfolding the list here left it
             // open on every later visit to that tab.

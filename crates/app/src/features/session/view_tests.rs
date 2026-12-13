@@ -122,6 +122,26 @@ fn warnings(cx: &mut VisualTestContext) -> usize {
     cx.update(|window, cx| window.notifications(cx).len())
 }
 
+#[gpui::test]
+fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| super::todo_style::set_test_toasts(true, cx));
+    let task = |status: &str| gentle_core::tools::TodoTask {
+        title: "Preview".into(),
+        status: status.into(),
+        note: Some("Waiting on a helper".into()),
+    };
+    for (status, count) in [("pending", 0), ("blocked", 0), ("done", 1)] {
+        view.update_in(cx, |view, _, cx| view.apply_todo(vec![task(status)], cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.todo.tasks[0].status.clone()),
+            status
+        );
+        assert_eq!(warnings(cx), count, "{status}");
+    }
+}
+
 /// What the composer holds.
 fn composer_text(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string())
