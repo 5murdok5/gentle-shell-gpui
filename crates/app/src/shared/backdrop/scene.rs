@@ -637,7 +637,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
         });
-        let mut window_ticking = match engine.frame(size, time, image) {
+        let (mut window_ticking, notify) = match engine.frame(size, time, image) {
             Ok((commands, points)) => {
                 failures = 0;
                 if drawn.is_none() {
@@ -672,19 +672,14 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 // A window moving between frames already draws at its own
                 // rate and picks this one up: telling it would add a draw.
                 let ticking_after = latest.ticking(tween);
-                drop(latest);
-                if !(ticking_before && ticking_after) {
-                    // Full: the window has yet to fetch the one it was told of.
-                    let _ = ready.try_send(());
-                }
-                ticking_after
+                (ticking_after, !(ticking_before && ticking_after))
             }
             Err(err) => {
                 failures += 1;
                 if failures >= MAX_FAILURES {
                     return Err(err);
                 }
-                false
+                (false, false)
             }
         };
         let spent = started.elapsed();
@@ -705,6 +700,11 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         shared
             .interval
             .store(interval.as_micros() as u64, Ordering::Relaxed);
+        // Ready::next schedules the window's only direct redraw. Publish
+        // this frame's gap first so it can't use a shorter previous one.
+        if notify {
+            let _ = ready.try_send(());
+        }
         // The next frame starts no sooner than the pace allows, less the
         // slack the window keeps to catch the display's refresh. A heavy
         // scene rests long, so the rest ends early for a new size, holding
@@ -1216,6 +1216,40 @@ mod tests {
                     .as_ref()
                     .is_some_and(|f| !Arc::ptr_eq(f, &shown))
         });
+    }
+
+    #[test]
+    fn a_direct_frame_notifies_the_window_only_after_publishing_its_new_gap() {
+        let scene = small_scene(Pace {
+            period: Duration::from_millis(1),
+            share: 1.,
+        });
+        let ready = scene.ready();
+        scene.set_moving(true);
+        scene.set_size(300., 200.);
+        wait_until("the first frame has its pace", || {
+            !scene.ready.is_empty() && !scene.shared.gap().is_zero()
+        });
+        std::thread::sleep(smol::block_on(ready.next()).unwrap());
+
+        // Hold the worker just before it computes the longer interval.
+        // If it already notified the window, the only redraw will use the
+        // first frame's short gap and leave the second frame unacknowledged.
+        let mut pace = scene.shared.pace.lock().unwrap();
+        pace.period = Duration::from_millis(250);
+        let first = scene.frame().unwrap();
+        wait_until("the second frame is fresh", || {
+            let latest = scene.shared.latest.lock().unwrap();
+            latest.fresh && !Arc::ptr_eq(&first, latest.frame.as_ref().unwrap())
+        });
+        let early = smol::block_on(smol::future::poll_once(ready.next()));
+        drop(pace);
+        assert_eq!(early, None, "ready before the longer gap was published");
+        wait_until("the longer gap is published", || !scene.ready.is_empty());
+        let hold = smol::block_on(ready.next()).unwrap();
+        std::thread::sleep(hold);
+        scene.frame().unwrap();
+        wait_until("the next direct frame is ready", || !scene.ready.is_empty());
     }
 
     #[test]
