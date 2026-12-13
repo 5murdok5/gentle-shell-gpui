@@ -1256,6 +1256,13 @@ impl SessionView {
         self.live.escape_down = true;
     }
 
+    /// Whether an Esc counts as held here, and whether one closed something
+    /// over this tab ([`Self::escape_closed_over`]).
+    #[cfg(test)]
+    pub(crate) fn escape_marks(&self) -> (bool, bool) {
+        (self.live.escape_down, self.live.escape_closed.is_some())
+    }
+
     fn toggle_agents(&mut self, _: &ToggleAgents, _: &mut Window, cx: &mut Context<Self>) {
         if self.agents_panel.open {
             self.close_agents(cx);

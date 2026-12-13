@@ -801,12 +801,21 @@ impl Workspace {
 
     /// An Esc pressed while a screen is open belongs to the screen, whichever
     /// part of it handles it (the workspace's CloseOverlay, the palette's or
-    /// the explorer's own keys, a field): as the focused agent pane gets the
-    /// keyboard back, that Esc's repeats and a quick second press don't
-    /// reach it (#1179).
+    /// the explorer's own keys): when it closed the screen, as the focused
+    /// agent pane gets the keyboard back, that Esc's repeats and a quick
+    /// second press don't reach it (#1179). An Esc the screen keeps (a menu
+    /// in it, a busy install) leaves the agent alone. Checked once the
+    /// keystroke and the events it set off have run.
     pub(super) fn escape_over_screen(&self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if self.overlay.is_some() && keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            self.escape_closed_over_active(cx);
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.overlay.is_none() {
+                        this.escape_closed_over_active(cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -889,7 +898,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Action, Entity, FocusHandle, KeyBinding, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        Action, Entity, FocusHandle, KeyBinding, Keystroke, TestAppContext, VisualTestContext,
+    };
 
     use super::super::last_tab::tests::tracked_panes;
     use super::super::render::tests::drawn_workspaces;
@@ -906,6 +917,7 @@ mod tests {
         TabLayout, TilePane, ToggleCompactSidebar, TogglePaneMode, TogglePaneZoom, ToggleSidebar,
         Workspace,
     };
+    use super::super::{Category, CloseOverlay, PaneKind, SavedPane, Space, leader};
     use crate::features::workspaces::SavedState;
 
     fn draw(cx: &mut VisualTestContext) {
@@ -1164,5 +1176,119 @@ mod tests {
             let ws = workspace.read(cx);
             assert!(ws.panes[&left].item.focus.is_focused(window));
         });
+    }
+
+    /// One agent tab, focused, with the app's Esc binding and the
+    /// workspace's keystroke interceptor. Its folder is gone, so no backend
+    /// starts.
+    fn agent_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: std::env::temp_dir().join(format!("gs-escape-gone-{}", std::process::id())),
+            path: None,
+            session: None,
+            title: None,
+            served: None,
+        };
+        let space = Space::new("A".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+            workspace.update(cx, |ws, cx| {
+                leader::watch_leader_keys(cx.weak_entity(), cx).detach();
+                let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+                ws.push_pane_tab(pane, window, cx);
+            });
+        });
+        draw(&mut cx);
+        assert_eq!(escape_marks(&workspace, &mut cx), (false, false));
+        (workspace, cx)
+    }
+
+    /// The agent's Esc marks: (held, closed something over it).
+    fn escape_marks(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (bool, bool) {
+        cx.update(|_, cx| {
+            let session = workspace.read(cx).active_session().unwrap();
+            session.read(cx).escape_marks()
+        })
+    }
+
+    fn screen_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| workspace.read(cx).overlay.is_some())
+    }
+
+    /// #1179: the Esc that closes the palette or the explorer, through their
+    /// own keys, settles the agent behind them: its repeats and a quick
+    /// second press don't cancel the agent's question.
+    #[gpui_kit::test]
+    fn an_esc_that_closes_a_screen_settles_the_agent(cx: &mut TestAppContext) {
+        type Open = fn(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>);
+        let screens: [(&str, Open); 2] = [
+            ("palette", |ws, window, cx| {
+                ws.open_palette(Category::All, window, cx)
+            }),
+            ("explorer", |ws, window, cx| ws.open_explorer(window, cx)),
+        ];
+        for (name, open) in screens {
+            let (workspace, mut cx) = agent_workspace(cx);
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| open(ws, window, cx)));
+            draw(&mut cx);
+            assert!(screen_open(&workspace, &mut cx), "{name} open");
+            cx.simulate_keystrokes("escape");
+            draw(&mut cx);
+            assert!(!screen_open(&workspace, &mut cx), "Esc closed the {name}");
+            assert_eq!(
+                escape_marks(&workspace, &mut cx),
+                (true, true),
+                "the {name}'s Esc settled the agent"
+            );
+        }
+    }
+
+    /// A screen closed with no Esc (a command, a click) leaves the agent's
+    /// next Esc alone.
+    #[gpui_kit::test]
+    fn a_screen_closed_without_esc_leaves_the_agent_alone(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = agent_workspace(cx);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_overlay(&CloseOverlay, window, cx))
+        });
+        draw(&mut cx);
+        assert!(!screen_open(&workspace, &mut cx));
+        assert_eq!(escape_marks(&workspace, &mut cx), (false, false));
+    }
+
+    /// #1179: an Esc a screen keeps for itself (Profiles' model menu and
+    /// Settings' shortcut capture take it ahead of the workspace's Esc, as
+    /// this stand-in does) leaves the agent alone, even once the screen
+    /// closes some other way: its next Esc still answers the question.
+    #[gpui_kit::test]
+    fn an_esc_that_keeps_the_screen_leaves_the_agent_alone(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = agent_workspace(cx);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        draw(&mut cx);
+        let escape = Keystroke::parse("escape").unwrap();
+        let menu = cx.update(|_, cx| {
+            cx.intercept_keystrokes(move |event, _, cx| {
+                if event.keystroke == escape {
+                    cx.stop_propagation();
+                }
+            })
+        });
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        drop(menu);
+        assert!(screen_open(&workspace, &mut cx), "the screen kept its Esc");
+        assert_eq!(escape_marks(&workspace, &mut cx), (false, false));
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        draw(&mut cx);
+        assert_eq!(escape_marks(&workspace, &mut cx), (false, false));
     }
 }
