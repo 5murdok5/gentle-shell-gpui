@@ -292,6 +292,14 @@ pub fn focus(w: &Window) -> Result<(), String> {
         .map_err(x)?;
     d.sync()?;
     std::thread::sleep(Duration::from_millis(100));
+    // The window manager can ignore the request. Check the active window
+    // it reports on the root before sending any XTEST events.
+    let front = d
+        .property(d.root, active, AtomEnum::WINDOW)
+        .and_then(|p| p.value32()?.next());
+    if front != Some(id) {
+        return Err(super::FOCUS_FAILED.into());
+    }
     Ok(())
 }
 
