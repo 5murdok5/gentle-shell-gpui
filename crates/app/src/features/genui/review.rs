@@ -3,7 +3,8 @@
 //! panes use, syntax highlighting included), a file list beside it, and
 //! under each hunk its decision bar: Accept, Reject, Comment, or Applied
 //! once the agent wrote it. Keys: j/k move between hunks, a/r accept or
-//! reject (again: undecided), c comments, Shift-A/R decide the whole file.
+//! reject and advance to the next undecided hunk in the same file,
+//! c comments, Shift-A/R decide the whole file.
 
 use crate::shared::button::ActionButton;
 use std::collections::HashMap;
@@ -368,9 +369,21 @@ impl PanelView {
                 } else {
                     Decision::Rejected
                 };
-                match current {
-                    Some(id) => self.decide_hunk(&id, decision, cx),
-                    None => self.step_hunk(1, cx),
+                let mut hunks = s.edits.working().hunks();
+                let Some((file, hunk)) = hunks.find(|(_, h)| match &current {
+                    Some(id) => h.id == *id,
+                    None => !h.applied && h.decision.is_none(),
+                }) else {
+                    return false;
+                };
+                let id = hunk.id.clone();
+                let next = hunks
+                    .take_while(|(f, _)| f.path == file.path)
+                    .find(|(_, h)| !h.applied && h.decision.is_none())
+                    .map(|(_, h)| h.id.clone());
+                self.decide_hunk(&id, decision, cx);
+                if let Some(next) = next {
+                    self.focus_hunk(next, cx);
                 }
             }
             ("a" | "r", true) => {

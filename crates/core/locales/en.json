@@ -1463,7 +1463,7 @@
   "genui.panel.hint.checklist": "Click to check · double-click to rename · drag ⋮⋮ to reorder · Tab to indent",
   "genui.panel.hint.kanban": "Drag cards between columns · click one for its details",
   "genui.panel.hint.chart": "Hover for values · click one to ask about it",
-  "genui.panel.hint.review": "j/k to move · a accept · r reject · c comment · Shift-A/R the whole file",
+  "genui.panel.hint.review": "j/k to move · a accept and advance · r reject and advance · c comment · Shift-A/R the whole file",
   "genui.panel.hint.sequence": "Drag a lifeline to another to add a message · drag messages and participants to reorder · double-click to rename",
   "genui.panel.hint.erd": "Drag tables to move · drag ● from a column to another to relate them · double-click to rename",
   "genui.panel.hint.state": "Drag states to move · drag ● to add a transition · double-click to rename",

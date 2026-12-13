@@ -1463,7 +1463,7 @@
   "genui.panel.hint.checklist": "Clic para marcar · doble clic para renombrar · arrastra ⋮⋮ para reordenar · Tab para indentar",
   "genui.panel.hint.kanban": "Arrastra tarjetas entre columnas · haz clic en una para ver los detalles",
   "genui.panel.hint.chart": "Pasa el mouse para ver los valores · haz clic en uno para preguntar sobre él",
-  "genui.panel.hint.review": "j/k para moverte · a aceptar · r rechazar · c comentar · Shift-A/R todo el archivo",
+  "genui.panel.hint.review": "j/k para moverte · a aceptar y avanzar · r rechazar y avanzar · c comentar · Shift-A/R todo el archivo",
   "genui.panel.hint.sequence": "Arrastra una línea de vida sobre otra para agregar un mensaje · arrastra mensajes y participantes para reordenar · doble clic para renombrar",
   "genui.panel.hint.erd": "Arrastra tablas para moverlas · arrastra ● de una columna a otra para relacionarlas · doble clic para renombrar",
   "genui.panel.hint.state": "Arrastra estados para moverlos · arrastra ● para agregar una transición · doble clic para renombrar",

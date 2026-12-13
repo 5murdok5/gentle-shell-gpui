@@ -1088,6 +1088,40 @@ fn review_decides_by_click_and_keys_then_sends_decisions(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn review_accept_advances_to_the_next_hunk(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "review", review_spec());
+    click(cx, "genui-review-file-src/auth.rs");
+    cx.simulate_keystrokes("a a");
+    cx.run_until_parked();
+    assert_eq!(pending(&host, cx), 2);
+    click(cx, "genui-panel-send");
+    assert_eq!(
+        last_event(&host, cx)["changes"],
+        json!([
+            {"op": "decide", "hunk": "sig", "decision": "accepted"},
+            {"op": "decide", "hunk": "doc", "decision": "accepted"}
+        ])
+    );
+}
+
+#[gpui::test]
+fn review_reject_advances_to_the_next_hunk(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "review", review_spec());
+    click(cx, "genui-review-file-src/auth.rs");
+    cx.simulate_keystrokes("r r");
+    cx.run_until_parked();
+    assert_eq!(pending(&host, cx), 2);
+    click(cx, "genui-panel-send");
+    assert_eq!(
+        last_event(&host, cx)["changes"],
+        json!([
+            {"op": "decide", "hunk": "sig", "decision": "rejected"},
+            {"op": "decide", "hunk": "doc", "decision": "rejected"}
+        ])
+    );
+}
+
+#[gpui::test]
 fn review_long_lines_keep_decisions_in_view(cx: &mut TestAppContext) {
     let mut spec = review_spec();
     spec["files"][0]["hunks"][1]["lines"][1] = json!(format!("+// {}", "word ".repeat(80)));
