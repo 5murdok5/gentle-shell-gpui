@@ -136,6 +136,7 @@ gpui_kit::assets::icon_assets!(
         Table,
         ClipboardList,
         ListChecks,
+        CheckCheck,
         SquareKanban,
         ChartColumn,
         GripVertical,
@@ -382,6 +383,16 @@ impl AssetSource for AppAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_accept_all_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::CheckCheck.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Accept all icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
 
     #[test]
     fn agent_ui_shapes_icon_is_bundled() {

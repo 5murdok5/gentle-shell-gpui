@@ -486,6 +486,8 @@ impl PanelView {
         let accept_all = language::text(cx, "genui.review.accept_all");
         let reject_all = language::text(cx, "genui.review.reject_all");
         let diff = Diff::new(&viewer)
+            // File and hunk actions share the row width with the longest code line.
+            .soft_wrap(true)
             .hover_highlight(DiffHoverHighlight::Line)
             .annotations(annotations)
             .render_annotation(move |annotation, _, _| {
@@ -625,6 +627,7 @@ impl PanelView {
         v_flex()
             .id("genui-review-files")
             .w(rems(FILES_W / 16.))
+            .max_w(relative(0.2))
             .flex_shrink_0()
             .h_full()
             .scroll_y()

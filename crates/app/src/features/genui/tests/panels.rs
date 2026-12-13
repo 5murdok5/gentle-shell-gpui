@@ -26,10 +26,13 @@ pub(super) struct Host {
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .p_4()
-            .child(div().w(px(900.)).h(px(460.)).child(self.view.clone()))
+        div().size_full().p_4().child(
+            div()
+                .w(px(900.))
+                .max_w_full()
+                .h(px(460.))
+                .child(self.view.clone()),
+        )
     }
 }
 
@@ -1082,6 +1085,34 @@ fn review_decides_by_click_and_keys_then_sends_decisions(cx: &mut TestAppContext
     assert!(cx.debug_bounds("genui-hunk-bar-sig").is_some());
     assert!(cx.debug_bounds("genui-hunk-accept-sig").is_none());
     assert!(cx.debug_bounds("genui-hunk-accept-doc").is_some());
+}
+
+#[gpui::test]
+fn review_long_lines_keep_decisions_in_view(cx: &mut TestAppContext) {
+    let mut spec = review_spec();
+    spec["files"][0]["hunks"][1]["lines"][1] = json!(format!("+// {}", "word ".repeat(80)));
+    let (host, cx) = open(cx, "review", spec);
+    for (width, rem) in [(900., 12.8), (640., 16.), (940., 24.)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(700.)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        host.update(cx, |_, cx| cx.notify());
+        for selector in [
+            "genui-review-accept-all",
+            "genui-review-accept-file-src/auth.rs",
+            "genui-review-reject-file-src/auth.rs",
+            "genui-hunk-accept-sig",
+        ] {
+            let button = bounds(cx, selector);
+            assert!(
+                button.left() >= px(rem) && button.right() <= px(width - rem),
+                "{selector} clipped at {width}px with {rem}px rem: {button:?}"
+            );
+        }
+    }
+    click(cx, "genui-review-accept-file-src/auth.rs");
+    assert_eq!(pending(&host, cx), 2);
+    click(cx, "genui-review-accept-all");
+    assert_eq!(pending(&host, cx), 3);
 }
 
 #[gpui::test]
