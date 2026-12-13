@@ -80,6 +80,7 @@ pub mod typing_kisses;
 pub mod usage;
 pub mod version;
 pub mod vim_keys;
+pub mod voice;
 pub mod web;
 pub mod web_browsers;
 pub mod workspace_commands;

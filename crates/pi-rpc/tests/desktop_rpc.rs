@@ -30,7 +30,9 @@ use pi_rpc::desktop_rpc::{
     StatsRange, StatsScope, StatusSeverity, SubagentThread, SwitchSessionResult, Telemetry,
     TelemetryToggle, ThreadItem, UpdateState, UsageLimit, UsageLimitScope, UsageRefresh,
     UsageResetAt, UsageStatsDay, UsageStatsModel, UsageStatsProvider, UsageStatsTotals,
-    UsageStatsTruncated, UsageStatus, UsageWindow, WIDGET_KEY, decode_payload, decode_widget,
+    UsageStatsTruncated, UsageStatus, UsageWindow, VoiceDownload, VoiceInstallResult,
+    VoiceOkResult, VoiceStatus, VoiceTranscript, VoiceUpdate, WIDGET_KEY, decode_payload,
+    decode_widget,
 };
 use pi_rpc::{Response, UiMethod, UiRequest};
 use serde_json::{Value, json};
@@ -1955,6 +1957,430 @@ fn subagent_and_job_events_keep_the_sequence_rules() {
         })
     ));
     assert_eq!(session.last_sequence(), Some(8));
+}
+
+// --- voice dictation methods and event ----------------------------------
+
+/// A `voice_status` payload as the extension reports an installed, idle model.
+fn voice_status_data() -> Value {
+    json!({
+        "installed": true,
+        "installing": false,
+        "download": null,
+        "recording": false,
+        "transcribing": false,
+        "error": null,
+    })
+}
+
+#[test]
+fn voice_methods_use_the_exact_wire_names_and_empty_params() {
+    for (index, (wire, method)) in [
+        ("voice_status", DesktopMethod::VoiceStatus),
+        ("voice_install", DesktopMethod::VoiceInstall),
+        ("voice_start", DesktopMethod::VoiceStart),
+        ("voice_stop", DesktopMethod::VoiceStop),
+        ("voice_cancel", DesktopMethod::VoiceCancel),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("desktop-{}", index + 1);
+        let request = DesktopRequest::new(id.clone(), method, json!({})).unwrap();
+        assert_eq!(request.method(), method);
+        assert_eq!(
+            request.payload(),
+            format!(
+                r#"{{"schema":"{SCHEMA}","requestId":"{id}","method":"{wire}","params":{{}}}}"#
+            )
+        );
+        assert_eq!(DesktopMethod::parse(wire).unwrap(), method);
+        assert_eq!(wire.parse::<DesktopMethod>().unwrap(), method);
+        assert_eq!(method.as_str(), wire);
+    }
+}
+
+#[test]
+fn voice_methods_are_advertised_and_checked_by_capabilities() {
+    let voice = capabilities_of(
+        &[
+            "voice_status",
+            "voice_install",
+            "voice_start",
+            "voice_stop",
+            "voice_cancel",
+        ],
+        &["voice_update"],
+    );
+    for method in [
+        DesktopMethod::VoiceStatus,
+        DesktopMethod::VoiceInstall,
+        DesktopMethod::VoiceStart,
+        DesktopMethod::VoiceStop,
+        DesktopMethod::VoiceCancel,
+    ] {
+        assert!(voice.supports(method), "{method}");
+        assert_eq!(voice.require(method), Ok(()));
+    }
+    assert!(voice.emits("voice_update"));
+
+    // A peer without the voice domain refuses every voice method before
+    // anything is built.
+    let older = capabilities_of(&["capabilities", "list_jobs"], &["jobs_update"]);
+    for method in [
+        DesktopMethod::VoiceStatus,
+        DesktopMethod::VoiceInstall,
+        DesktopMethod::VoiceStart,
+        DesktopMethod::VoiceStop,
+        DesktopMethod::VoiceCancel,
+    ] {
+        assert_eq!(
+            older.require(method),
+            Err(DesktopRpcError::NotAdvertised(method))
+        );
+    }
+    assert!(!older.emits("voice_update"));
+}
+
+#[test]
+fn voice_status_decodes_the_full_shape() {
+    let idle = ok_response(voice_status_data()).voice_status().unwrap();
+    assert_eq!(
+        idle,
+        VoiceStatus {
+            installed: true,
+            installing: false,
+            download: None,
+            recording: false,
+            transcribing: false,
+            error: None,
+        }
+    );
+
+    // A download in progress carries byte progress; the error field is a
+    // code, never a raw message.
+    let installing = ok_response(json!({
+        "installed": false,
+        "installing": true,
+        "download": { "done_bytes": 100, "total_bytes": 670 },
+        "recording": false,
+        "transcribing": false,
+        "error": "install_failed",
+    }))
+    .voice_status()
+    .unwrap();
+    assert_eq!(
+        installing,
+        VoiceStatus {
+            installed: false,
+            installing: true,
+            download: Some(VoiceDownload {
+                done_bytes: 100,
+                total_bytes: 670,
+            }),
+            recording: false,
+            transcribing: false,
+            error: Some("install_failed".into()),
+        }
+    );
+
+    // Recording and transcribing are read as reported, so a reconnect
+    // mid-decode recovers the spinner.
+    let busy = ok_response(json!({
+        "installed": true,
+        "installing": false,
+        "download": null,
+        "recording": false,
+        "transcribing": true,
+        "error": null,
+    }))
+    .voice_status()
+    .unwrap();
+    assert!(busy.transcribing);
+    assert!(!busy.recording);
+}
+
+#[test]
+fn voice_install_start_stop_and_cancel_decode_their_ack_results() {
+    let install = ok_response(json!({ "started": true }))
+        .voice_install()
+        .unwrap();
+    assert_eq!(install, VoiceInstallResult { started: true });
+
+    for ack in [
+        ok_response(json!({ "ok": true })).voice_start(),
+        ok_response(json!({ "ok": true })).voice_stop(),
+        ok_response(json!({ "ok": true })).voice_cancel(),
+    ] {
+        assert_eq!(ack.unwrap(), VoiceOkResult { ok: true });
+    }
+}
+
+#[test]
+fn voice_refusals_carry_their_documented_codes() {
+    for code in [
+        "invalid_request",
+        "voice_unavailable",
+        "not_installed",
+        "already_installed",
+        "already_installing",
+        "already_recording",
+        "not_recording",
+    ] {
+        let response = record_response(
+            decode_widget(&widget(&error_line("desktop-1", code, "refused")))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(!response.is_ok());
+        assert_eq!(response.error().unwrap().code, code);
+    }
+}
+
+#[test]
+fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcript() {
+    let mut data = voice_status_data();
+    data["transcript"] = json!({ "text": "hola mundo", "truncated": false });
+    let update = record_event(
+        decode_widget(&widget(&event_line(1, "voice_update", data)))
+            .unwrap()
+            .unwrap(),
+    );
+    let decoded = update.voice_update().unwrap();
+    assert_eq!(
+        decoded,
+        VoiceUpdate {
+            status: VoiceStatus {
+                installed: true,
+                installing: false,
+                download: None,
+                recording: false,
+                transcribing: false,
+                error: None,
+            },
+            transcript: Some(VoiceTranscript {
+                text: "hola mundo".into(),
+                truncated: false,
+            }),
+            partial: None,
+        }
+    );
+
+    // Progress and state events carry no transcript: it is absent, not
+    // invented empty.
+    let progress = record_event(
+        decode_widget(&widget(&event_line(2, "voice_update", voice_status_data())))
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(progress.voice_update().unwrap().transcript, None);
+    assert_eq!(progress.voice_update().unwrap().partial, None);
+
+    // A live partial rides with the recording state: the full recognized
+    // text so far, one per event, never a transcript.
+    let mut speaking = voice_status_data();
+    speaking["recording"] = json!(true);
+    speaking["partial"] = json!("hola");
+    let partial = record_event(
+        decode_widget(&widget(&event_line(5, "voice_update", speaking)))
+            .unwrap()
+            .unwrap(),
+    );
+    let decoded = partial.voice_update().unwrap();
+    assert_eq!(decoded.partial.as_deref(), Some("hola"));
+    assert!(decoded.status.recording);
+    assert_eq!(decoded.transcript, None);
+
+    // An explicit null is absence, like the transcript's optional fields.
+    let mut null_partial = voice_status_data();
+    null_partial["partial"] = json!(null);
+    let null = record_event(
+        decode_widget(&widget(&event_line(6, "voice_update", null_partial)))
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(null.voice_update().unwrap().partial, None);
+
+    // The exact event name is checked first: a foreign event that happens
+    // to fit the shape is refused, not misread.
+    let foreign_name = record_event(
+        decode_widget(&widget(&event_line(3, "jobs_update", voice_status_data())))
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(matches!(
+        foreign_name.voice_update(),
+        Err(DesktopRpcError::UnexpectedEvent { expected: "voice_update", got })
+            if got == "jobs_update"
+    ));
+
+    // The right name with the wrong shape is a shape error.
+    let wrong_shape = record_event(
+        decode_widget(&widget(&event_line(
+            4,
+            "voice_update",
+            json!({ "jobs": [] }),
+        )))
+        .unwrap()
+        .unwrap(),
+    );
+    assert!(matches!(
+        wrong_shape.voice_update(),
+        Err(DesktopRpcError::MalformedPayload(_))
+    ));
+}
+
+#[test]
+fn malformed_voice_payloads_are_rejected() {
+    let mut without_installed = voice_status_data();
+    without_installed
+        .as_object_mut()
+        .unwrap()
+        .remove("installed");
+    let mut without_transcribing = voice_status_data();
+    without_transcribing
+        .as_object_mut()
+        .unwrap()
+        .remove("transcribing");
+    let mut bad_download = voice_status_data();
+    bad_download["download"] = json!({ "done_bytes": 100 });
+    let mut negative_bytes = voice_status_data();
+    negative_bytes["download"] = json!({ "done_bytes": -1, "total_bytes": 670 });
+    let mut fractional_bytes = voice_status_data();
+    fractional_bytes["download"] = json!({ "done_bytes": 1.5, "total_bytes": 670 });
+    let mut empty_error = voice_status_data();
+    empty_error["error"] = json!("");
+
+    let status_cases: &[Value] = &[
+        json!({}),
+        without_installed,
+        without_transcribing,
+        json!({ "installed": true, "installing": "yes", "download": null, "recording": false, "transcribing": false, "error": null }),
+        json!({ "installed": true, "installing": false, "download": 5, "recording": false, "transcribing": false, "error": null }),
+        bad_download,
+        negative_bytes,
+        fractional_bytes,
+        json!({ "installed": true, "installing": false, "download": null, "recording": 1, "transcribing": false, "error": null }),
+        json!({ "installed": true, "installing": false, "download": null, "recording": false, "transcribing": null, "error": null }),
+        json!({ "installed": true, "installing": false, "download": null, "recording": false, "transcribing": false, "error": 7 }),
+        empty_error,
+    ];
+    for data in status_cases {
+        let response = record_response(
+            decode_widget(&widget(&response_line("desktop-1", data.clone())))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(
+            response.voice_status().is_err(),
+            "{data} should not decode as a voice status"
+        );
+    }
+
+    // A one-shot transcript must carry both its fields, typed.
+    for transcript in [
+        json!({ "text": "x" }),
+        json!({ "truncated": false }),
+        json!({ "text": 7, "truncated": false }),
+        json!({ "text": "x", "truncated": "yes" }),
+        json!("x"),
+    ] {
+        let mut data = voice_status_data();
+        data["transcript"] = transcript.clone();
+        let event = record_event(
+            decode_widget(&widget(&event_line(1, "voice_update", data)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(
+            event.voice_update().is_err(),
+            "{transcript} should not decode as a transcript"
+        );
+    }
+
+    // A live partial is a non-empty string; anything else is refused.
+    for partial in [json!(""), json!(7), json!({ "text": "x" })] {
+        let mut data = voice_status_data();
+        data["partial"] = partial.clone();
+        let event = record_event(
+            decode_widget(&widget(&event_line(1, "voice_update", data)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(
+            event.voice_update().is_err(),
+            "{partial} should not decode as a partial"
+        );
+    }
+
+    // The ack results refuse a missing or mistyped flag.
+    for data in [json!({}), json!({ "started": "yes" })] {
+        let response = record_response(
+            decode_widget(&widget(&response_line("desktop-1", data.clone())))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(response.voice_install().is_err());
+    }
+    for data in [json!({}), json!({ "ok": 1 })] {
+        let response = record_response(
+            decode_widget(&widget(&response_line("desktop-1", data.clone())))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(response.voice_start().is_err());
+        assert!(response.voice_stop().is_err());
+        assert!(response.voice_cancel().is_err());
+    }
+}
+
+#[test]
+fn voice_requests_flow_through_session_correlation_and_event_sequence() {
+    let mut session = DesktopSession::new();
+
+    let start = session.issue_voice_start().unwrap();
+    assert_eq!(start.request_id(), "desktop-1");
+    assert_eq!(start.method(), DesktopMethod::VoiceStart);
+    assert_eq!(
+        session.pending(),
+        Some(("desktop-1", DesktopMethod::VoiceStart))
+    );
+
+    // One request in flight, whatever the method: the serial session is
+    // exactly why start and stop answer immediately (spec L5).
+    assert!(matches!(
+        session.issue_voice_stop(),
+        Err(DesktopRpcError::RequestInFlight { .. })
+    ));
+    session
+        .accept(&widget(&response_line("desktop-1", json!({ "ok": true }))))
+        .unwrap();
+    assert!(session.pending().is_none());
+
+    let stop = session.issue_voice_stop().unwrap();
+    assert_eq!(stop.request_id(), "desktop-2");
+    assert_eq!(stop.method(), DesktopMethod::VoiceStop);
+    session
+        .accept(&widget(&response_line("desktop-2", json!({ "ok": true }))))
+        .unwrap();
+
+    // The transcript travels in voice_update, which keeps the sequence
+    // rules like every other event.
+    let mut data = voice_status_data();
+    data["transcript"] = json!({ "text": "hola", "truncated": false });
+    session
+        .accept(&widget(&event_line(5, "voice_update", data)))
+        .unwrap();
+    assert_eq!(session.last_sequence(), Some(5));
+    let skipped = widget(&event_line(7, "voice_update", voice_status_data()));
+    assert!(matches!(
+        session.accept(&skipped),
+        Err(DesktopRpcError::OutOfOrderSequence {
+            expected: 6,
+            got: 7
+        })
+    ));
+    assert_eq!(session.last_sequence(), Some(5));
 }
 
 // --- subscription usage methods and event -------------------------------
@@ -4938,9 +5364,9 @@ fn capabilities_expose_the_profile_apply_method_and_event() {
 // --- Gentle Shell main additions: jobs output, subagent thread, sessions,
 // --- changes, review mode, usage stats, update status, session sections ---
 
-/// The `capabilities` methods of Gentle Shell 5.0.0 plus the telemetry
-/// slice of upstream main, as the spec and a live backend list them.
-const MAIN_METHODS: [&str; 34] = [
+/// The `capabilities` methods of Gentle Shell 5.0.0 plus the telemetry and
+/// voice slices of upstream main, as the spec and a live backend list them.
+const MAIN_METHODS: [&str; 39] = [
     "capabilities",
     "get_snapshot",
     "get_config",
@@ -4953,6 +5379,11 @@ const MAIN_METHODS: [&str; 34] = [
     "list_jobs",
     "cancel_job",
     "get_job_output",
+    "voice_status",
+    "voice_install",
+    "voice_start",
+    "voice_stop",
+    "voice_cancel",
     "apply_profile",
     "list_subagents",
     "cancel_subagent",
@@ -4976,7 +5407,7 @@ const MAIN_METHODS: [&str; 34] = [
     "get_telemetry",
     "set_telemetry",
 ];
-const MAIN_EVENTS: [&str; 10] = [
+const MAIN_EVENTS: [&str; 11] = [
     "config_changed",
     "permission_mode_changed",
     "rate_limit",
@@ -4987,6 +5418,7 @@ const MAIN_EVENTS: [&str; 10] = [
     "review_mode_changed",
     "profile_binding_changed",
     "session_snapshot",
+    "voice_update",
 ];
 /// The `capabilities` of an installed Gentle Shell 4.8.0, captured live.
 const RELEASE_4_8_METHODS: [&str; 14] = [
@@ -5014,8 +5446,13 @@ const RELEASE_4_8_EVENTS: [&str; 7] = [
     "profile_applied",
     "agents_update",
 ];
-const NEW_METHODS: [DesktopMethod; 20] = [
+const NEW_METHODS: [DesktopMethod; 25] = [
     DesktopMethod::GetJobOutput,
+    DesktopMethod::VoiceStatus,
+    DesktopMethod::VoiceInstall,
+    DesktopMethod::VoiceStart,
+    DesktopMethod::VoiceStop,
+    DesktopMethod::VoiceCancel,
     DesktopMethod::GetSubagentThread,
     DesktopMethod::ListSessions,
     DesktopMethod::SwitchSession,
