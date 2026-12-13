@@ -637,7 +637,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
         });
-        match engine.frame(size, time, image) {
+        let mut window_ticking = match engine.frame(size, time, image) {
             Ok((commands, points)) => {
                 failures = 0;
                 if drawn.is_none() {
@@ -671,20 +671,22 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 });
                 // A window moving between frames already draws at its own
                 // rate and picks this one up: telling it would add a draw.
-                let quiet = ticking_before && latest.ticking(tween);
+                let ticking_after = latest.ticking(tween);
                 drop(latest);
-                if !quiet {
+                if !(ticking_before && ticking_after) {
                     // Full: the window has yet to fetch the one it was told of.
                     let _ = ready.try_send(());
                 }
+                ticking_after
             }
             Err(err) => {
                 failures += 1;
                 if failures >= MAX_FAILURES {
                     return Err(err);
                 }
+                false
             }
-        }
+        };
         let spent = started.elapsed();
         cost = if cost.is_zero() {
             spent
@@ -730,6 +732,13 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 latest.fresh && !latest.ticking(shared.tween.lock().unwrap().is_some())
             }
         {
+            // Focus can stop the window's tween clock while this frame is
+            // still fresh. Hand it back once before parking; Ready::next
+            // waits out any remaining gap since the last frame shown.
+            if window_ticking {
+                window_ticking = false;
+                let _ = ready.try_send(());
+            }
             std::thread::park();
         }
     }
@@ -1207,6 +1216,44 @@ mod tests {
                     .as_ref()
                     .is_some_and(|f| !Arc::ptr_eq(f, &shown))
         });
+    }
+
+    #[test]
+    fn focusing_rain_before_the_gap_ends_hands_the_frame_back_to_the_window_once() {
+        let motion = super::super::Motion::Fluid;
+        let rain = super::super::builtin_scene("context-rain").unwrap();
+        let tween = |active| motion.tween(active, Some(rain)).map(|(_, pace)| pace);
+        // A matching pair starts the inactive window's tween clock. The
+        // third frame is quiet: the worker expects that clock to show it.
+        let scene = small_scene(motion.pace());
+        scene.set_tween(tween(false));
+        scene.set_moving(true);
+        scene.set_size(300., 200.);
+        wait_until("the first direct frame is shown", || {
+            scene.frame().is_some() && !scene.shared.latest.lock().unwrap().fresh
+        });
+        wait_until("a quiet tween frame", || {
+            let latest = scene.shared.latest.lock().unwrap();
+            latest.earlier.len() == 2 && latest.ticking(true) && latest.fresh
+        });
+        scene.ready.try_recv().unwrap();
+        // Focus with a frame just shown. Even the last tween redraw is
+        // too early to release the worker, and no new tween is scheduled.
+        *scene.shared.shown.lock().unwrap() = Instant::now();
+        scene.set_tween(tween(true));
+        let pending = scene.frame().unwrap();
+        assert!(scene.tweened().is_none());
+        assert!(scene.shared.latest.lock().unwrap().fresh);
+        wait_until("the pending frame requests a direct draw", || {
+            scene.ready.try_recv().is_ok()
+        });
+        assert!(scene.ready.is_empty());
+        let gap = scene.shared.gap();
+        std::thread::sleep(gap);
+        assert!(scene.ready.is_empty());
+        assert!(Arc::ptr_eq(&pending, &scene.frame().unwrap()));
+        wait_until("direct drawing resumes", || scene.ready.try_recv().is_ok());
+        assert!(!Arc::ptr_eq(&pending, &scene.frame().unwrap()));
     }
 
     #[test]
