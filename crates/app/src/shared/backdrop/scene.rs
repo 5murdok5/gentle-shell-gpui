@@ -168,6 +168,13 @@ struct Latest {
 }
 
 impl Latest {
+    fn push(&mut self, frame: Frame) {
+        self.earlier.extend(self.frame.replace(Arc::new(frame)));
+        let keep = self.earlier.len().saturating_sub(2);
+        self.earlier.drain(..keep);
+        self.fresh = true;
+    }
+
     /// The window moves between these frames, drawing at its own rate:
     /// tweens are on and a recent frame follows the one before it.
     fn ticking(&self, tween: bool) -> bool {
@@ -649,14 +656,11 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 let mut latest = shared.latest.lock().unwrap();
                 let tween = shared.tween.lock().unwrap().is_some();
                 let ticking_before = latest.ticking(tween);
-                let previous = latest.frame.take();
-                let follows = previous
+                let follows = latest
+                    .frame
                     .as_ref()
                     .is_some_and(|p| p.size == size && same_shapes(p, &commands, &points));
-                latest.earlier.extend(previous);
-                let keep = latest.earlier.len().saturating_sub(2);
-                latest.earlier.drain(..keep);
-                latest.frame = Some(Arc::new(Frame {
+                latest.push(Frame {
                     commands,
                     points,
                     image,
@@ -664,8 +668,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                     size,
                     follows,
                     at: started,
-                }));
-                latest.fresh = true;
+                });
                 // A window moving between frames already draws at its own
                 // rate and picks this one up: telling it would add a draw.
                 let quiet = ticking_before && latest.ticking(tween);
@@ -758,6 +761,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A chance match must not slow the rain to Fluid's keyframe rate:
+    // the next drops or cells won't necessarily be the same ones.
+    fn check_rain_cadence(name: &str) {
+        let code = super::super::builtin_scene(name).unwrap();
+        let engine = Engine::new(code, COLORS, 22.).unwrap();
+        let motion = super::super::Motion::Fluid;
+        let normal = motion.tween(true, None).unwrap();
+        assert_eq!(motion.tween(false, Some(code)), Some(normal));
+        let policy = motion.tween(true, Some(code));
+        let size = (1440., 900.);
+        let start = Instant::now() + Duration::from_secs(1);
+        let end = start + Duration::from_secs(1);
+        let mut elapsed = Duration::ZERO;
+        let mut latest = Latest::default();
+        let mut previous_positions = Vec::new();
+        let mut repeats = 0;
+        let mut matches = 0;
+        let mut drawn = 0;
+        let mut display_at = start;
+        while display_at < end {
+            let (commands, points) = engine.frame(size, elapsed.as_secs_f64(), None).unwrap();
+            let mut follows = false;
+            if let Some(previous) = &latest.frame {
+                follows = same_shapes(previous, &commands, &points);
+                matches += usize::from(follows);
+            }
+            latest.push(Frame {
+                commands,
+                points,
+                image: None,
+                patches: Vec::new(),
+                size,
+                follows,
+                at: start + elapsed,
+            });
+            drawn += 1;
+            let keyframe = policy.filter(|_| latest.ticking(true));
+            let limit = keyframe.map_or_else(|| motion.pace(), |(_, pace)| pace);
+            let interval = pace(Duration::ZERO, limit);
+            elapsed += interval;
+            let frames: Vec<_> = latest.earlier.iter().chain(&latest.frame).collect();
+            while display_at < start + elapsed && display_at < end {
+                let shown = if keyframe.is_some() {
+                    let (from, to) = shown_at(&frames, display_at - interval * 3 / 2).unwrap();
+                    match to {
+                        Some((to, along)) => Arc::new(tween(&from, &to, along)),
+                        None => from,
+                    }
+                } else {
+                    latest.frame.clone().unwrap()
+                };
+                // Compare positions, not redraws or changing opacity. NaN
+                // subpath separators compare by their bits, not as floats.
+                let positions: Vec<_> = shown
+                    .commands
+                    .as_chunks::<STRIDE>()
+                    .0
+                    .iter()
+                    .filter(|c| c[0] == 3.)
+                    .flat_map(|c| &c[1..3])
+                    .chain(&shown.points)
+                    .map(|v| v.to_bits())
+                    .collect();
+                repeats += usize::from(positions == previous_positions);
+                previous_positions = positions;
+                display_at += normal.0;
+            }
+        }
+        assert_eq!(
+            repeats, 0,
+            "{name}: {matches} compatible pairs in {drawn} frames"
+        );
+    }
+
+    #[test]
+    fn context_rain_keeps_fluid_cadence() {
+        check_rain_cadence("context-rain");
+    }
+
+    #[test]
+    fn heavy_rain_forest_keeps_fluid_cadence() {
+        check_rain_cadence("heavy-rain-forest");
     }
 
     #[test]
