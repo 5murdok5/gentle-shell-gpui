@@ -690,9 +690,7 @@ pub struct Workspace {
     collapsed_project_groups: Vec<String>,
     /// Each project group's badge or logo, by group name.
     project_group_styles: Vec<workspaces::ProjectGroupStyle>,
-    /// The logo files the group styles used when last saved: one no style
-    /// uses any more is deleted from `group-logos/`.
-    group_logos: Vec<String>,
+    group_logos: badge::GroupLogos,
     /// The inline rename field of a project group being renamed.
     group_rename: Option<menu::GroupRename>,
     /// gentle-stream, behind the title bar's ♪ button.
@@ -914,7 +912,7 @@ impl Workspace {
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
             collapsed_project_groups: saved.collapsed_project_groups,
-            group_logos: workspaces::group_logos(&saved.project_groups),
+            group_logos: badge::GroupLogos::restored(&saved.project_groups),
             project_group_styles: saved.project_groups,
             group_rename: None,
             music,

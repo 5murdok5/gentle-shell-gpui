@@ -388,16 +388,23 @@ impl Workspace {
         }
     }
 
+    pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
+        let state = self.snapshot(cx);
+        workspaces::save(&state)?;
+        self.group_logos.saved(&state.project_groups, cx);
+        Ok(())
+    }
+
     pub(super) fn save_now(&mut self, cx: &App) {
         self.save_task = None;
-        if let Err(err) = workspaces::save(&self.snapshot(cx)) {
+        if let Err(err) = self.persist_snapshot(cx) {
             eprintln!("gentle-shell-gpui: could not save workspaces: {err}");
         }
     }
 
     /// Save soon, at most once per half second.
     pub(super) fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self.forget_unused_group_styles(cx);
+        self.forget_unused_groups();
         if self.save_task.is_some() {
             return;
         }
@@ -409,32 +416,17 @@ impl Workspace {
         }));
     }
 
-    /// A project group that lost its last member loses its style, so a group
-    /// given that name later starts from its own; a logo no style uses any
-    /// more is deleted, off the UI thread.
-    fn forget_unused_group_styles(&mut self, cx: &mut Context<Self>) {
+    /// A later group with the same name must not inherit the old badge or fold.
+    fn forget_unused_groups(&mut self) {
         let spaces = &self.spaces;
-        self.project_group_styles.retain(|style| {
+        let exists = |name: &String| {
             spaces
                 .iter()
-                .any(|space| space.project_group.as_deref() == Some(style.name.as_str()))
-        });
-        let now = workspaces::group_logos(&self.project_group_styles);
-        let released = gentle_core::workspaces::released_logos(&self.group_logos, &now);
-        self.group_logos = now;
-        let paths: Vec<_> = released
-            .iter()
-            .filter_map(|file| super::badge::group_logo_path(file))
-            .collect();
-        if !paths.is_empty() {
-            cx.background_spawn(async move {
-                for path in paths {
-                    // Already gone is fine.
-                    let _ = std::fs::remove_file(path);
-                }
-            })
-            .detach();
-        }
+                .any(|s| s.project_group.as_ref() == Some(name))
+        };
+        self.project_group_styles
+            .retain(|style| exists(&style.name));
+        self.collapsed_project_groups.retain(exists);
     }
 
     // ── Actions ─────────────────────────────────────────────────────────────

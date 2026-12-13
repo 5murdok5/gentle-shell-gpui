@@ -47,19 +47,77 @@ pub(super) fn group_logo_path(file: &str) -> Option<PathBuf> {
         .flatten()
 }
 
+/// The saved logos plus any imports made since the last successful save.
+/// A new import waits for older deletions; while it copies and publishes its
+/// reference, saves cannot enqueue a deletion underneath it.
+#[derive(Default)]
+pub(super) struct GroupLogos {
+    files: Vec<String>,
+    importing: usize,
+    cleanup: Option<async_channel::Receiver<()>>,
+}
+
+impl GroupLogos {
+    pub(super) fn restored(styles: &[ProjectGroupStyle]) -> Self {
+        Self {
+            files: workspaces::group_logos(styles),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn saved(&mut self, styles: &[ProjectGroupStyle], cx: &App) {
+        if self.importing != 0 {
+            return;
+        }
+        let now = workspaces::group_logos(styles);
+        let released = gentle_core::workspaces::released_logos(&self.files, &now);
+        self.files = now;
+        if released.is_empty() {
+            return;
+        }
+        // Closing the channel wakes every waiter, including simultaneous imports.
+        let (finished, cleanup) = async_channel::bounded(1);
+        let previous = self.cleanup.replace(cleanup);
+        cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.recv().await;
+            }
+            for file in released {
+                if let Some(path) = group_logo_path(&file) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            drop(finished);
+        })
+        .detach();
+    }
+}
+
 /// Copy the image at `path` into [`group_logo_dir`] under a name taken from
 /// its contents; the file name to save. Not an image, or too large: an error,
 /// and nothing is written.
 pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
     use sha2::{Digest as _, Sha256};
-    let size = std::fs::metadata(path)?.len();
-    anyhow::ensure!(
-        size <= gentle_core::workspaces::LOGO_MAX_BYTES as u64,
-        "the image is too large"
-    );
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+
+    let source = std::fs::File::open(path)?;
+    anyhow::ensure!(source.metadata()?.is_file(), "not a regular file");
+    let mut bytes = Vec::new();
+    source
+        .take(gentle_core::workspaces::LOGO_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     let extension = gentle_core::workspaces::logo_extension(&bytes)
-        .ok_or_else(|| anyhow::anyhow!("not a PNG, JPEG, GIF, WebP, ICO or SVG image"))?;
+        .ok_or_else(|| anyhow::anyhow!("not a supported logo"))?;
+    // A signature identifies the format, not a decodable replacement.
+    if extension == "svg" {
+        let mut options = resvg::usvg::Options::default();
+        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        resvg::usvg::Tree::from_data(&bytes, &options)?;
+    } else {
+        image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()?
+            .decode()?;
+    }
     let hash: String = Sha256::digest(&bytes)[..12]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -302,23 +360,40 @@ impl Workspace {
                 return;
             };
             let Some(path) = paths.pop() else { return };
-            // Reading, hashing and copying the image stays off the UI thread.
+            let Ok(cleanup) = this.update(cx, |this, _| {
+                this.group_logos.importing += 1;
+                this.group_logos.cleanup.clone()
+            }) else {
+                return;
+            };
+            if let Some(cleanup) = cleanup {
+                let _ = cleanup.recv().await;
+            }
             let saved = cx
                 .background_executor()
                 .spawn(async move { save_group_logo(&path) })
                 .await;
-            let Ok(file) = saved else {
+            let rejected = saved.is_err();
+            let _ = this.update(cx, |this, cx| {
+                this.group_logos.importing -= 1;
+                if let Ok(file) = saved {
+                    // Also collect copies replaced again before the debounce.
+                    if !this.group_logos.files.contains(&file) {
+                        this.group_logos.files.push(file.clone());
+                    }
+                    if this.project_group_exists(&name) {
+                        this.project_group_style_mut(&name).logo = Some(file);
+                    }
+                    this.schedule_save(cx);
+                    cx.notify();
+                }
+            });
+            if rejected {
                 let _ = cx.update(|window, cx| {
                     let text = language::text(cx, "workspace.group.logo_rejected");
                     window.push_notification(Notification::error(text), cx);
                 });
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.project_group_style_mut(&name).logo = Some(file);
-                this.schedule_save(cx);
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
@@ -573,5 +648,121 @@ impl Workspace {
             .with_priority(1)
             .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::view::tests::{isolated, workspace_window};
+    use super::{BadgeTarget, group_logo_dir, group_logo_path, save_group_logo, workspaces};
+    use gpui_kit::TestAppContext;
+    use std::fs;
+
+    #[test]
+    fn group_logo_formats_and_size_limit() {
+        if isolated("features::workspace::badge::tests::group_logo_formats_and_size_limit") {
+            return;
+        }
+        let source = std::env::temp_dir().join("logo");
+        use image::ImageFormat::{Gif, Ico, Jpeg, Png, WebP};
+        for format in [Png, Jpeg, Gif, WebP, Ico] {
+            let mut data = std::io::Cursor::new(Vec::new());
+            // The PNG embedded in an ICO must be 32-bit RGBA.
+            let pixel = if format == Ico {
+                image::DynamicImage::new_rgba8(1, 1)
+            } else {
+                image::DynamicImage::new_rgb8(1, 1)
+            };
+            pixel.write_to(&mut data, format).unwrap();
+            fs::write(&source, data.into_inner()).unwrap();
+            let file = save_group_logo(&source).unwrap();
+            assert!(group_logo_path(&file).unwrap().is_file());
+        }
+        let mut svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.to_vec();
+        svg.resize(gentle_core::workspaces::LOGO_MAX_BYTES, b' ');
+        fs::write(&source, &svg).unwrap();
+        assert!(save_group_logo(&source).unwrap().ends_with(".svg"));
+        svg.push(b' ');
+        fs::write(&source, &svg).unwrap();
+        assert!(save_group_logo(&source).is_err());
+        for truncated in [b"<svg".as_slice(), b"\x89PNG\r\n\x1a\n"] {
+            fs::write(&source, truncated).unwrap();
+            assert!(save_group_logo(&source).is_err());
+        }
+        assert_eq!(fs::read_dir(group_logo_dir().unwrap()).unwrap().count(), 6);
+    }
+
+    #[gpui::test]
+    fn group_logo_survives_failed_save_and_reuse(cx: &mut TestAppContext) {
+        if isolated("features::workspace::badge::tests::group_logo_survives_failed_save_and_reuse")
+        {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        let source = std::env::temp_dir().join("logo.svg");
+        let image = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        fs::write(&source, image).unwrap();
+        let file = save_group_logo(&source).unwrap();
+        let copy = group_logo_path(&file).unwrap();
+        let tmp = crate::shared::data_dir::app()
+            .unwrap()
+            .join("workspaces.json.tmp");
+        ws.update(&mut cx, |ws, cx| {
+            ws.assign_workspace_to_group(0, "P", cx);
+            ws.project_group_style_mut("P").logo = Some(file.clone());
+            ws.schedule_save(cx);
+            ws.save_now(cx);
+            fs::create_dir(&tmp).unwrap();
+            ws.reset_target_badge(&BadgeTarget::Group("P".into()), cx);
+            ws.save_now(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspaces::load().project_groups[0].logo.as_ref(),
+            Some(&file)
+        );
+        assert_eq!(fs::read(&copy).unwrap(), image);
+        fs::remove_dir(tmp).unwrap();
+
+        // Re-select the same file while the previous removal is queued.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.save_now(cx);
+                ws.choose_group_logo("P".into(), window, cx);
+            });
+        });
+        cx.simulate_path_prompt_response(|_| Some(vec![source]));
+        cx.run_until_parked();
+        ws.update(&mut cx, |ws, cx| ws.save_now(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            workspaces::load().project_groups[0].logo.as_ref(),
+            Some(&file)
+        );
+        assert_eq!(fs::read(&copy).unwrap(), image);
+
+        // A plausible signature alone must not replace the working copy.
+        let broken = std::env::temp_dir().join("broken.png");
+        fs::write(&broken, b"\x89PNG\r\n\x1a\n").unwrap();
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.choose_group_logo("P".into(), window, cx));
+        });
+        cx.simulate_path_prompt_response(|_| Some(vec![broken]));
+        cx.run_until_parked();
+        ws.update(&mut cx, |ws, cx| ws.save_now(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            workspaces::load().project_groups[0].logo.as_ref(),
+            Some(&file)
+        );
+        assert_eq!(fs::read(&copy).unwrap(), image);
+
+        ws.update(&mut cx, |ws, cx| {
+            ws.reset_target_badge(&BadgeTarget::Group("P".into()), cx);
+            ws.save_now(cx);
+        });
+        cx.run_until_parked();
+        assert!(workspaces::load().project_groups.is_empty());
+        assert!(!copy.exists());
     }
 }

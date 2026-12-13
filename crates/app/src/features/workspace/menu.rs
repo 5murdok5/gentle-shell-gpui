@@ -678,11 +678,6 @@ impl Workspace {
                 return;
             };
             if space.project_group.take().is_some() {
-                self.collapsed_project_groups.retain(|name| {
-                    self.spaces
-                        .iter()
-                        .any(|space| space.project_group.as_ref() == Some(name))
-                });
                 self.schedule_save(cx);
             }
         } else if !name.is_empty() {
@@ -1050,6 +1045,23 @@ mod tests {
     // `super::*` brings gpui's `test` too.
     use core::prelude::v1::test;
     use gpui_kit::TestAppContext;
+
+    #[::gpui::test]
+    fn empty_project_group_forgets_its_fold(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[0].project_group = Some("Keep".into());
+                ws.spaces[1].project_group = Some("Gone".into());
+                ws.collapsed_project_groups = vec!["Keep".into(), "Gone".into()];
+                ws.delete_workspace(1, window, cx);
+                assert_eq!(ws.collapsed_project_groups, ["Keep"]);
+                // Reusing the name must not make the new group start folded.
+                ws.spaces[0].project_group = Some("Gone".into());
+                assert!(ws.snapshot(cx).collapsed_project_groups.is_empty());
+            });
+        });
+    }
 
     /// A group whose last member left keeps no style: another group renamed
     /// to its name shows its own style, once.
