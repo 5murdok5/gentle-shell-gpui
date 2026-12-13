@@ -134,6 +134,61 @@ impl SessionView {
 }
 
 #[gpui::test]
+fn dismissing_the_last_question_returns_typing_to_the_composer(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = rooted_tab(cx);
+    let composer = view.update_in(cx, |view, window, cx| {
+        view.enable_test_composer(cx);
+        view.focus_composer(window, cx);
+        view.composer()
+    });
+    cx.run_until_parked();
+    cx.simulate_input("before");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before"
+    );
+
+    // The editor takes focus but is resolved before its first frame.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Ui(UiRequest {
+                    id: "edit".into(),
+                    timeout: None,
+                    method: UiMethod::Editor {
+                        title: "Edit".into(),
+                        prefill: None,
+                    },
+                }),
+                Incoming::Event(json!({"type": pi_rpc::remote::RESOLVED, "id": "edit"})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_input(" resolved");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before resolved"
+    );
+
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_input(" answered");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before resolved answered"
+    );
+}
+
+#[gpui::test]
 fn resolving_a_queued_question_while_typing_elsewhere(cx: &mut TestAppContext) {
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));

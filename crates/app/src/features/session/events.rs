@@ -679,7 +679,14 @@ impl SessionView {
                 state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
             });
         }
-        if self.focus_handle.contains_focused(window, cx) {
+        // A field focused and resolved in one batch isn't in the last rendered tree yet.
+        if self.focus_handle.contains_focused(window, cx)
+            || self
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
             window.focus(&self.keyboard_target(cx), cx);
         }
     }
