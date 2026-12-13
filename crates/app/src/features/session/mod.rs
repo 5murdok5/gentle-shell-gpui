@@ -41,6 +41,7 @@ mod submit;
 pub mod thinking_view;
 pub mod todo_style;
 mod view;
+mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
 mod view_tests;
@@ -52,7 +53,7 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents]);
+actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -237,6 +238,17 @@ pub struct SessionView {
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
+    /// The draft region voice owns while recording: the live partial text,
+    /// replaced by each event, committed or removed when recording ends.
+    /// `None` when voice owns nothing — including after a user edit inside
+    /// the region detaches it, leaving their text as-is.
+    voice_provisional: Option<voice::Provisional>,
+    /// A send while recording cut the transcription: its final text is
+    /// committed over the provisional region and auto-submitted once.
+    voice_send_pending: bool,
+    /// Voice is writing the composer right now: its own Change events must
+    /// not detach the provisional region.
+    voice_writing: bool,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -432,6 +444,7 @@ impl SessionView {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                     InputEvent::Change => {
                         this.sync_tokens(window, cx);
+                        this.voice_provisional_check(cx);
                         this.blow_kiss(cx);
                         cx.notify();
                     }
@@ -562,6 +575,9 @@ impl SessionView {
             remote_shown: None,
             composer,
             composer_focused: false,
+            voice_provisional: None,
+            voice_send_pending: false,
+            voice_writing: false,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -1269,6 +1285,9 @@ impl SessionView {
             true
         } else if !self.extension.dialogs.is_empty() {
             self.answer_dialog(UiAnswer::Cancelled, window, cx);
+            true
+        } else if self.voice_escape(cx) {
+            // A live recording closes before Esc would stop a turn.
             true
         } else if !self.slash_menu_open(cx) && self.genui.collapse_on_escape(window, cx) {
             // The `/` menu, open over an expanded surface, closes first.

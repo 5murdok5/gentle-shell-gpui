@@ -467,6 +467,7 @@ impl SessionView {
         // This tab now has a backend of its own to ask: the previous one's
         // Desktop answers and event numbering are gone.
         self.desktop.reset();
+        self.voice_detach();
         self.permission.reset(self.desktop.session());
         self.transcript = Transcript::default();
         self.markdown.clear();
