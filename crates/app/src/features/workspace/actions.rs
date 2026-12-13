@@ -774,9 +774,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.overlay.is_some() {
-            if self.dismiss_overlay(window, cx) {
-                self.escape_closed_over_active(cx);
-            }
+            self.dismiss_overlay(window, cx);
         } else if let Some(session) = self.agents_overlay_session(cx) {
             session.update(cx, |session, cx| session.close_agents_panel(cx));
             self.focus_active(window, cx);
@@ -788,10 +786,10 @@ impl Workspace {
     }
 
     /// Close the open screen, unless an install running in it keeps it
-    /// until it ends; whether it closed.
-    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// until it ends.
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let busy = match &self.overlay {
-            None => return false,
+            None => return,
             Some((Overlay::Onboarding(view), _)) => view.read(cx).busy(),
             Some((Overlay::Welcome(view), _)) => view.read(cx).busy(cx),
             Some(_) => false,
@@ -799,7 +797,17 @@ impl Workspace {
         if !busy {
             self.close_overlay(window, cx);
         }
-        !busy
+    }
+
+    /// An Esc pressed while a screen is open belongs to the screen, whichever
+    /// part of it handles it (the workspace's CloseOverlay, the palette's or
+    /// the explorer's own keys, a field): as the focused agent pane gets the
+    /// keyboard back, that Esc's repeats and a quick second press don't
+    /// reach it (#1179).
+    pub(super) fn escape_over_screen(&self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        if self.overlay.is_some() && keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.escape_closed_over_active(cx);
+        }
     }
 
     /// The Esc that closed something over the focused agent pane must not
