@@ -47,7 +47,9 @@ impl SessionView {
         self.busy().then(|| {
             self.live_slots
                 .slot("action-ring", move || {
-                    ui::orbit(ui::petal(), radius).into_any_element()
+                    ui::orbit(ui::petal(), radius)
+                        .debug_selector(|| "action-ring".into())
+                        .into_any_element()
                 })
                 .absolute()
                 .top(px(-GAP))
@@ -165,7 +167,11 @@ impl SessionView {
             let mut rows = vec![
                 (texts.conversation.clone(), self.title()),
                 (texts.project.clone(), self.cwd().display().to_string()),
-                (texts.backend.clone(), self.credential_backend().label()),
+                (
+                    texts.backend.clone(),
+                    self.credential_backend()
+                        .label_text(&|key| language::text(cx, key)),
+                ),
             ];
             if let Some(model) = &self.models.current {
                 rows.push((

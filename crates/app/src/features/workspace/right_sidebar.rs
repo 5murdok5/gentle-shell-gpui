@@ -51,8 +51,9 @@ impl Workspace {
         if self.sidebar_memory.is_some() {
             return;
         }
-        let root = crate::features::git::Folder::here(self.root());
-        let view = cx.new(|cx| MemoryView::new_docked(root, window, cx));
+        // The folder the focused tab works in, as the Memory screen opens on.
+        let folder = crate::features::git::Folder::here(self.active_cwd(cx));
+        let view = cx.new(|cx| MemoryView::new_docked(folder, window, cx));
         let subscription =
             cx.subscribe_in(&view, window, |this, _, _: &MemoryEvent, window, cx| {
                 if this.sidebar_memory_active && this.sidebar_visible {
@@ -225,10 +226,11 @@ impl Workspace {
     /// once a tab here is focused), and says why not when that server
     /// can't; Memory reads that machine's Engram for the session's folder
     /// there when its server reads it, also while a diff or file of that
-    /// machine is focused (this computer's again once a tab here is
-    /// focused), and otherwise says why it shows nothing. A machine picked in
-    /// Memory's picker overrides that while the tab it was picked in is
-    /// shown (and that machine still reads its Engram).
+    /// machine is focused, and otherwise says why it shows nothing. A tab of
+    /// this computer brings the folder it works in (its agent's, or a
+    /// shell's after `cd`), as the Memory screen opens on it (#767). A
+    /// machine picked in Memory's picker overrides that while the tab it was
+    /// picked in is shown (and that machine still reads its Engram).
     pub(super) fn sync_docked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_focused_shell(cx);
         let remote = self.focused_remote_git(cx);
@@ -272,9 +274,8 @@ impl Workspace {
                 .and_then(|pane| pane.terminal_view())
                 .is_some_and(|view| view.read(cx).is_remote());
             let folder = there.or_else(|| {
-                let shown = memory.read(cx).folder().is_remote();
-                (shown && remote.is_none() && !remote_shell)
-                    .then(|| crate::features::git::Folder::here(self.root()))
+                (remote.is_none() && !remote_shell)
+                    .then(|| crate::features::git::Folder::here(self.active_cwd(cx)))
             });
             memory.update(cx, |memory, cx| {
                 memory.set_unavailable(reason, cx);
@@ -1042,5 +1043,58 @@ mod history_refresh_tests {
         assert_eq!(docked(&workspace, &mut cx), ["other first"]);
         let log = git::run(&Folder::here(&root), &["log", "--format=%s"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["second", "first"]);
+    }
+}
+
+#[cfg(test)]
+mod memory_follow_tests {
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::super::{
+        Space, Workspace, render::tests::drawn_workspaces, tab_panel::tests::space_with,
+    };
+
+    /// The folder the docked Memory reads for once the workspace synced it,
+    /// with the loads it starts dropped before they ask Engram.
+    fn shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> PathBuf {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.ensure_sidebar_memory(window, cx);
+                ws.sync_docked(window, cx);
+                let memory = ws.sidebar_memory.as_ref().unwrap().0.clone();
+                memory.update(cx, |memory, _| memory.without_engram());
+                memory.read(cx).folder().path().to_path_buf()
+            })
+        })
+    }
+
+    /// #767: the docked Memory reads the folder the focused tab works in, as
+    /// the Memory screen does, not the folder it was opened on.
+    #[gpui_kit::test]
+    fn docked_memory_follows_the_folder_the_focused_tab_works_in(cx: &mut TestAppContext) {
+        let empty = std::env::temp_dir().join("gentle-memory-follow-empty");
+        // `app`'s only tab works in `/x`; `empty` has no tab.
+        let spaces = vec![
+            space_with("app", &[1]),
+            Space::new("empty".into(), empty.clone()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 1, 1280., 1.);
+        assert_eq!(shown(&workspace, &mut cx), empty, "no tab: the root");
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_workspace(0, window, cx);
+                ws.focus_active(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, &mut cx), Path::new("/x"));
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, &mut cx), empty, "back to the empty one");
     }
 }

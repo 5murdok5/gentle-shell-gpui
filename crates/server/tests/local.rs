@@ -479,7 +479,17 @@ fn an_exiting_shell_leaves_its_background_jobs() {
 fn closing_a_terminal_leaves_what_ignores_hangup_in_the_background() {
     let (_state, client, terminal) = shell_terminal("term-nohup", "/bin/sh");
     let plain = background_job(&client, &terminal, "sleep 300");
-    let nohup = background_job(&client, &terminal, "nohup sleep 300 >/dev/null 2>&1");
+    // The shell's `$!` is the job before `nohup` runs, so a marker taken
+    // from it would let the close below beat the hangup handler. This job
+    // prints its own PID instead: the shell `nohup` execs writes it after
+    // `nohup` made it ignore hangup, and that reading survives the `exec`
+    // that turns it into the `sleep`. Writing to `/dev/tty` keeps it out
+    // of the output `nohup` redirects.
+    let nohup = job(
+        &client,
+        &terminal,
+        "nohup sh -c 'printf \"job-%s-end\\n\" $$ >/dev/tty; exec sleep 300' >/dev/null 2>&1 &\n",
+    );
     let foreground = job(
         &client,
         &terminal,
@@ -636,4 +646,45 @@ fn closing_a_terminal_leaves_other_sessions_alone() {
             "{shell}: a process in another session was signalled"
         );
     }
+}
+
+/// A server that `stdio` run over SSH starts on demand keeps none of that SSH
+/// session's environment, so its sessions don't believe they run over SSH
+/// (issue #1042).
+#[cfg(unix)]
+#[test]
+fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
+    let state = State::new("ssh-env");
+    std::fs::create_dir(&state.0).unwrap();
+    let bridge = state
+        .command("stdio")
+        .env("SSH_CLIENT", "203.0.113.7 51234 22")
+        .env("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22")
+        .env("SSH_TTY", "/dev/pts/9")
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &state.0)
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = Connection::plain(Stream::Child(bridge), "test".into()).unwrap();
+    plain::greet(&client, DEADLINE).unwrap().unwrap();
+    let opened = request(
+        &client,
+        json!({"type":"terminal_open","id":"o","cwd":state.0,"rows":24,"cols":80}),
+    );
+    let terminal = opened["terminal"]
+        .as_str()
+        .expect("terminal id")
+        .to_string();
+    let output = until_exit(
+        &client,
+        &terminal,
+        "printf 'ENV[%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\"; exit\n",
+    );
+    assert!(
+        output.contains("ENV[||]"),
+        "the server's shell sees SSH_*: {output:?}"
+    );
 }

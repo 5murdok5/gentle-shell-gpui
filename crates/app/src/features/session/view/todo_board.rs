@@ -189,6 +189,7 @@ fn step_row(step: Step) -> AnyElement {
             .map(|n| figure(format!("{sign}{n}"), color))
     };
     h_flex()
+        .debug_selector(|| "todo-board-step".into())
         .h(px16(ROW))
         .gap_2()
         .items_center()
@@ -351,9 +352,8 @@ impl SessionView {
             )
     }
 
-    /// The sections: To-dos beside Activity, then Agents beside Background
-    /// and the files, where the composer is wide enough and both sides have
-    /// something; one column otherwise. Space parts them, not lines.
+    /// To-dos and Agents stack independently of Activity, Background and Files
+    /// when both columns fit and have content; otherwise use reading order.
     fn board_body(&self, rem_size: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let todos = self.board_todos(cx);
         let activity = self.board_activity(cx);
@@ -366,37 +366,13 @@ impl SessionView {
         let split = two
             && (todos.is_some() || agents.is_some())
             && (activity.is_some() || jobs.is_some() || files.is_some());
-        let half = |sections: Vec<AnyElement>| {
-            v_flex()
-                .flex_1()
-                .flex_basis(relative(0.))
-                .min_w_0()
-                .gap_3()
-                .children(sections)
-        };
         let content = if split {
-            let mut right_low: Vec<AnyElement> = jobs.into_iter().collect();
-            right_low.extend(files);
-            let rows = [
-                (
-                    todos.into_iter().collect::<Vec<_>>(),
-                    activity.into_iter().collect(),
-                ),
-                (agents.into_iter().collect(), right_low),
-            ];
-            v_flex().gap_3().children(
-                rows.into_iter()
-                    .filter(|(left, right): &(Vec<AnyElement>, Vec<AnyElement>)| {
-                        !left.is_empty() || !right.is_empty()
-                    })
-                    .map(|(left, right)| {
-                        h_flex()
-                            .items_start()
-                            .gap_6()
-                            .child(half(left))
-                            .child(half(right))
-                    }),
-            )
+            let column = || v_flex().flex_1().flex_basis(relative(0.)).min_w_0().gap_3();
+            h_flex()
+                .items_start()
+                .gap_6()
+                .child(column().children(todos).children(agents))
+                .child(column().children(activity).children(jobs).children(files))
         } else {
             v_flex().gap_3().children(
                 todos

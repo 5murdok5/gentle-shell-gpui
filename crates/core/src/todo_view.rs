@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::chat_width::{ChatWidth, READING_WIDTH};
 use crate::tools::TodoTask;
 use crate::transcript::{Item, ToolStatus};
 
@@ -172,6 +173,30 @@ impl Corner {
     pub fn to_json(self) -> Value {
         Value::String(self.id().into())
     }
+}
+
+/// The Panel look's column width (px at 100 %).
+pub const PANEL_W: f32 = 292.;
+/// The narrowest conversation the Panel leaves beside it; below that the
+/// list shows as the island.
+pub const PANEL_MIN_REST: f32 = 480.;
+/// Room the message rail takes on the conversation's left edge while the
+/// Panel is the chosen look (px).
+pub const RAIL_GUTTER: f32 = 18.;
+
+/// Air the floating Panel keeps from the Reading column on each side.
+const PANEL_AIR: f32 = 24.;
+/// The agent pane width (px at 100 %) from which the Panel fits in the
+/// Reading column's right margin: the column, centered right of the rail's
+/// gutter, ends [`PANEL_AIR`] before the panel's left edge.
+pub const PANEL_FLOAT_MIN: f32 = READING_WIDTH + RAIL_GUTTER + 2. * (PANEL_W + PANEL_AIR);
+
+/// Whether the Panel floats over the conversation's right side instead of
+/// taking its own column, for an agent pane `pane` px wide at 100 %: only
+/// beside the Reading column, in its margin. Full-width rows run the pane's
+/// width, so there the panel always takes its column.
+pub fn panel_floats(pane: f32, chat_width: ChatWidth) -> bool {
+    chat_width == ChatWidth::Reading && pane >= PANEL_FLOAT_MIN
 }
 
 /// A saved switch: only a JSON `true` turns it on.
@@ -349,6 +374,32 @@ pub fn turn_steps(items: &[Item], limit: usize) -> (usize, Vec<Step>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Where the conversation's Reading column ends (px from the pane's
+    /// left edge): centered right of the rail's gutter.
+    fn reading_right(pane: f32) -> f32 {
+        RAIL_GUTTER + (pane - RAIL_GUTTER) / 2. + READING_WIDTH / 2.
+    }
+
+    #[test]
+    fn the_panel_floats_only_in_the_reading_columns_margin() {
+        let threshold = PANEL_FLOAT_MIN;
+        // From there on the Reading column ends before the floating panel.
+        for pane in [threshold, threshold + 1., 1800., 2400.] {
+            assert!(panel_floats(pane, ChatWidth::Reading), "{pane}");
+            assert!(reading_right(pane) <= pane - PANEL_W, "{pane}");
+        }
+        assert!(!panel_floats(threshold - 1., ChatWidth::Reading));
+        // Full width rows run the pane's width: the panel takes its column.
+        for pane in [1400., 2400.] {
+            assert!(!panel_floats(pane, ChatWidth::Full), "{pane}");
+        }
+        // Where the pane can't spare the column, it shows as the island.
+        let island = PANEL_W + PANEL_MIN_REST - 1.;
+        for width in ChatWidth::ALL {
+            assert!(!panel_floats(island, width));
+        }
+    }
 
     fn task(title: &str, status: &str) -> TodoTask {
         TodoTask {

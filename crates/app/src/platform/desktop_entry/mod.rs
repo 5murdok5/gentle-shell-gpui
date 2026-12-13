@@ -88,6 +88,8 @@ fn existing(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 enum Change {
     Applied,
+    /// Everything was already in the requested state; nothing was written.
+    Unchanged,
     PreservedUnmarked,
 }
 
@@ -164,8 +166,37 @@ fn change_with_assets(
             updates.push(Update::prepare(&icon_path, previous_icon, None)?);
         }
     }
+    if updates.is_empty() && matches!(outcome, Change::Applied) {
+        outcome = Change::Unchanged;
+    }
     transaction::apply(updates)?;
     Ok(outcome)
+}
+
+/// What a finished change tells the user. The UI renders it in the interface
+/// language; a failed launcher-cache refresh does not undo the change, so it
+/// travels beside the notice and is shown as a warning.
+#[cfg(target_os = "linux")]
+pub struct Outcome {
+    /// Locale key of the notice text.
+    pub key: &'static str,
+    /// Why refreshing the launcher cache failed, if it did.
+    pub refresh_error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn finish(change: Change, install: bool, refresh: Result<(), String>) -> Outcome {
+    let key = match change {
+        Change::PreservedUnmarked => "palette.desktop_entry.unmarked_kept",
+        Change::Unchanged if install => "palette.desktop_entry.already_installed",
+        Change::Unchanged => "palette.desktop_entry.already_removed",
+        Change::Applied if install => "palette.desktop_entry.installed",
+        Change::Applied => "palette.desktop_entry.removed",
+    };
+    Outcome {
+        key,
+        refresh_error: refresh.err(),
+    }
 }
 
 fn managed_entry(template: &str, bytes: &[u8]) -> bool {
@@ -240,7 +271,7 @@ fn lock_data(metadata: &fs::Metadata) -> io::Result<std::os::unix::net::UnixList
 }
 
 #[cfg(target_os = "linux")]
-pub fn run(install: bool) -> Result<String, String> {
+pub fn run(install: bool) -> Result<Outcome, String> {
     let data = dirs::data_dir().ok_or("Cannot locate your user data directory")?;
     let exe = std::env::current_exe().ok();
     if install {
@@ -251,7 +282,7 @@ pub fn run(install: bool) -> Result<String, String> {
     }
     let metadata = match fs::metadata(&data) {
         Err(e) if !install && e.kind() == io::ErrorKind::NotFound => {
-            return Ok("Desktop entry removed".into());
+            return Ok(finish(Change::Unchanged, false, Ok(())));
         }
         result => result.map_err(|e| e.to_string())?,
     };
@@ -260,14 +291,12 @@ pub fn run(install: bool) -> Result<String, String> {
     }
     // Hold the binding across inspection, planning, publication and rollback.
     let _data_lock = lock_data(&metadata).map_err(|e| e.to_string())?;
-    let message = match change(&data, exe.as_deref(), install).map_err(|e| e.to_string())? {
-        Change::PreservedUnmarked => "Existing unmarked desktop entry left unchanged",
-        Change::Applied if install => "Desktop entry installed",
-        Change::Applied => "Desktop entry removed",
-    };
-    refresh_database(&data.join("applications"))
-        .map(|()| message.into())
-        .map_err(|e| format!("{message}, but updating the desktop database failed: {e}"))
+    let change = change(&data, exe.as_deref(), install).map_err(|e| e.to_string())?;
+    Ok(finish(
+        change,
+        install,
+        refresh_database(&data.join("applications")),
+    ))
 }
 
 /// Refresh the launcher cache when `update-desktop-database` is installed.

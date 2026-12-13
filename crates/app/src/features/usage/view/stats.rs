@@ -85,9 +85,12 @@ impl UsageView {
         .flex_shrink_0();
         let totals = Self::render_totals(summary, cx);
         let chart = self.render_chart(summary, day_cost, cx);
-        let models = Self::render_models(summary);
-        let providers = summary.providers.as_deref().map(Self::render_providers);
-        let projects = Self::render_projects(summary);
+        let models = Self::render_models(summary, cx);
+        let providers = summary
+            .providers
+            .as_deref()
+            .map(|providers| Self::render_providers(providers, cx));
+        let projects = Self::render_projects(summary, cx);
         v_flex()
             .gap_4()
             .child(
@@ -243,8 +246,10 @@ impl UsageView {
                 h_flex()
                     .gap_2()
                     .child(ui::section_label(format!(
-                        "Last {} days",
-                        summary.daily.len()
+                        "{} {} {}",
+                        language::text(cx, "usage.stats.chart.prefix"),
+                        summary.daily.len(),
+                        language::text(cx, "usage.stats.chart.suffix")
                     )))
                     .child(div().flex_1())
                     .when(day_cost, |d| {
@@ -319,7 +324,8 @@ impl UsageView {
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(12.))
                             .child(format!(
-                                "peak {}",
+                                "{} {}",
+                                language::text(cx, "usage.stats.chart.peak"),
                                 match metric {
                                     Metric::Tokens => format_tokens(max as u64),
                                     Metric::Cost => format_cost(max),
@@ -332,7 +338,7 @@ impl UsageView {
             .into_any_element()
     }
 
-    fn table_header(columns: &[(&'static str, f32)]) -> Div {
+    fn table_header(cx: &App, columns: &[(&'static str, f32)]) -> Div {
         h_flex()
             .px_2()
             .pb_1p5()
@@ -341,13 +347,19 @@ impl UsageView {
             .border_color(ui::border())
             .text_xs()
             .text_color(ui::faint())
-            .child(div().flex_1().min_w_0().truncate().child(columns[0].0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(language::text(cx, columns[0].0)),
+            )
             .children(columns[1..].iter().map(|(label, width)| {
                 div()
                     .w(rems(*width / 16.))
                     .flex_shrink_0()
                     .text_right()
-                    .child(*label)
+                    .child(language::text(cx, label))
             }))
     }
 
@@ -363,12 +375,17 @@ impl UsageView {
     }
 
     /// A table card: section heading, column header, rows.
-    fn table(title: &'static str, columns: &[(&'static str, f32)], empty: bool) -> Div {
+    fn table(cx: &App, title: &'static str, columns: &[(&'static str, f32)], empty: bool) -> Div {
         ui::card()
             .gap_2()
             .p_3()
-            .child(div().px_2().pt_1().child(ui::section_label(title)))
-            .child(Self::table_header(columns))
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .child(ui::section_label(language::text(cx, title))),
+            )
+            .child(Self::table_header(cx, columns))
             .when(empty, |d| {
                 d.child(
                     div()
@@ -376,7 +393,7 @@ impl UsageView {
                         .py_1()
                         .text_xs()
                         .text_color(ui::muted())
-                        .child("No usage in this range."),
+                        .child(language::text(cx, "usage.stats.empty")),
                 )
             })
     }
@@ -394,15 +411,16 @@ impl UsageView {
             .hover(|s| s.bg(ui::surface_hover()))
     }
 
-    fn render_models(summary: &StatsSummary) -> AnyElement {
+    fn render_models(summary: &StatsSummary, cx: &App) -> AnyElement {
         Self::table(
-            "Models",
+            cx,
+            "usage.stats.models",
             &[
-                ("Model", 0.),
-                ("Messages", 64.),
-                ("Tokens", 64.),
-                ("Cost", 72.),
-                ("Share", 44.),
+                ("usage.stats.column.model", 0.),
+                ("usage.stats.column.messages", 64.),
+                ("usage.stats.column.tokens", 64.),
+                ("usage.stats.column.cost", 72.),
+                ("usage.stats.column.share", 44.),
             ],
             summary.models.is_empty(),
         )
@@ -448,15 +466,16 @@ impl UsageView {
 
     /// Per provider; only Gentle Shell 5.0.0 on reports it (the file scan
     /// and older Shells show the provider beside each model, or nothing).
-    fn render_providers(providers: &[ProviderStats]) -> AnyElement {
+    fn render_providers(providers: &[ProviderStats], cx: &App) -> AnyElement {
         Self::table(
-            "Providers",
+            cx,
+            "usage.stats.providers",
             &[
-                ("Provider", 0.),
-                ("Messages", 64.),
-                ("Tokens", 64.),
-                ("Cost", 72.),
-                ("Share", 44.),
+                ("usage.stats.column.provider", 0.),
+                ("usage.stats.column.messages", 64.),
+                ("usage.stats.column.tokens", 64.),
+                ("usage.stats.column.cost", 72.),
+                ("usage.stats.column.share", 44.),
             ],
             providers.is_empty(),
         )
@@ -488,15 +507,16 @@ impl UsageView {
         .into_any_element()
     }
 
-    fn render_projects(summary: &StatsSummary) -> AnyElement {
+    fn render_projects(summary: &StatsSummary, cx: &App) -> AnyElement {
         Self::table(
-            "Projects",
+            cx,
+            "usage.stats.projects",
             &[
-                ("Project", 0.),
-                ("Sessions", 60.),
-                ("Messages", 64.),
-                ("Tokens", 64.),
-                ("Cost", 72.),
+                ("usage.stats.column.project", 0.),
+                ("usage.stats.column.sessions", 60.),
+                ("usage.stats.column.messages", 64.),
+                ("usage.stats.column.tokens", 64.),
+                ("usage.stats.column.cost", 72.),
             ],
             summary.projects.is_empty(),
         )

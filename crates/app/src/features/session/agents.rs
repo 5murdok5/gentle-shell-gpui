@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -43,6 +44,47 @@ const AGENT_COLUMNS: [(&str, f32); 4] = [
     ("session.agents.column.turns", 40.),
     ("session.agents.column.tools", 40.),
 ];
+
+/// How close to a helper thread's end still counts as at the end, for the
+/// auto-follow: the same read as the transcript's.
+const THREAD_FOLLOW_TOLERANCE: Pixels = px(48.);
+
+/// The auto-follow of one helper thread surface's scroll: its handle (the
+/// area tracks it, so deciding can read and pin the scroll) and the
+/// [`gentle_core::activity::ThreadFollow`] state each render decides with.
+/// The Agents window and the docked panel each keep their own, for the one
+/// thread each of them can show.
+#[derive(Default)]
+pub(crate) struct Follow {
+    pub(crate) scroll: ScrollHandle,
+    state: Cell<gentle_core::activity::ThreadFollow>,
+}
+
+impl Follow {
+    /// One render of the thread's surface: pin the scroll to the thread's
+    /// end while the view sits there, so new output keeps the view at the
+    /// end however long the helper runs; scrolled up, the view holds where
+    /// the user left it, and the end follows again once they return to it.
+    /// The reading is of the last draw: the pin lands at this render's, so
+    /// it reaches the end of the output this render shows.
+    pub(crate) fn follow(&self) {
+        let at_bottom = {
+            let scroll = &self.scroll;
+            -scroll.offset().y + THREAD_FOLLOW_TOLERANCE >= scroll.max_offset().y
+        };
+        let (pin, state) = self.state.get().frame(at_bottom);
+        self.state.set(state);
+        if pin {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Another thread shows, or the surface shows none: follow the next
+    /// thread from its end again, however the last one was left scrolled.
+    pub(crate) fn reset(&self) {
+        self.state.set(Default::default());
+    }
+}
 
 /// The block index the Activity thread's answers take in the session's
 /// Markdown caches (segment plans, open code cards), whose keys are the
@@ -276,6 +318,8 @@ pub struct AgentsPanel {
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
     /// The Markdown of the thread on screen (drawn from `&self`).
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
+    /// The thread's auto-follow scroll (drawn from `&self`).
+    pub(crate) follow: Follow,
 }
 
 /// The rendered Markdown of the thread the Activity tab shows: one state
@@ -298,6 +342,8 @@ pub(super) struct ThreadMarkdown {
 pub struct AgentsDockState {
     pub open: bool,
     pub activity: Option<String>,
+    /// The thread's auto-follow scroll (drawn from `&self`).
+    pub(crate) follow: Follow,
 }
 
 pub fn status_color(status: &str) -> Hsla {
@@ -615,6 +661,10 @@ impl SessionView {
             self.reset_thread_markdown("");
             self.expanded_code
                 .retain(|&(_, block, _)| block != THREAD_BLOCK);
+            // A new thread shows, or back to a list: follow whatever
+            // appears from its end again, however the last one was read.
+            self.agents_dock.follow.reset();
+            self.agents_panel.follow.reset();
         }
         match wanted {
             Some(id) => self.desktop.output_mut().watch_thread(&id),
@@ -1284,7 +1334,12 @@ impl SessionView {
                 self.render_agents_table(&visible, selected_id.as_deref(), now, cx)
             }
             AgentsTab::Activity => match selected {
-                Some(helper) => self.render_helper_activity(helper, cx),
+                Some(helper) => {
+                    // New output of the helper keeps the window's view at
+                    // the thread's end, however long it runs (issue #622).
+                    self.agents_panel.follow.follow();
+                    self.render_helper_activity(helper, cx)
+                }
                 None => no_subagents(),
             },
             AgentsTab::Jobs if jobs.is_empty() => empty_state(IconName::Activity, no_jobs_text),
@@ -1310,14 +1365,27 @@ impl SessionView {
             .p_3()
             .gap_3()
             .child(tabs)
-            .child(
+            .child(if tab == AgentsTab::Activity {
+                // The thread's auto-follow needs the scroll it can pin: an
+                // area that keeps one, as `ui` spells it (issue #622).
+                div()
+                    .id("agents-left")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agents_panel.follow.scroll)
+                    .child(left_body)
+                    .vertical_scrollbar(&self.agents_panel.follow.scroll)
+                    .into_any_element()
+            } else {
                 div()
                     .id("agents-left")
                     .flex_1()
                     .min_h_0()
                     .scroll_y()
-                    .child(left_body),
-            );
+                    .child(left_body)
+                    .into_any_element()
+            });
 
         let right = v_flex()
             .id("agents-detail")

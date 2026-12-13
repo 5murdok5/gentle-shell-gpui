@@ -19,6 +19,7 @@ use crate::features::backend::Folder;
 /// language from, so the screen builds them before handing the job over.
 pub(super) struct Words {
     pub(super) not_running: String,
+    pub(super) no_answer: String,
     pub(super) answered: String,
     pub(super) without_json: String,
 }
@@ -49,6 +50,14 @@ fn get(folder: &Folder, read: &EngramRead, words: &Words) -> Result<Value, Strin
         .map_err(|error| format!("{}: {error}", machine.name()))
 }
 
+/// Whether `error` is nothing listening at all (Engram is stopped), as
+/// opposed to something there that didn't answer: a timeout, a proxy, a
+/// reply that isn't HTTP.
+fn stopped(error: &ureq::Error) -> bool {
+    matches!(error, ureq::Error::Io(io)
+        if io.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
 /// This computer's Engram's status and JSON body for `read` (`None` when
 /// the body isn't JSON): straight there, never through a proxy the
 /// environment names, which would get the token.
@@ -66,7 +75,15 @@ fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String
     {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
-    let mut response = request.call().map_err(|_| words.not_running.clone())?;
+    let mut response = request.call().map_err(|error| {
+        // A stopped Engram is one thing; a request that never got an answer
+        // is another, and says what went wrong instead of blaming the server.
+        if stopped(&error) {
+            words.not_running.clone()
+        } else {
+            format!("{}: {error}", words.no_answer)
+        }
+    })?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
@@ -127,8 +144,15 @@ pub(super) fn load(
     match get(folder, &read, words) {
         Ok(value) if recent => Ok(recent_page(parse_observations(value), shown)),
         Ok(value) => Ok((parse_observations(value), false)),
-        // A project Engram has never seen simply has no memories yet.
-        Err(error) if project.is_some() && error.contains("not found") => Ok((Vec::new(), false)),
+        // A project Engram has never seen simply has no memories yet; a
+        // request that never got an answer is a failure to show.
+        Err(error)
+            if project.is_some()
+                && !error.starts_with(&words.no_answer)
+                && error.contains("not found") =>
+        {
+            Ok((Vec::new(), false))
+        }
         Err(error) => Err(error),
     }
 }
@@ -159,6 +183,7 @@ mod tests {
     fn words() -> super::Words {
         super::Words {
             not_running: "not running".into(),
+            no_answer: "didn't answer".into(),
             answered: "answered".into(),
             without_json: "without JSON".into(),
         }
@@ -197,6 +222,82 @@ mod tests {
             }
         });
         (port, hearing)
+    }
+
+    /// A loopback listener that answers every request with something that is
+    /// not HTTP: a port something listens on, but not Engram. Its port.
+    fn not_engram() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let Some(Ok(_first)) = lines.next() else {
+                    continue;
+                };
+                for _ in lines.map_while(Result::ok).take_while(|l| !l.is_empty()) {}
+                let _ = stream.write_all(b"banana\r\n\r\n");
+            }
+        });
+        port
+    }
+
+    /// A port nothing listens on: a loopback listener's, closed again.
+    fn nothing_listening() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    /// Runs `test` again in a copy of this test binary, the only one that sets
+    /// `ENGRAM_URL` (the environment is shared by every test in a process).
+    fn run_apart(test: &str, url: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("ENGRAM_URL", url)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A server that is there but doesn't answer Engram's request is not a
+    /// stopped Engram: the panel says what went wrong, and why.
+    #[test]
+    fn a_transport_failure_that_is_not_a_stopped_engram_keeps_its_cause() {
+        const TEST: &str = "features::memory::client::tests::a_transport_failure_that_is_not_a_stopped_engram_keeps_its_cause";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            let error = super::current_project(&folder, &words()).unwrap_err();
+            assert!(!error.contains("not running"), "{error}");
+            assert!(error.starts_with("didn't answer: "), "{error}");
+            assert!(error.len() > "didn't answer: ".len(), "no cause: {error}");
+            return;
+        }
+        run_apart(TEST, &format!("http://127.0.0.1:{}", not_engram()));
+    }
+
+    /// An Engram that isn't there at all is still reported as not running.
+    #[test]
+    fn a_stopped_engram_is_still_reported_as_not_running() {
+        const TEST: &str =
+            "features::memory::client::tests::a_stopped_engram_is_still_reported_as_not_running";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            assert_eq!(
+                super::current_project(&folder, &words()),
+                Err("not running".to_string())
+            );
+            return;
+        }
+        run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
     }
 
     /// This computer's Engram is asked at `ENGRAM_URL` (trimmed as the

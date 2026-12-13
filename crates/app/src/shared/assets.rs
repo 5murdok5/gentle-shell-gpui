@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // Configuration → Agent UI.
+        Shapes,
         // Configuration → Water reminder.
         Droplets,
         // Configuration → Keyboard.
@@ -136,6 +138,7 @@ gpui_kit::assets::icon_assets!(
         Table,
         ClipboardList,
         ListChecks,
+        CheckCheck,
         SquareKanban,
         ChartColumn,
         GripVertical,
@@ -403,5 +406,25 @@ mod tests {
                 "{path} must be embedded for the voice states"
             );
         }
+    }
+
+    #[test]
+    fn review_accept_all_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::CheckCheck.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Accept all icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
+
+    #[test]
+    fn agent_ui_shapes_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Shapes.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Agent UI icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
     }
 }

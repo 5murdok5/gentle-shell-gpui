@@ -217,6 +217,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Workspace");
+        self.follow_bot_launches(window, cx);
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
@@ -514,7 +515,11 @@ impl Render for Workspace {
             } else {
                 "GentleWorkspace"
             })
-            .when(self.leader.is_some(), |this| {
+            // The guide parks the keyboard on its own handle. An empty
+            // workspace's root keeps tracking the workspace's handle instead:
+            // the choice gives the keyboard back to it and dispatches before
+            // another frame is drawn, so it must stay in the frame (#830).
+            .when(self.leader.is_some() && self.tab().is_some(), |this| {
                 this.track_focus(&self.pane_mode_focus)
             })
             .when(self.pane_mode, |this| {
@@ -597,7 +602,7 @@ impl Render for Workspace {
                                             this.open_empty_area_menu(event.position, window, cx);
                                         }),
                                     )
-                                    .children(self.render_workspace_chip(cx))
+                                    .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
                                     .when(vertical_tabs, |row| {
@@ -1170,17 +1175,28 @@ pub(super) mod tests {
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
 
-    /// A workspace drawn as its window's root, `width` px wide at `scale`
-    /// times the interface size.
+    /// The workspace view drawn as its window's root, `width` px wide at
+    /// `scale` times the interface size, with one saved workspace or none.
     pub(in crate::features::workspace) fn drawn_workspace(
         cx: &mut TestAppContext,
-        space: Space,
+        space: impl Into<Option<Space>>,
+        width: f32,
+        scale: f32,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        drawn_workspaces(cx, space.into().into_iter().collect(), 0, width, scale)
+    }
+
+    /// [`drawn_workspace`] with several workspaces, `current` shown.
+    pub(in crate::features::workspace) fn drawn_workspaces(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        current: usize,
         width: f32,
         scale: f32,
     ) -> (Entity<Workspace>, VisualTestContext) {
         let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
         let found = slot.clone();
-        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+        with_workspace(cx, spaces, current, move |_, _, cx| {
             *found.borrow_mut() = Some(cx.entity())
         });
         let workspace = slot.borrow_mut().take().unwrap();

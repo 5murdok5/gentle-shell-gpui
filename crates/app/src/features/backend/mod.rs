@@ -4,6 +4,8 @@
 //! computer, and what runs through it: `gentle-shell` (agent tabs and its
 //! commands), terminals and `git`.
 
+pub mod engram;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,11 +31,11 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// `gentle-shell`); a tab starting meanwhile waits for those probes in
 /// flight ([`Probed`]) instead of asking again.
 ///
-/// Lock order, never the reverse: [`SYNCING`] → a [`SHELLS`] key's probe →
-/// a [`PATHS`] key's probe (`own_shell` asks through `run`, which reads
-/// `login_path`). [`SYNCED`], [`HOMES_OF`], each cache's kept answers and
-/// its map of per-key probe locks are only held briefly, with nothing taken
-/// inside them.
+/// Lock order, never the reverse: [`SYNCING`] → an [`engram`] plan's probe
+/// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
+/// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
+/// cache's kept answers and its map of per-key probe locks are only held
+/// briefly, with nothing taken inside them.
 pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
@@ -402,16 +404,25 @@ impl std::ops::Deref for Folder {
     }
 }
 
+/// What every git the app runs gets first: no file-system monitor. With
+/// `core.fsmonitor` on (Git for Windows offers it at install), one `git
+/// status` starts a `git fsmonitor--daemon` that outlives the command and
+/// the app, watching the whole folder; the app's polls left one behind in
+/// every repository and worktree it showed, each working through every file
+/// a build or test writes. The person's own git keeps theirs.
+pub const NO_DAEMON: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
 /// `git` for the repository at `cwd`, run where `cwd`'s agents run (in a
 /// WSL distro instead of over `\\wsl.localhost`, which is slow), with `env`
-/// set; the caller adds the arguments. A folder the backend can't reach
-/// runs on this computer, the only place that can read it.
+/// set and [`NO_DAEMON`]; the caller adds the arguments. A folder the
+/// backend can't reach runs on this computer, the only place that can read
+/// it.
 pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
         .and_then(|folder| choice.launch(&folder));
-    match launch.as_deref() {
+    let mut command = match launch.as_deref() {
         Some([program, args @ ..]) => {
             let mut command = pi_rpc::command(program);
             command
@@ -426,7 +437,9 @@ pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
             command.current_dir(cwd).envs(env.iter().copied());
             command
         }
-    }
+    };
+    command.args(NO_DAEMON);
+    command
 }
 
 /// A path `git` printed for the repository at `cwd` (its top level, a

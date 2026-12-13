@@ -153,6 +153,7 @@ impl MemoryView {
     }
 
     /// The folder it reads for.
+    #[cfg(test)]
     pub fn folder(&self) -> &Folder {
         &self.folder
     }
@@ -269,6 +270,7 @@ impl MemoryView {
     fn words(cx: &App) -> client::Words {
         client::Words {
             not_running: language::text(cx, "memory.error.not_running"),
+            no_answer: language::text(cx, "memory.error.no_answer_prefix"),
             answered: language::text(cx, "memory.error.answered_prefix"),
             without_json: language::text(cx, "memory.error.without_json"),
         }
