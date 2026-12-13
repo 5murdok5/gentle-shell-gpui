@@ -122,6 +122,73 @@ fn warnings(cx: &mut VisualTestContext) -> usize {
     cx.update(|window, cx| window.notifications(cx).len())
 }
 
+impl SessionView {
+    /// Enable the composer without starting a process or connecting to a host.
+    pub(crate) fn enable_test_composer(&mut self, cx: &mut Context<Self>) {
+        use super::state::{BackendStatus, Link};
+
+        let (session, _) = pi_rpc::remote::RemoteSession::new("typing");
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+        cx.notify();
+    }
+}
+
+#[gpui::test]
+fn resolving_a_queued_question_while_typing_elsewhere(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "first".into(),
+                timeout: None,
+                method: UiMethod::Confirm {
+                    title: "Continue?".into(),
+                    message: String::new(),
+                },
+            },
+            window,
+            cx,
+        );
+        assert!(view.keyboard_target(cx).is_focused(window));
+    });
+    let elsewhere = cx.update(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        focus
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "second".into(),
+                timeout: None,
+                method: UiMethod::Editor {
+                    title: "Edit".into(),
+                    prefill: Some("draft".into()),
+                },
+            },
+            window,
+            cx,
+        );
+        for id in ["first", "second"] {
+            view.handle_batch(
+                [pi_rpc::Incoming::Event(json!({
+                    "type": pi_rpc::remote::RESOLVED, "id": id
+                }))],
+                window,
+                cx,
+            );
+            assert!(elsewhere.is_focused(window), "resolved {id}");
+            assert_eq!(view.needs_you(), id == "first");
+            if id == "first" {
+                assert_eq!(view.dialog_text(cx), "draft");
+            }
+        }
+    });
+    assert_eq!(warnings(cx), 0);
+}
+
 #[gpui::test]
 fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
     let (view, cx) = rooted_tab(cx);
