@@ -438,7 +438,9 @@ Pin any surface to a side panel of the tab so it stays in sight while you scroll
 
 ### Agent UI setting — When the agent reaches for a panel
 
-The agent reaches for these surfaces on its own when one clearly beats a text answer (Proactive, the default): a diagram when it explains or proposes a system with four or more interacting parts, a run-plan checklist for a plan of four or more steps it will carry out, a table to compare three or more options, one form when it needs two or more decisions from you, a chart for numbers, a review before multi-file or risky edits, and sequence diagrams, data models, state machines and timelines where they fit.
+The agent reaches for these surfaces on its own when one clearly beats a text answer (Proactive, the default): a diagram when it explains or proposes a system with four or more interacting parts, a run-plan checklist for a plan of four or more steps it will carry out, a table to compare three or more options, one form when it needs two or more decisions from you, a chart for numbers, and sequence diagrams, data models, state machines and timelines where they fit.
+
+In YOLO and Super YOLO, the agent is told to open a new review only when you explicitly ask for a review or review mode. In other permission modes, it offers a review before multi-file or risky edits when that’s clearer than text. Switching permission modes doesn’t cancel an open review: the agent must still honor your decisions, update the review and get any required consent.
 
 <details>
 <summary><kbd>More</kbd> <strong>Proactive, When asked and Off</strong></summary>
