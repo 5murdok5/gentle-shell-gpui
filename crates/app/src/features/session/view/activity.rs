@@ -305,6 +305,28 @@ impl SessionView {
                     format!("{} {unit}", self.activity.queued),
                     ui::warning(),
                 ))
+                .when(busy && !stopping, |this| {
+                    this.child(
+                        ActionButton::new("send-queued-now")
+                            .debug_selector(|| "send-queued-now".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .when(!collapse, |button| {
+                                button.label(language::text(cx, "session.activity.send_now"))
+                            })
+                            .tooltip(language::text(cx, "session.activity.send_now_hint"))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.activity.queued > 0
+                                    && view.busy()
+                                    && view.turn_since() == since
+                                    && view.live.stopping != since
+                                {
+                                    view.stop_and_send_queued(cx);
+                                }
+                            })),
+                    )
+                })
             })
             // Tern-style: jobs and widgets live in chips here instead of a
             // side panel. The task list floats at the top of the

@@ -1147,6 +1147,8 @@
   "session.activity.open_memory_plain": "Abrir Memoria",
   "session.activity.queued.one": "en cola",
   "session.activity.queued.other": "en cola",
+  "session.activity.send_now": "Enviar ahora",
+  "session.activity.send_now_hint": "Detén el turno actual y envía ahora todo el texto en cola (sin imágenes)",
   "session.activity.review_changes.prefix": "Revisar cambios ·",
   "session.activity.stopping": "deteniendo…",
   "session.activity.the_agent": "el agente",
