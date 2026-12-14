@@ -249,7 +249,9 @@ class __Path {
   close() { if (this.open) { this.ops.push([6]); this.open = false; } return this; }
   // The path's points in the current transform; returns the first pair.
   __emit() {
-    const start = __np / 2, k = __grow();
+    // Sample for the longer transformed axis. A rolling shape keeps its
+    // points as the other axis foreshortens, so frames can still tween.
+    const start = __np / 2, k = Math.max(Math.hypot(__a, __b), Math.hypot(__c, __d));
     let inside = false;
     const end = closed => { if (inside) { __pt(NaN, closed ? 1 : 0); inside = false; } };
     const put = (x, y) => { __pt(__tx(x, y), __ty(x, y)); inside = true; };

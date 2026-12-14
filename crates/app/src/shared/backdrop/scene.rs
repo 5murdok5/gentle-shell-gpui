@@ -60,6 +60,7 @@ pub struct Frame {
     pub patches: Vec<super::effects::Patch>,
     pub size: (f32, f32),
     pub follows: bool,
+    rosefall: bool,
     pub at: Instant,
 }
 
@@ -111,21 +112,28 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
             }
         }
     }
-    // A subpath's end (NaN, closed flag) stays as it is.
-    let points = from
-        .points
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(to.points.as_chunks::<2>().0)
-        .flat_map(|(a, b)| {
-            if b[0].is_nan() {
-                *b
-            } else {
-                [lerp(a[0], b[0]), lerp(a[1], b[1])]
-            }
-        })
-        .collect();
+    // Leave subpath ends (NaN, closed flag) alone. A falling shape that
+    // wraps from below the window to above it mustn't fly back through it.
+    let mut points = to.points.clone();
+    let height = f64::from(to.size.1);
+    let mut previous = from.points.as_chunks::<2>().0;
+    for path in points.as_chunks_mut::<2>().0.split_mut(|p| p[0].is_nan()) {
+        let (before, rest) = previous.split_at(path.len());
+        previous = rest.get(1..).unwrap_or_default();
+        // Only Rosefall's falling petals recycle this way. In other scenes
+        // even a full-window upward jump can be continuous motion.
+        if to.rosefall
+            && before
+                .iter()
+                .zip(path.iter())
+                .all(|(a, b)| a[1] - b[1] > height)
+        {
+            continue;
+        }
+        for (a, b) in before.iter().zip(path) {
+            *b = [lerp(a[0], b[0]), lerp(a[1], b[1])];
+        }
+    }
     let image = match (from.image, to.image) {
         (Some(a), Some(b)) => Some(std::array::from_fn(|i| {
             lerp(f64::from(a[i]), f64::from(b[i])) as f32
@@ -139,6 +147,7 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
         patches: to.patches.clone(),
         size: to.size,
         follows: to.follows,
+        rosefall: to.rosefall,
         at: to.at,
     }
 }
@@ -484,6 +493,7 @@ pub struct Engine {
     /// Milliseconds since `epoch` after which running JS is cut off.
     deadline: Arc<AtomicU64>,
     cell: f32,
+    rosefall: bool,
 }
 
 impl Engine {
@@ -504,6 +514,9 @@ impl Engine {
             epoch,
             deadline,
             cell,
+            // Include identical copies shipped with imported themes, not
+            // unrelated scripts with the same name.
+            rosefall: super::builtin_scene("rosefall") == Some(code),
         };
         engine.arm(Duration::from_secs(2));
         engine.context.with(|ctx| -> Result<(), String> {
@@ -667,6 +680,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                     patches,
                     size,
                     follows,
+                    rosefall: engine.rosefall,
                     at: started,
                 });
                 // A window moving between frames already draws at its own
@@ -805,6 +819,7 @@ mod tests {
                 patches: Vec::new(),
                 size,
                 follows,
+                rosefall: engine.rosefall,
                 at: start + elapsed,
             });
             drawn += 1;
@@ -870,6 +885,7 @@ mod tests {
                 patches: Vec::new(),
                 size: (1., 1.),
                 follows,
+                rosefall: false,
                 at,
             })
         };
@@ -896,6 +912,83 @@ mod tests {
     }
 
     #[test]
+    fn fast_upward_motion_from_inside_the_window_is_not_a_wrap() {
+        let frame = |y: f64, height: f64| Frame {
+            commands: vec![],
+            points: vec![0., y, 10., y + height, f64::NAN, 1.],
+            image: None,
+            patches: Vec::new(),
+            size: (100., 100.),
+            follows: true,
+            rosefall: false,
+            at: Instant::now(),
+        };
+        let half = tween(&frame(70., 20.), &frame(-40., 20.), 0.5);
+        assert_eq!(&half.points[..4], &[0., 15., 10., 35.]);
+        // A shape clipped at the bottom can still travel through the window.
+        let half = tween(&frame(60., 41.), &frame(-50., 41.), 0.5);
+        assert_eq!(&half.points[..4], &[0., 5., 10., 46.]);
+    }
+
+    #[test]
+    fn rosefall_tweens_rolling_petals_without_sweeping_wrapped_ones_back_up() {
+        let code = super::super::builtin_scene("rosefall").unwrap();
+        let engine = Engine::new(code, r##"{"accent":"#f4a1b5"}"##, 22.).unwrap();
+        let size = (945., 1007.);
+        let draw = |time| {
+            let (commands, points) = engine.frame(size, time, None).unwrap();
+            Frame {
+                commands,
+                points,
+                image: None,
+                patches: Vec::new(),
+                size,
+                follows: true,
+                rosefall: engine.rosefall,
+                at: Instant::now(),
+            }
+        };
+        let mut before = draw(0.);
+        let mut wrapped = false;
+        for tick in 1..=15 {
+            let after = draw(f64::from(tick) / 15.);
+            assert!(
+                same_shapes(&before, &after.commands, &after.points),
+                "tick {tick}"
+            );
+            let half = tween(&before, &after, 0.5);
+            for i in (1..after.points.len()).step_by(2) {
+                let (a, b) = (before.points[i], after.points[i]);
+                if a > f64::from(size.1) && b < 0. {
+                    wrapped = true;
+                    assert!(half.points[i] < 0. || half.points[i] > f64::from(size.1));
+                } else {
+                    assert!((half.points[i] - (a + b) / 2.).abs() < 1e-8);
+                }
+            }
+            before = after;
+        }
+        assert!(wrapped);
+
+        // At 8× (or 2× with a 250 ms worker step) the edge of a petal can
+        // still be visible on one side when it wraps to the other.
+        for (start, end) in [(16. / 15., 24. / 15.), (1., 1.5)] {
+            let before = draw(start);
+            let after = draw(end);
+            assert!(same_shapes(&before, &after.commands, &after.points));
+            let half = tween(&before, &after, 0.5);
+            for i in (1..after.points.len()).step_by(2) {
+                let (a, b) = (before.points[i], after.points[i]);
+                if a - b > f64::from(size.1) {
+                    assert_eq!(half.points[i], b, "wrapped point {} at {start}", i / 2);
+                } else {
+                    assert!((half.points[i] - (a + b) / 2.).abs() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn frames_that_follow_one_another_tween_and_others_do_not() {
         let frame = |commands: Vec<f64>, points: Vec<f64>| Frame {
             commands,
@@ -904,6 +997,7 @@ mod tests {
             patches: Vec::new(),
             size: (800., 600.),
             follows: true,
+            rosefall: false,
             at: Instant::now(),
         };
         // A rect (x 0 → 10, color 0x111111 → 0x222222, alpha .2 → .6) and a
