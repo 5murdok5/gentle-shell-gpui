@@ -61,8 +61,10 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
+  command=x
   case "$line" in
     *'"type":"get_messages"'*)
+      command=get_messages
       if [ -f big-image ]; then
         big=$(head -c 300000 /dev/zero | tr '\0' A)
         data="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big\"}]}]}"
@@ -149,7 +151,7 @@ while IFS= read -r line; do
     *'"type":"crash"'*) exit 3 ;;
     *'"type":"prompt"'*) data='{"disposition":"handled"}' ;;
   esac
-  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+  printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$command" "$data"
 done
 "#;
 
