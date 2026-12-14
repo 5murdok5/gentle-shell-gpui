@@ -76,6 +76,12 @@ const __tx = (x, y) => __a * x + __c * y + __e;
 const __ty = (x, y) => __b * x + __d * y + __f;
 /** How much lengths grow under the transform (the mean of both axes). */
 const __grow = () => Math.sqrt(Math.abs(__a * __d - __b * __c));
+/** Largest singular value: maximum stretch, unchanged by rotation on either side. */
+const __maxStretch = () => {
+  const p = __a * __a + __b * __b + __c * __c + __d * __d;
+  const q = __a * __d - __b * __c;
+  return Math.sqrt((p + Math.sqrt(Math.max(0, p * p - 4 * q * q))) / 2);
+};
 const __turned = () => __b !== 0 || __c !== 0;
 
 // Emit a closed outline of n points from `at(i)` (local coordinates), transformed.
@@ -249,9 +255,8 @@ class __Path {
   close() { if (this.open) { this.ops.push([6]); this.open = false; } return this; }
   // The path's points in the current transform; returns the first pair.
   __emit() {
-    // Sample for the longer transformed axis. A rolling shape keeps its
-    // points as the other axis foreshortens, so frames can still tween.
-    const start = __np / 2, k = Math.max(Math.hypot(__a, __b), Math.hypot(__c, __d));
+    // Rolling petals keep their samples as the other axis foreshortens.
+    const start = __np / 2, k = __maxStretch();
     let inside = false;
     const end = closed => { if (inside) { __pt(NaN, closed ? 1 : 0); inside = false; } };
     const put = (x, y) => { __pt(__tx(x, y), __ty(x, y)); inside = true; };

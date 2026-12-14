@@ -120,13 +120,14 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
     for path in points.as_chunks_mut::<2>().0.split_mut(|p| p[0].is_nan()) {
         let (before, rest) = previous.split_at(path.len());
         previous = rest.get(1..).unwrap_or_default();
-        // Only Rosefall's falling petals recycle this way. In other scenes
-        // even a full-window upward jump can be continuous motion.
+        // Rosefall sways horizontally and falls through 44 px margins.
+        // A fast step can eat into the wrap, but rolling alone can't lift
+        // a whole petal half a window. Other scenes can move freely.
         if to.rosefall
             && before
                 .iter()
                 .zip(path.iter())
-                .all(|(a, b)| a[1] - b[1] > height)
+                .all(|(a, b)| a[1] - b[1] > height / 2.)
         {
             continue;
         }
@@ -931,6 +932,25 @@ mod tests {
     }
 
     #[test]
+    fn turning_a_curve_after_a_nonuniform_scale_keeps_its_point_count() {
+        let engine = Engine::new(
+            "const curve = path().moveTo(0, 0).quadTo(0, 30, 30, 30);
+             SCENES.x = { draw(g, t) {
+               g.scale(2, 1); g.rotate(t); curve.stroke('#fff');
+             } }",
+            COLORS,
+            22.,
+        )
+        .unwrap();
+        let count = |angle| engine.frame((800., 600.), angle, None).unwrap().1.len() / 2;
+        let initial = count(0.);
+        assert!(initial > 0);
+        for angle in [std::f64::consts::FRAC_PI_4, 1., 2.] {
+            assert_eq!(count(angle), initial, "angle {angle}");
+        }
+    }
+
+    #[test]
     fn rosefall_tweens_rolling_petals_without_sweeping_wrapped_ones_back_up() {
         let code = super::super::builtin_scene("rosefall").unwrap();
         let engine = Engine::new(code, r##"{"accent":"#f4a1b5"}"##, 22.).unwrap();
@@ -986,6 +1006,22 @@ mod tests {
                 }
             }
         }
+
+        // At 16× the worker's longest step advances the scene four seconds.
+        let before = draw(0.);
+        let after = draw(4.);
+        assert!(same_shapes(&before, &after.commands, &after.points));
+        let half = tween(&before, &after, 0.5);
+        let height = f64::from(size.1);
+        let mut crossed = false;
+        for i in (1..after.points.len()).step_by(2) {
+            let (a, b) = (before.points[i], after.points[i]);
+            if a > 0.75 * height && b < 0.25 * height && a - b < height {
+                crossed = true;
+                assert_eq!(half.points[i], b, "recycled point {}: {a} to {b}", i / 2);
+            }
+        }
+        assert!(crossed);
     }
 
     #[test]
