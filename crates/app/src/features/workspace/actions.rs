@@ -808,14 +808,19 @@ impl Workspace {
     /// keystroke and the events it set off have run.
     pub(super) fn escape_over_screen(&self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if self.overlay.is_some() && keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    if this.overlay.is_none() {
-                        this.escape_closed_over_active(cx);
-                    }
+            // Effects run in order: the first defer comes before the
+            // palette's or explorer's Close the keystroke set off, so it
+            // queues the check behind them, still before the next key.
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.overlay.is_none() {
+                            this.escape_closed_over_active(cx);
+                        }
+                    });
                 });
-            })
-            .detach();
+            });
         }
     }
 
