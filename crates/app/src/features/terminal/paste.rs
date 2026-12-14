@@ -45,13 +45,23 @@ pub(super) fn paste_sends_ctrl_v(full_screen: bool, bracketed_paste: bool) -> bo
     cfg!(target_os = "macos") && full_screen && !bracketed_paste
 }
 
-/// A pasted image saved for the shell: where, and its pixels for the card.
+/// A pasted image saved for the shell: where, as the native path the write
+/// returned, and its pixels for the card.
 pub(super) struct SavedImage {
-    pub(super) path: String,
+    pub(super) path: TempPng,
     pub(super) width: usize,
     pub(super) height: usize,
     /// RGBA8, as the engine's images come.
     pub(super) pixels: Vec<u8>,
+}
+
+/// What a save of pasted images came to: the PNGs it wrote, and how many
+/// images it couldn't save (not an image, over the cap, or the file couldn't
+/// be written).
+#[derive(Default)]
+pub(super) struct SavedImages {
+    pub(super) saved: Vec<SavedImage>,
+    pub(super) failed: usize,
 }
 
 /// An image pasted in this pane: the file its picture was saved as, and
@@ -68,26 +78,35 @@ const LEGACY_TEMP_IMAGE_MAX_AGE: std::time::Duration = std::time::Duration::from
 static NEXT_TEMP_IMAGE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Saves each pasted image as a PNG in `dir`, for the shell to open. A PNG
-/// is written as it came; anything else is decoded and encoded as PNG.
-pub(super) fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
+/// is written as it is; anything else is decoded and encoded as PNG. Each
+/// PNG is the save's until the pane takes it, so one it never takes (the
+/// pane went away meanwhile) goes with the save.
+pub(super) fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> SavedImages {
     let pid = std::process::id();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-    images
-        .into_iter()
-        .filter_map(|bytes| {
-            let (png, width, height, pixels) = as_png(&bytes)?;
-            let seq = NEXT_TEMP_IMAGE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = write_image(dir, &png, pid, stamp.wrapping_add(seq))?;
-            Some(SavedImage {
+    let mut result = SavedImages::default();
+    for bytes in images {
+        let (png, width, height, pixels) = match as_png(&bytes) {
+            Some(converted) => converted,
+            None => {
+                result.failed += 1;
+                continue;
+            }
+        };
+        let seq = NEXT_TEMP_IMAGE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match write_image(dir, &png, pid, stamp.wrapping_add(seq)) {
+            Some(path) => result.saved.push(SavedImage {
                 path,
                 width,
                 height,
                 pixels,
-            })
-        })
-        .collect()
+            }),
+            None => result.failed += 1,
+        }
+    }
+    result
 }
 
 /// Reads the image's dimensions from its header without decoding pixels,
@@ -133,7 +152,7 @@ fn as_png_with_decoder(
 /// Writes `bytes` to a new `gentle-shell-image-<pid>-<serial>.png` in `dir`
 /// that only its owner may read, retrying on name collisions; `None` when it
 /// can't be written.
-fn write_image(dir: &Path, bytes: &[u8], pid: u32, serial: u64) -> Option<String> {
+fn write_image(dir: &Path, bytes: &[u8], pid: u32, serial: u64) -> Option<TempPng> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -153,7 +172,7 @@ fn write_image(dir: &Path, bytes: &[u8], pid: u32, serial: u64) -> Option<String
                     let _ = std::fs::remove_file(&path);
                     return None;
                 }
-                return Some(path.display().to_string());
+                return Some(TempPng(path));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -240,15 +259,33 @@ pub(super) fn pasted_paths_text(paths: &[String], shell: ShellKind) -> String {
         .join(" ")
 }
 
+/// A PNG a paste wrote to the temp folder, as the native path the write
+/// returned. Its owner holds it: whoever lets it go last (the save before
+/// the pane takes it, the pane after) removes the file.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TempPng(pub(super) PathBuf);
+
+impl AsRef<Path> for TempPng {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPng {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The PNGs a paste wrote to the temp folder. They live as long as the pane
 /// that wrote them, so the shell may still open one, and go with it.
 #[derive(Default)]
-pub(super) struct TempImages(pub(super) Vec<PathBuf>);
+pub(super) struct TempImages(pub(super) Vec<TempPng>);
 
 impl TempImages {
-    /// `path` goes with the pane.
-    pub(super) fn keep(&mut self, path: impl Into<PathBuf>) {
-        self.0.push(path.into());
+    /// `png` goes with the pane.
+    pub(super) fn keep(&mut self, png: TempPng) {
+        self.0.push(png);
     }
 }
 
@@ -282,11 +319,16 @@ mod tests {
             .unwrap();
         let png = super::super::tests::png_bytes(2);
         let saved = save_images(vec![bmp.into_inner(), png.clone()], &dir);
-        let saved: Vec<String> = saved.into_iter().map(|image| image.path).collect();
+        assert_eq!((saved.saved.len(), saved.failed), (2, 0));
+        let saved: Vec<&Path> = saved
+            .saved
+            .iter()
+            .map(|image| image.path.0.as_path())
+            .collect();
         assert_eq!(saved.len(), 2);
         for path in &saved {
-            assert!(path.starts_with(&dir.display().to_string()));
-            assert!(path.ends_with(".png"));
+            assert!(path.starts_with(&dir));
+            assert!(path.extension().is_some_and(|ext| ext == "png"));
             assert_eq!(
                 &std::fs::read(path).unwrap()[..8],
                 &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
@@ -294,8 +336,95 @@ mod tests {
         }
         // A PNG is kept byte for byte; a screenshot in another format
         // becomes one.
-        assert_eq!(std::fs::read(&saved[1]).unwrap(), png);
+        assert_eq!(std::fs::read(saved[1]).unwrap(), png);
         assert_ne!(saved[0], saved[1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PNG that cannot be saved (its folder is gone) is counted as a
+    /// failure for the user, and leaves nothing behind: no file, no entry.
+    #[test]
+    fn a_png_that_cannot_be_saved_is_reported_and_leaves_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "gs-terminal-unsaved-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("temp images");
+        // A folder nothing created.
+        let saved = save_images(vec![super::super::tests::png_bytes(2)], &dir);
+        assert_eq!(saved.saved.len(), 0);
+        assert_eq!(saved.failed, 1, "the failed save is reported");
+        assert!(
+            std::fs::read_dir(&root).unwrap().next().is_none(),
+            "a failed save leaves no partial file"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The path a save keeps is the one the write returned, native bytes
+    /// and all: a folder that isn't UTF-8 isn't mangled on the way. (APFS
+    /// refuses a name that isn't UTF-8, so only Linux runs this.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_saved_png_keeps_its_native_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(std::ffi::OsStr::from_bytes(
+            format!("gs-terminal-native-{}-", std::process::id()).as_bytes(),
+        ));
+        let dir = dir.join(std::ffi::OsStr::from_bytes(&[0xff]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = save_images(vec![super::super::tests::png_bytes(2)], &dir);
+        assert_eq!(saved.failed, 0);
+        let path = saved.saved[0].path.0.clone();
+        assert!(
+            path.as_os_str().as_bytes().contains(&0xff),
+            "the path was converted to text on the way: {:?}",
+            path
+        );
+        assert!(path.is_file(), "the PNG is where the path says");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PNG the pane never took (it was dropped before `images_saved`)
+    /// goes with the save that still holds it; one the pane took stays.
+    #[test]
+    fn a_png_no_pane_took_goes_with_the_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs-terminal-untaken-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut saved = save_images(vec![super::super::tests::png_bytes(2)], &dir);
+        let taken = saved.saved.pop().expect("the image was saved");
+        let untaken = save_images(vec![super::super::tests::png_bytes(2)], &dir);
+        let mut images = TempImages::default();
+        images.keep(taken.path);
+        drop(saved);
+        drop(untaken);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            left,
+            images.0.iter().map(|png| png.0.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(left.len(), 1, "only the PNG the pane took stays");
+        drop(images);
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "the pane's PNG goes with the pane"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -395,14 +524,12 @@ mod tests {
         std::fs::write(&kept, b"png").unwrap();
         std::fs::write(&other, b"png").unwrap();
         let mut images = TempImages::default();
-        images.keep(&kept);
+        images.keep(TempPng(kept.clone()));
         assert!(kept.exists(), "the file stays while the pane lives");
         drop(images);
         assert!(!kept.exists(), "the pane's PNG goes with it");
         assert!(other.exists(), "nothing else is touched");
-        let mut images = TempImages::default();
-        images.keep(dir.join("never-written.png"));
-        drop(images);
+        drop(TempPng(dir.join("never-written.png")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

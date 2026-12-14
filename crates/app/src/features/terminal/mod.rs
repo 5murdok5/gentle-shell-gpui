@@ -17,7 +17,7 @@ use images::{
     DecodedImage, ImageLayer, ImagePaint, ImageStore, image_paints, paint_images, render_image,
 };
 use paste::{
-    ClipboardPaste, PastedImage, SavedImage, TempImages, clipboard_paste, paste_sends_ctrl_v,
+    ClipboardPaste, PastedImage, SavedImages, TempImages, clipboard_paste, paste_sends_ctrl_v,
     pasted_paths_text, save_images,
 };
 
@@ -1120,17 +1120,7 @@ impl TerminalView {
         };
         match clipboard_paste(&item) {
             ClipboardPaste::Text(text) => self.paste_text(&text, cx),
-            ClipboardPaste::Images(images) => {
-                let mode = self.modes();
-                if paste_sends_ctrl_v(
-                    mode.contains(Mode::ALT_SCREEN),
-                    mode.contains(Mode::BRACKETED_PASTE),
-                ) {
-                    self.shell_key(keys::CTRL_V, cx);
-                } else {
-                    self.paste_images(images, window, cx);
-                }
-            }
+            ClipboardPaste::Images(images) => self.paste_images(images, window, cx),
             ClipboardPaste::Nothing => {}
         }
     }
@@ -1190,8 +1180,10 @@ impl TerminalView {
     }
 
     /// Saves each image where the shell can open it and types the paths, as
-    /// a text paste; the pane then shows each path as a token. Skipped with a
-    /// short notice on remote panes whose shell runs on another machine.
+    /// a text paste; the pane then shows each path as a token. On macOS, a
+    /// full-screen program that didn't ask for pastes gets the image as its
+    /// own Ctrl+V instead. Refused with a short notice on remote panes, whose
+    /// shell runs on another machine, before anything reaches it.
     fn paste_images(&mut self, images: Vec<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.exited {
             return;
@@ -1203,31 +1195,53 @@ impl TerminalView {
             );
             return;
         }
+        let mode = self.modes();
+        if paste_sends_ctrl_v(
+            mode.contains(Mode::ALT_SCREEN),
+            mode.contains(Mode::BRACKETED_PASTE),
+        ) {
+            self.shell_key(keys::CTRL_V, cx);
+            return;
+        }
+        let window = window.window_handle();
         cx.spawn(async move |this, cx| {
             // Off the UI thread: decoding and encoding a screenshot takes a moment.
             let saved = cx
                 .background_executor()
                 .spawn(async move { save_images(images, &std::env::temp_dir()) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.images_saved(saved, cx));
+            // A pane gone meanwhile drops `saved` with the PNGs it holds.
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| this.images_saved(saved, window, cx))
+            });
         })
         .detach();
     }
 
     /// Types the saved images' paths as a text paste, each as one word, and
     /// keeps each picture for the card while the pointer rests on its path.
-    /// The PNGs are the pane's from here on: they go with it.
-    fn images_saved(&mut self, saved: Vec<SavedImage>, cx: &mut Context<Self>) {
+    /// The PNGs are the pane's from here on: they go with it. An image that
+    /// couldn't be saved tells the user with a short notice.
+    fn images_saved(&mut self, saved: SavedImages, window: &mut Window, cx: &mut Context<Self>) {
+        let SavedImages { saved, failed } = saved;
+        if failed > 0 {
+            window.push_notification(
+                Notification::info(language::text(cx, "terminal.image_paste.save_failed")),
+                cx,
+            );
+        }
         let mut typed_paths = Vec::with_capacity(saved.len());
         let mut pasted = self.pasted.borrow_mut();
         for image in saved {
-            // Host path stays tracked so Drop removes the local temp PNG.
-            self.temp_images.keep(&image.path);
-            let typed = self.shell_side_path(Path::new(&image.path));
-            typed_paths.push(typed.clone());
+            // The host path stays native here, so Drop removes the local temp PNG.
+            let typed = self.shell_side_path(image.path.as_ref());
+            // The hitbox matches the text the pane is about to type.
+            let shown = pasted_paths_text(std::slice::from_ref(&typed), self.shell_kind);
+            self.temp_images.keep(image.path);
+            typed_paths.push(typed);
             if let Some(rendered) = render_image(image.width, image.height, &image.pixels) {
                 pasted.push(PastedImage {
-                    path: typed,
+                    path: shown,
                     image: DecodedImage {
                         image: rendered,
                         width: image.width,
@@ -2523,6 +2537,107 @@ mod tests {
         );
     }
 
+    /// An image-only paste on a remote (relay) pane is refused before ⌘V is
+    /// handed to a full-screen program as Ctrl+V: nothing reaches the relay,
+    /// no PNG is written, and a short notice tells the user why.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn pasting_an_image_on_a_remote_pane_in_a_full_screen_program_is_skipped(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use base64::Engine as _;
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{
+            AppContext as _, ClipboardEntry, ClipboardItem, Focusable as _, Image, ImageFormat,
+        };
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            });
+            built = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = built.expect("the terminal was built");
+        // The remote program takes the alternate screen.
+        let alt_screen = base64::engine::general_purpose::STANDARD.encode(b"\x1b[?1049h");
+        writeln!(
+            peer,
+            "{}",
+            serde_json::json!({
+                "type": "terminal_output", "terminal": "shell", "data": alt_screen
+            })
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| view.modes().contains(super::Mode::ALT_SCREEN)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the remote program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = view.read_with(cx, |view, _| view.temp_images.0.len());
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    png_bytes(2),
+                ))],
+            });
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("gentle-shell-image"),
+            "a relay pane must not forward Ctrl+V or a local path for an image: {sent:?}"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.temp_images.0.len()),
+            before,
+            "a refused image paste writes no PNG"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "a refused image paste must show a short notice explaining why"
+        );
+    }
+
     /// Dropping Finder files (`ExternalPaths`) on a remote (relay) pane is
     /// skipped so local host paths are never typed into another machine's
     /// shell, and a short notice tells the user why.
@@ -2645,6 +2760,164 @@ mod tests {
         );
     }
 
+    /// The hitbox of a pasted image follows the text the pane typed: the
+    /// path quoted for the shell (the temp folder may have a space), not the
+    /// raw path, which is nowhere on the screen.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_hitbox_of_a_pasted_image_matches_its_quoted_path(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+
+        // `cat` keeps the line unsent, so the terminal's echo is all it shows.
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.images_saved(
+                    super::SavedImages {
+                        saved: vec![super::paste::SavedImage {
+                            path: super::paste::TempPng(
+                                "/tmp/with space/gentle-shell-image-1.png".into(),
+                            ),
+                            width: 2,
+                            height: 2,
+                            pixels: vec![0; 16],
+                        }],
+                        failed: 0,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let raw = "/tmp/with space/gentle-shell-image-1.png";
+        let quoted = "'/tmp/with space/gentle-shell-image-1.png'";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Pos::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Pos::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(quoted) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(quoted),
+            "the quoted path was not typed: {screen:?}"
+        );
+        let widths = view.read_with(&cx, |view, _| {
+            let width_of = |pasted: &[PastedImage]| {
+                build_frame(
+                    &mut view.term.lock(),
+                    &mut ImageStore::default(),
+                    pasted,
+                    None,
+                    point(px(0.), px(0.)),
+                    cell(true),
+                    true,
+                )
+                .path_bounds
+                .first()
+                .map(|(bounds, _)| bounds.size.width)
+            };
+            (width_of(&view.pasted.borrow()), width_of(&[pasted(raw)]))
+        });
+        let cell_width = cell(true).size.width;
+        assert_eq!(
+            widths.0,
+            Some(cell_width * quoted.chars().count() as f32),
+            "the hitbox runs over the quoted path, quotes included"
+        );
+        assert_eq!(
+            widths.1,
+            Some(cell_width * raw.chars().count() as f32),
+            "the raw path's hitbox would stop short of what was typed"
+        );
+    }
+
+    /// A pasted image that could not be saved tells the user with a short
+    /// notice, types nothing and keeps no image.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_pasted_image_that_could_not_be_saved_tells_the_user(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx));
+            built = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = built.expect("the terminal was built");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.images_saved(
+                    super::SavedImages {
+                        saved: Vec::new(),
+                        failed: 1,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        let (kept, pasted) = view.read_with(cx, |view, _| {
+            (view.temp_images.0.len(), view.pasted.borrow().len())
+        });
+        assert_eq!((kept, pasted), (0, 0), "a failed save keeps nothing");
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            1,
+            "a failed save must show a short notice"
+        );
+        let screen = view.read_with(cx, |view, _| {
+            let term = view.term.lock();
+            let end = rio_vt::crosswords::pos::Pos::new(
+                rio_vt::crosswords::pos::Line(term.screen_lines() as i32 - 1),
+                rio_vt::crosswords::pos::Column(term.columns() - 1),
+            );
+            term.bounds_to_string(
+                rio_vt::crosswords::pos::Pos::new(
+                    rio_vt::crosswords::pos::Line(0),
+                    rio_vt::crosswords::pos::Column(0),
+                ),
+                end,
+            )
+        });
+        assert!(
+            !screen.contains("gentle-shell-image"),
+            "a failed save types no path: {screen:?}"
+        );
+    }
+
     /// A pasted image saved for a WSL backend pane translates its path for
     /// the shell and hover card while keeping the host path for cleanup.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2663,21 +2936,31 @@ mod tests {
         });
         let host_path = r"C:\Temp\gentle-shell-image-1.png";
         let wsl_path = "/mnt/c/Temp/gentle-shell-image-1.png";
-        view.update(&mut cx, |view, cx| {
-            view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
-            view.images_saved(
-                vec![super::SavedImage {
-                    path: host_path.into(),
-                    width: 1,
-                    height: 1,
-                    pixels: vec![255, 0, 0, 255],
-                }],
-                cx,
-            );
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
+                view.images_saved(
+                    super::SavedImages {
+                        saved: vec![super::paste::SavedImage {
+                            path: super::paste::TempPng(host_path.into()),
+                            width: 1,
+                            height: 1,
+                            pixels: vec![255, 0, 0, 255],
+                        }],
+                        failed: 0,
+                    },
+                    window,
+                    cx,
+                )
+            })
         });
         let (tracked, hovered) = view.read_with(&cx, |view, _| {
             (
-                view.temp_images.0.clone(),
+                view.temp_images
+                    .0
+                    .iter()
+                    .map(|png| png.0.clone())
+                    .collect::<Vec<_>>(),
                 view.pasted
                     .borrow()
                     .iter()
