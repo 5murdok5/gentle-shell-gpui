@@ -272,6 +272,10 @@ const PATH_LIMIT: usize = 4096;
 /// The most entries a `folder` or an `fs_list_result` lists.
 pub const FOLDER_LIMIT: usize = 5_000;
 
+/// A `get_image` answer's error when the session has no such image: unlike
+/// a lost connection, asking again won't find it.
+pub const IMAGE_GONE: &str = "that image is no longer here";
+
 /// The most bytes of a file an `fs_read` reads: the file pane's soft size
 /// limit, so what it opens at once comes whole, in one relay line.
 pub const FS_READ_LIMIT: u64 = 8 * 1024 * 1024;

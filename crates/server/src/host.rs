@@ -2364,18 +2364,23 @@ impl Server {
                 id,
                 command,
             } if command["type"] == "get_image" => {
-                let mut state = self.state.lock().unwrap();
-                state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
-                let image = state
-                    .session(&session)
-                    .ok_or(NO_SESSION)?
-                    .images
-                    .get(command["ref"].as_str().unwrap_or_default());
+                let reference = command["ref"].as_str().unwrap_or_default();
+                let (kept, file) = {
+                    let mut state = self.state.lock().unwrap();
+                    state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
+                    let listed = state.session(&session).ok_or(NO_SESSION)?;
+                    (listed.images.get(reference), listed.session_file.clone())
+                };
+                // One no longer kept is still in its conversation file.
+                let image = kept.or_else(|| {
+                    let text = std::fs::read_to_string(file?).ok()?;
+                    crate::images::find(&text, reference)
+                });
                 let record = match image {
                     Some(data) => json!({"type": "response", "command": "get_image",
                         "success": true, "data": data}),
                     None => json!({"type": "response", "command": "get_image",
-                        "success": false, "error": "that image is no longer here"}),
+                        "success": false, "error": wire::IMAGE_GONE}),
                 };
                 Ok(Some(wire::response(&session, &id, record)))
             }
@@ -3028,6 +3033,8 @@ impl Server {
                 // nor its end: its follower is of a generation it left.
                 session.generation += 1;
                 session.work = Work::default();
+                // Asleep, it holds no images: a fetch reads them from its file.
+                session.images = Images::default();
             }
             state.refresh(id);
             state.persist(&self.saved_path());
@@ -4039,7 +4046,7 @@ impl Forwarder {
         if let Some(server) = self.server.upgrade()
             && let Some(session) = server.state.lock().unwrap().session(&self.session)
         {
-            session.images = images;
+            session.images.absorb(images);
         }
     }
 
