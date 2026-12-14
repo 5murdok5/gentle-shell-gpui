@@ -1101,7 +1101,7 @@ impl SessionView {
         // The session file's conversation, shown while the agent woke, is
         // the snapshot's own: kept, and left for `get_messages` to compare.
         let preloaded = matches!(&self.backend.preload,
-            Preload::Shown(file) if all.is_some_and(|messages| file.messages == *messages));
+            Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
         let continues = preloaded
             || !self.transcript.items.is_empty()
                 && all
@@ -1115,6 +1115,12 @@ impl SessionView {
             (count, conversation_key(session, &messages[..count]))
         });
         if !continues {
+            // Another conversation than the file's: the prompt history goes
+            // back to before the file seeded it, for the snapshot's to seed.
+            if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
+            {
+                self.prompt_history = file.history;
+            }
             self.reset_conversation();
         }
         self.extension.dialogs.clear();
@@ -1140,7 +1146,7 @@ impl SessionView {
     /// task list go back to what they were before the file seeded them.
     pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
         match shown {
-            Preload::Shown(file) if file.messages == messages => {}
+            Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
             Preload::Shown(file) => {
                 self.prompt_history = file.history;
                 self.todo.load(file.todo);
@@ -1813,6 +1819,19 @@ fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Optio
         .stderr(std::process::Stdio::null());
     let (ok, out) = pi_rpc::output_within(&mut command, TITLE_TIMEOUT)?;
     ok.then_some(out)
+}
+
+/// Whether `file`, a conversation read with its images inline, is the one
+/// `sent`, whose large images a server may send by reference.
+fn same_conversation(file: &[Value], sent: &[Value]) -> bool {
+    file.len() == sent.len()
+        && file.iter().zip(sent).all(|(read, sent)| {
+            read == sent || {
+                let mut read = read.clone();
+                pi_rpc::remote::images::by_reference(&mut read, &mut |_, _, _| {});
+                read == *sent
+            }
+        })
 }
 
 #[cfg(test)]
