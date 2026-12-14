@@ -21,16 +21,10 @@ pub fn trim_folded(head: &str) -> &str {
     let mut head = head.trim_end();
     loop {
         let (rest, last) = head.rsplit_once('\n').unwrap_or(("", head));
-        let Some(mut indent) = last.strip_suffix('\\') else {
+        let Some(indent) = last.strip_suffix('\\') else {
             return head;
         };
-        while let Some(rest) = indent
-            .strip_prefix("&#32;")
-            .or_else(|| indent.strip_prefix("&#9;"))
-        {
-            indent = rest;
-        }
-        if !indent.is_empty() {
+        if !indent.trim_start_matches(INDENT).is_empty() {
             return head;
         }
         head = rest.trim_end();
@@ -119,14 +113,26 @@ fn uncovers(text: &str, raw: &[Range<usize>], end: usize) -> bool {
         .is_some_and(|node| end < node.end && text[end..node.end].contains(['<', '`', '~']))
 }
 
+/// What a space of a literal line's indent becomes: a no-break space, as
+/// Markdown would make code of the indent and the bubble drops a line's
+/// leading spaces and tabs.
+const INDENT: char = '\u{a0}';
+
+/// No-break spaces a tab of a literal line's indent becomes.
+const TAB_INDENT: &str = "\u{a0}\u{a0}\u{a0}\u{a0}";
+
 /// `fragment` escaped into `out` so Markdown shows it as typed: punctuation
-/// escaped, a line's indent as character references (it would make code),
-/// and a blank line as a hard break (it would end the paragraph).
+/// escaped, a line's indent as no-break spaces ([`INDENT`]), and a blank line
+/// as a hard break (it would end the paragraph).
 fn escape(fragment: &str, out: &mut String) {
     let mut line_start = false;
     for ch in fragment.chars() {
         if line_start && matches!(ch, ' ' | '\t') {
-            out.push_str(if ch == ' ' { "&#32;" } else { "&#9;" });
+            if ch == ' ' {
+                out.push(INDENT);
+            } else {
+                out.push_str(TAB_INDENT);
+            }
             continue;
         }
         if line_start && ch == '\n' {

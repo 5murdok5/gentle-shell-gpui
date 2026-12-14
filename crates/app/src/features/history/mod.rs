@@ -726,13 +726,12 @@ mod tests {
         });
         let there = gone_machine_repository();
         let repository = there.clone();
-        let (window, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| HistoryView::new_docked(there, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| HistoryView::new_docked(there, window, cx))
             })
-            .unwrap();
+        });
+        let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             let before = window.notifications(cx).len();

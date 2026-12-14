@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 gentle-core = { path = "../core" }
 pi-rpc = { path = "../pi-rpc" }
-gpui-kit = { version = "0.9.1", features = ["syntect"] }
+gpui-kit = { version = "1.0.0", features = ["syntect"] }
 smol = "2"
 dirs = "7"
 regex.workspace = true
@@ -41,12 +41,12 @@ tar = "0.4"
 # Mermaid diagrams in the Markdown preview: the app finds the system sans
 # font (fontdb) that merman's CLI, downloaded on demand, measures text with;
 # its macOS and Linux builds come as .tar.xz (lzma-rs).
-fontdb = "0.23"
+fontdb = "0.24"
 lzma-rs = "0.3"
 rquickjs = "0.15.0"
 # Theme scene previews for agents: a frame's shapes as SVG, rasterized to PNG
 # (the same resvg GPUI draws icons with).
-resvg = { version = "0.46", default-features = false, features = ["text", "raster-images"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "raster-images"] }
 # A theme image's size without decoding it, for the camera over it.
 imagesize = "0.15"
 # Remote access: the pairing link as a QR code. Only its module matrix; the
@@ -62,7 +62,7 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # own `test-support`: the Kit's also names its optional `gpui-fast` backend,
 # whose pinned dependencies Cargo would then resolve into the lockfile.
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
 # The X11 window icon (GPUI's `WindowOptions::icon`), and the in-app browser
 # for the Gentle Design canvas: WebKitGTK as a child of the X11 window (GTK's

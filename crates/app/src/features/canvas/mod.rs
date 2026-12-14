@@ -236,7 +236,7 @@ impl CanvasView {
         self.history.record(self.doc.shapes.clone());
     }
 
-    /// Shapes `ids` changed: drop their tessellation and save soon.
+    /// Shapes `ids` changed: drop their outlines and save soon.
     fn touched(&mut self, ids: &[u64], cx: &mut Context<Self>) {
         let mut geo = self.geo.borrow_mut();
         for id in ids {

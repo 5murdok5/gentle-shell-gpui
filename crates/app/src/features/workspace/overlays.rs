@@ -1709,19 +1709,18 @@ mod tests {
             )]);
         });
         let shown = Rc::new(Cell::new(true));
-        let (window, screen) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                    let workspace = workspace.clone();
-                    let shown = shown.clone();
-                    cx.new(move |cx| FieldProbe {
-                        workspace,
-                        field: cx.focus_handle(),
-                        shown,
-                    })
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            let shown = shown.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                cx.new(move |cx| FieldProbe {
+                    workspace,
+                    field: cx.focus_handle(),
+                    shown,
                 })
             })
-            .unwrap();
+        });
+        let (window, screen) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         let field = cx.update(|_, cx| screen.read(cx).field.clone());
         // The workspace's own listener, as the app registers it in
