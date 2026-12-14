@@ -121,7 +121,7 @@ The explorer starts at the focused pane's folder and lists one folder at a time,
 
 ### Terminal panes — Your login shell, in a real PTY
 
-Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab.
+Your login shell in a real PTY (rio-vt) with the Gentleman colors; ⌘⇧T opens a terminal tab. The cursor is a thin line by default; a program that asks for a block or an underline gets it. Box-drawing lines are drawn to join across rows and columns (the dashed and double ones too), and Block Elements such as `▎` as fills, so a program's borders and bars come out continuous.
 
 ⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). Dropping files or folders on a terminal, from Finder (Explorer, the file manager) or the Files panel, types their paths at the prompt the same way, escaped for the shell (`My\ Folder`; a name with a line end or another control character as `$'...'`, so it is never run (zsh, bash and ksh read it back as the same name; fish and dash don't understand it, but still run nothing); double-quoted in a Windows terminal running cmd; a WSL, SSH or remote terminal gets the shell escaping) and followed by a space, and focuses the terminal. On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell.
 
