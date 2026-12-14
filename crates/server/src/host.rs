@@ -879,6 +879,17 @@ struct Client {
     /// until it is sent, so answers go one at a time: however many end
     /// together, at most one large answer is queued beyond [`WINDOW`].
     exec_turn: Arc<Mutex<()>>,
+    /// Its `get_image` requests, answered in order by one worker of its own
+    /// ([`Server::image_worker`]), started at its first.
+    image_asks: Option<mpsc::Sender<ImageAsk>>,
+}
+
+/// A client's `get_image`: the image `reference` of `session`, answered
+/// under the client's request `id`.
+struct ImageAsk {
+    session: String,
+    id: String,
+    reference: String,
 }
 
 /// The conversation and whether the agent can safely stop, from `get_state`.
@@ -1549,6 +1560,7 @@ impl Server {
             attached: Vec::new(),
             via,
             exec_turn: Arc::default(),
+            image_asks: None,
         });
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
@@ -2368,45 +2380,32 @@ impl Server {
                 id,
                 command,
             } if command["type"] == "get_image" => {
-                let reference = command["ref"].as_str().unwrap_or_default().to_string();
-                let (kept, file, index) = {
-                    let mut state = self.state.lock().unwrap();
-                    state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
-                    let listed = state.session(&session).ok_or(NO_SESSION)?;
-                    (
-                        listed.images.get(&reference),
-                        listed.session_file.clone(),
-                        listed.image_file.clone(),
-                    )
+                let ask = ImageAsk {
+                    session,
+                    id,
+                    reference: command["ref"].as_str().unwrap_or_default().to_string(),
                 };
-                // Sent apart and paced, as a large answer: many at once never
-                // outrun the client. One no longer kept is still in its
-                // conversation file; a file that can't be read now is not
-                // the image being gone.
-                self.answer_apart(number, "get-image", move |_| {
-                    let found = match (kept, file) {
-                        (Some(image), _) => Ok(Some(image)),
-                        (None, Some(path)) => index
-                            .lock()
-                            .unwrap()
-                            .find(&path, &reference)
-                            .map_err(|error| {
-                                format!("could not read its conversation file: {error}")
-                            }),
-                        (None, None) => Ok(None),
-                    };
-                    let record = match found {
-                        Ok(Some(data)) => json!({"type": "response", "command": "get_image",
-                            "success": true, "data": data}),
-                        Ok(None) => json!({"type": "response", "command": "get_image",
-                            "success": false, "error": wire::IMAGE_GONE}),
-                        Err(error) => json!({"type": "response", "command": "get_image",
-                            "success": false, "error": error}),
-                    };
-                    wire::response(&session, &id, record)
-                })
-                .map(|()| None)
-                .map_err(|error| format!("could not fetch it: {error}"))
+                let mut state = self.state.lock().unwrap();
+                state.attachment(number, &ask.session).ok_or(NOT_ATTACHED)?;
+                state.session(&ask.session).ok_or(NO_SESSION)?;
+                let worker = Arc::downgrade(self);
+                let client = state.client(number).ok_or(NOT_ATTACHED)?;
+                let asks = match &client.image_asks {
+                    Some(asks) => asks.clone(),
+                    None => {
+                        let asks = Server::image_worker(
+                            worker,
+                            client.connection.clone(),
+                            client.exec_turn.clone(),
+                        )
+                        .map_err(|error| format!("could not fetch it: {error}"))?;
+                        client.image_asks = Some(asks.clone());
+                        asks
+                    }
+                };
+                drop(state);
+                let _ = asks.send(ask);
+                Ok(None)
             }
             DeviceMessage::Request {
                 session,
@@ -2650,6 +2649,73 @@ impl Server {
         match spawned {
             Ok(()) => None,
             Err(error) => Some(wire::exec_error(&id, &format!("could not run it: {error}"))),
+        }
+    }
+
+    /// A client's `get_image` worker: it answers each ask in turn, looking
+    /// the image up only when it gets to it (kept, else in the session's
+    /// conversation file), and sends it once the client caught up, as
+    /// [`Self::answer_apart`] does. So however many images a client asks for
+    /// at once, one answer is made at a time. It ends with the client.
+    fn image_worker(
+        server: Weak<Server>,
+        connection: Arc<Connection>,
+        turn: Arc<Mutex<()>>,
+    ) -> std::io::Result<mpsc::Sender<ImageAsk>> {
+        let (asks, received) = mpsc::channel::<ImageAsk>();
+        std::thread::Builder::new()
+            .name("get-image".into())
+            .spawn(move || {
+                for ask in received {
+                    let Some(server) = server.upgrade() else {
+                        return;
+                    };
+                    let found = server.find_image(&ask.session, &ask.reference);
+                    drop(server);
+                    let record = match found {
+                        Ok(Some(data)) => json!({"type": "response", "command": "get_image",
+                            "success": true, "data": data}),
+                        Ok(None) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": wire::IMAGE_GONE}),
+                        Err(error) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": error}),
+                    };
+                    let reply = wire::response(&ask.session, &ask.id, record);
+                    let _turn = turn.lock().unwrap();
+                    while connection.unsent() > WINDOW && !connection.incoming().is_closed() {
+                        std::thread::sleep(WAIT_STEP);
+                    }
+                    if connection.send(&reply).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map(|_| asks)
+    }
+
+    /// Session `id`'s image `reference`: kept, else read from its
+    /// conversation file. A file that can't be read now is an error, not the
+    /// image being gone.
+    fn find_image(&self, id: &str, reference: &str) -> Result<Option<Value>, String> {
+        let (kept, file, index) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                return Ok(None);
+            };
+            (
+                session.images.get(reference),
+                session.session_file.clone(),
+                session.image_file.clone(),
+            )
+        };
+        match (kept, file) {
+            (Some(image), _) => Ok(Some(image)),
+            (None, Some(path)) => index
+                .lock()
+                .unwrap()
+                .find(&path, reference)
+                .map_err(|error| format!("could not read its conversation file: {error}")),
+            (None, None) => Ok(None),
         }
     }
 
