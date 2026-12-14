@@ -1053,15 +1053,7 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.request(json!({"type": "get_messages"}), cx, |this, result, _| {
-            // The backend's answer is the conversation: a read of the session
-            // file still on its way stays out.
-            let shown = std::mem::replace(&mut this.backend.preload, Preload::Off);
-            if let Some(data) = this.report(result) {
-                if let Some(messages) = data["messages"].as_array() {
-                    this.conversation_answered(shown, messages);
-                }
-                this.backend.startup.messages_answered();
-            }
+            this.messages_answered(result);
         });
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
@@ -1137,6 +1129,33 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.refresh_stats(cx);
+    }
+
+    /// The backend's `get_messages` `result`. Its answer is the
+    /// conversation: a read of the session file still on its way stays out.
+    /// A server session's first snapshot is still to come and compares with
+    /// the file too: an answer with the file's conversation, or none, leaves
+    /// the file shown for it.
+    pub(super) fn messages_answered(&mut self, result: Result<Value>) {
+        let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
+        let snapshot_due = self.served.is_some() && self.remote_shown.is_none();
+        let Some(data) = self.report(result) else {
+            if snapshot_due && matches!(shown, Preload::Shown(_)) {
+                self.backend.preload = shown;
+            }
+            return;
+        };
+        if let Some(messages) = data["messages"].as_array() {
+            match shown {
+                Preload::Shown(file)
+                    if snapshot_due && same_conversation(&file.messages, messages) =>
+                {
+                    self.backend.preload = Preload::Shown(file);
+                }
+                shown => self.conversation_answered(shown, messages),
+            }
+        }
+        self.backend.startup.messages_answered();
     }
 
     /// The backend answered `get_messages` with `messages`, while `shown`
