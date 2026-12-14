@@ -979,9 +979,17 @@ function imageStrip(images, fetchImage) {
       }, () => {});
       img.fetching.then(() => { if (img.data) show(); });
     }
+    // Opened while it is still fetched, the full-size image fills in once
+    // it arrives.
+    const open = () => {
+      const full = h('img', { class: 'shot-full', src: thumb.getAttribute('src') || '', alt: name });
+      if (!img.data && img.fetching) {
+        img.fetching.then(() => { if (img.data) full.setAttribute('src', `data:${img.mimeType};base64,${img.data}`); });
+      }
+      openSheet(name, full, { full: true });
+    };
     return h('li', {}, h('button', {
-      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
-      onclick: () => openSheet(name, h('img', { class: 'shot-full', src: thumb.getAttribute('src') || '', alt: name }), { full: true }),
+      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`, onclick: open,
     }, thumb));
   }));
 }

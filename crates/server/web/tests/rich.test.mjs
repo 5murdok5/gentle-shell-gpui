@@ -321,6 +321,20 @@ test('an image sent by reference is fetched once, however often it is drawn', as
   assert.deepEqual(asked, ['ab12-300000'], 'kept once fetched');
 });
 
+test('an image opened full size while it is fetched shows once it arrives', async (t) => {
+  withDom(t);
+  const app = new FakeElement('div');
+  Object.assign(globalThis.document, { querySelector: () => app, addEventListener() {}, removeEventListener() {}, activeElement: null });
+  let answer;
+  const fetchImage = () => new Promise((resolve) => { answer = resolve; });
+  const row = renderItem({ kind: 'user', text: 'look', images: [{ mimeType: 'image/png', ref: 'cd34-300000' }] }, new Set(), { fetchImage });
+  byTag(row, 'BUTTON').find((b) => b.getAttribute('aria-label') === 'Open image 1').click();
+  const sheet = byTag(app, 'SECTION')[0];
+  answer({ mimeType: 'image/png', data: 'iVBORw0KGgo=' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(byTag(sheet, 'IMG')[0].getAttribute('src'), 'data:image/png;base64,iVBORw0KGgo=');
+});
+
 // The phone's own words, as the app hands them to a surface (`ctx.ui`).
 const words = (language) => {
   const catalog = JSON.parse(readFileSync(new URL(`../../../core/locales/${language}.json`, import.meta.url), 'utf8'));
