@@ -999,7 +999,6 @@
   "session.soon.trust": "Guarda la decisión de confianza del proyecto",
   "session.soon.voice": "Dictado por voz local",
   "session.soon.images": "Lista las rutas de imágenes en borrador guardadas en caché",
-  "session.soon.review_session_permission": "Administra el permiso de revisión de la sesión en la terminal",
   "session.steps.command.one": "Ejecutó {} comando",
   "session.steps.command.other": "Ejecutó {} comandos",
   "session.steps.delegate.one": "Delegó {} tarea",

@@ -514,6 +514,8 @@ With a Gentle Shell newer than 4.8.0, a mode changed in the terminal (`/gentle:m
 
 Beside the permission chip, with a Gentle Shell newer than 4.8.0: "Review on / off" for receipt-driven development, what decides it (the default, this repository, or machine-wide), and Turn on / Turn off for this repository or for all of them. Gentle Shell's own confirmation is shown as sent and nothing changes until you approve it. Hidden on 4.8.0 or without `gentle-ai`.
 
+To keep reviews enabled without a prompt on each run, use `/gentle:review-session-permission` with a compatible Shell. Choose **Autorizar siempre (esta sesión y este repositorio)** before the first review or in the review prompt. This applies to the current session and Git clone, including its worktrees. Choose **Ask every time** to restore prompts. Super YOLO does not change this setting.
+
 ---
 
 ### Where agents run — WSL2, a Linux VM or a container

@@ -122,10 +122,6 @@ const SOON: &[(&str, &str)] = &[
     ("trust", "session.soon.trust"),
     ("gentle:voice", "session.soon.voice"),
     ("gentle:images", "session.soon.images"),
-    (
-        "gentle:review-session-permission",
-        "session.soon.review_session_permission",
-    ),
 ];
 
 pub fn soon(name: &str) -> bool {
@@ -359,6 +355,7 @@ mod tests {
             ("future:terminal", Some(false)),
             ("gentle:future-terminal", Some(false)),
             ("gentle:future-rpc", Some(true)),
+            ("gentle:review-session-permission", Some(true)),
             ("gentle:legacy", None),
             ("custom-command", Some(false)),
             ("future:rpc", Some(true)),
@@ -385,6 +382,7 @@ mod tests {
             "future:terminal",
             "future:rpc",
             "gentle:future-rpc",
+            "gentle:review-session-permission",
             "gentle:legacy",
             "custom-command",
             "legacy:extension",

@@ -999,7 +999,6 @@
   "session.soon.trust": "Save project trust decision",
   "session.soon.voice": "Local voice dictation",
   "session.soon.images": "List cached draft image paths",
-  "session.soon.review_session_permission": "Manage terminal review session permission",
   "session.steps.command.one": "Ran {} command",
   "session.steps.command.other": "Ran {} commands",
   "session.steps.delegate.one": "Delegated {} task",
