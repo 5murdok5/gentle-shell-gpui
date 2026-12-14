@@ -273,6 +273,19 @@ impl SessionView {
                 method: request.method,
             });
             if first {
+                if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
+                    // Tab titles, including restored ones, can be the first prompt.
+                    let name = if let Some(at) = &self.remote {
+                        format!("{} · {}", at.session, at.machine_name)
+                    } else {
+                        self.session_name
+                            .clone()
+                            .unwrap_or_else(|| crate::shared::ui::split_path(&self.cwd).1)
+                    };
+                    let attention = language::text(cx, "settings.general.status.needs_attention");
+                    let note = Notification::info(format!("{name} · {attention}"));
+                    window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
+                }
                 self.prepare_dialog(window, cx);
             }
             return;
@@ -425,6 +438,7 @@ impl SessionView {
                     self.sync_design(cx);
                     self.sync_config(cx);
                     self.sync_output(cx);
+                    self.sync_voice(cx);
                 }
             }
             DesktopRoute::Supervision => {
@@ -457,6 +471,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Subscription => {
                 let applied = self.desktop.subscription_apply_decoded(decoded);
@@ -473,6 +488,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Design => {
                 let applied = self.desktop.design_apply_decoded(decoded);
@@ -489,6 +505,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Config => {
                 let applied = self.desktop.config_apply_decoded(decoded);
@@ -508,6 +525,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Output => {
                 let applied = self.desktop.output_apply_decoded(decoded);
@@ -516,6 +534,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Review => {
                 let applied = self.desktop.review_apply_decoded(decoded);
@@ -532,6 +551,26 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
+            }
+            DesktopRoute::Voice => {
+                let applied = self.desktop.voice_apply_decoded(decoded);
+                match applied.report.as_ref() {
+                    // Events were lost: the channel owns the get_snapshot
+                    // resync, and the status is read again behind it. The
+                    // record was already accepted, so it is never accepted
+                    // again.
+                    Some(desktop::voice::Report::OutOfOrderSequence) => {
+                        let sends = self.desktop.resync();
+                        self.send_desktop(sends, cx);
+                    }
+                    _ => self.apply_voice(applied, cx),
+                }
+                self.sync_voice(cx);
+                self.sync_supervision(cx);
+                self.sync_design(cx);
+                self.sync_config(cx);
+                self.sync_output(cx);
             }
             DesktopRoute::Reads => {
                 let applied = self.desktop.reads_apply_decoded(decoded);
@@ -540,6 +579,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
             DesktopRoute::Channel => {
                 let applied = self.desktop.ui_decoded(decoded);
@@ -550,6 +590,7 @@ impl SessionView {
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
+                self.sync_voice(cx);
             }
         }
         self.sync_review(cx);
@@ -624,26 +665,30 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
-    /// Point keyboard focus at the front dialog: its text field, or the
-    /// session itself so typing does not leak into the composer.
+    /// Initialize even off screen, but only move the keyboard within this
+    /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
-            Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
-            Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
-            Some(_) => {
-                window.focus(&self.focus_handle, cx);
-                return;
-            }
-            None => {
-                self.focus_composer(window, cx);
-                return;
-            }
+        let field = match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { placeholder, .. }) => Some((None, placeholder.clone())),
+            Some(UiMethod::Editor { prefill, .. }) => Some((prefill.clone(), None)),
+            _ => None,
         };
-        self.dialog_input.update(cx, |state, cx| {
-            state.set_value(text.unwrap_or_default(), window, cx);
-            state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
-            state.focus(window, cx);
-        });
+        if let Some((text, placeholder)) = field {
+            self.dialog_input.update(cx, |state, cx| {
+                state.set_value(text.unwrap_or_default(), window, cx);
+                state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
+            });
+        }
+        // A field focused and resolved in one batch isn't in the last rendered tree yet.
+        if self.focus_handle.contains_focused(window, cx)
+            || self
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            window.focus(&self.keyboard_target(cx), cx);
+        }
     }
 
     /// Answer the front dialog and show the next one.
@@ -908,7 +953,8 @@ impl SessionView {
 /// `review_mode_changed`; output owns `get_job_output`/`get_subagent_thread`;
 /// reads owns
 /// `list_sessions`, `switch_session`, `get_usage_stats`,
-/// `get_update_status` and `get_status`; everything else belongs to the channel (probe,
+/// `get_update_status` and `get_status`; voice owns its five methods and
+/// `voice_update`; everything else belongs to the channel (probe,
 /// resync, `session_snapshot`, and every benign foreign/late record). The
 /// shared session then accepts the record exactly once, in the slice that
 /// owns it.
@@ -921,6 +967,7 @@ pub(in crate::features::session) enum DesktopRoute {
     Review,
     Output,
     Reads,
+    Voice,
     Channel,
 }
 
@@ -990,6 +1037,15 @@ pub(in crate::features::session) fn route_desktop_widget(
                 Some(DesktopMethod::GetJobOutput) | Some(DesktopMethod::GetSubagentThread)
             ) {
                 DesktopRoute::Output
+            } else if matches!(
+                pending,
+                Some(DesktopMethod::VoiceStatus)
+                    | Some(DesktopMethod::VoiceInstall)
+                    | Some(DesktopMethod::VoiceStart)
+                    | Some(DesktopMethod::VoiceStop)
+                    | Some(DesktopMethod::VoiceCancel)
+            ) {
+                DesktopRoute::Voice
             } else if pending.is_some_and(desktop::reads::is_read) {
                 DesktopRoute::Reads
             } else {
@@ -1026,6 +1082,9 @@ pub(in crate::features::session) fn route_desktop_widget(
             if event.event == desktop::review::REVIEW_MODE_CHANGED =>
         {
             DesktopRoute::Review
+        }
+        Ok(Some(DesktopRecord::Event(event))) if event.event == desktop::voice::VOICE_UPDATE => {
+            DesktopRoute::Voice
         }
         _ => DesktopRoute::Channel,
     }
@@ -1334,6 +1393,58 @@ mod tests {
 
     fn record(value: Value) -> Vec<String> {
         vec![value.to_string()]
+    }
+
+    #[test]
+    fn voice_records_route_to_the_voice_slice() {
+        let response = widget(Some(record(json!({
+            "schema": SCHEMA,
+            "kind": "response",
+            "requestId": "desktop-1",
+            "ok": true,
+            "data": {"ok": true},
+        }))));
+        let decoded = decode_widget(&response);
+        for method in [
+            DesktopMethod::VoiceStatus,
+            DesktopMethod::VoiceInstall,
+            DesktopMethod::VoiceStart,
+            DesktopMethod::VoiceStop,
+            DesktopMethod::VoiceCancel,
+        ] {
+            assert!(
+                matches!(
+                    route_desktop_widget(&decoded, Some(method)),
+                    DesktopRoute::Voice
+                ),
+                "{method}"
+            );
+        }
+        // The voice event goes to the voice slice; an event no slice owns
+        // stays on the channel for sequencing and resync.
+        let voice_event = widget(Some(record(json!({
+            "schema": SCHEMA,
+            "kind": "event",
+            "seq": 1,
+            "event": "voice_update",
+            "data": {"installed": true, "installing": false, "download": null,
+                     "recording": false, "transcribing": false, "error": null},
+        }))));
+        assert!(matches!(
+            route_desktop_widget(&decode_widget(&voice_event), None),
+            DesktopRoute::Voice
+        ));
+        let foreign = widget(Some(record(json!({
+            "schema": SCHEMA,
+            "kind": "event",
+            "seq": 2,
+            "event": "telemetry_changed",
+            "data": {"enabled": false, "source": "", "reason": "", "toggle": "off", "locked": false},
+        }))));
+        assert!(matches!(
+            route_desktop_widget(&decode_widget(&foreign), None),
+            DesktopRoute::Channel
+        ));
     }
 
     #[test]

@@ -527,6 +527,8 @@ pub(in crate::features::session) mod desktop {
     pub(in crate::features::session) mod reads;
     pub(in crate::features::session) mod review;
     pub(in crate::features::session) mod sections;
+    /// Voice dictation, in `state/desktop/voice.rs`.
+    pub(in crate::features::session) mod voice;
 
     /// A request the tab must hand to its backend, with the generation of the
     /// pending timeout that guards it: a timer only expires its own generation.
@@ -708,6 +710,8 @@ pub(in crate::features::session) mod desktop {
         output: output::Output,
         /// The review-mode switch (`get_review_mode`/`set_review_mode`).
         review: review::Review,
+        /// The composer's voice dictation (`voice_*` and `voice_update`).
+        voice: voice::Voice,
     }
 
     impl Default for Desktop {
@@ -738,6 +742,7 @@ pub(in crate::features::session) mod desktop {
                 snapshot_sections: false,
                 output: output::Output::default(),
                 review: review::Review::default(),
+                voice: voice::Voice::default(),
             }
         }
 
@@ -764,6 +769,7 @@ pub(in crate::features::session) mod desktop {
             self.snapshot_sections = false;
             self.output.reset();
             self.review.reset();
+            self.voice.reset();
         }
 
         /// The backend is ready and Pi listed (or did not list) the extension's
@@ -842,6 +848,7 @@ pub(in crate::features::session) mod desktop {
                             self.sections.set_capabilities(&capabilities);
                             self.output.set_capabilities(capabilities.clone());
                             self.review.set_capabilities(capabilities.clone());
+                            self.voice.set_capabilities(capabilities.clone());
                             self.design.set_capabilities(capabilities);
                             Applied {
                                 sends: self.issue(DesktopMethod::GetSnapshot, Step::Snapshot),
@@ -878,9 +885,9 @@ pub(in crate::features::session) mod desktop {
                         Err(error) => self.unavailable(Report::Snapshot(error)),
                     },
                     // The permission, supervision, subscription, design,
-                    // config, review, changes and output (job output,
-                    // subagent thread) methods are served by their own
-                    // slices; this channel only probes and sequences.
+                    // config, review, changes, output (job output,
+                    // subagent thread) and voice methods are served by their
+                    // own slices; this channel only probes and sequences.
                     Some(DesktopMethod::GetPermissionMode)
                     | Some(DesktopMethod::SetPermissionMode)
                     | Some(DesktopMethod::ListSubagents)
@@ -912,7 +919,12 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::GetAuthStatus)
                     | Some(DesktopMethod::ReloadCredentials)
                     | Some(DesktopMethod::GetTelemetry)
-                    | Some(DesktopMethod::SetTelemetry) => Applied::default(),
+                    | Some(DesktopMethod::SetTelemetry)
+                    | Some(DesktopMethod::VoiceStatus)
+                    | Some(DesktopMethod::VoiceInstall)
+                    | Some(DesktopMethod::VoiceStart)
+                    | Some(DesktopMethod::VoiceStop)
+                    | Some(DesktopMethod::VoiceCancel) => Applied::default(),
                     None => Applied::default(),
                 },
                 Ok(Some(DesktopRecord::Event(event))) => {
@@ -1623,6 +1635,81 @@ pub(in crate::features::session) mod desktop {
             self.review.outer(&mut self.session, generation, handled)
         }
 
+        /// The dictation state, as the composer's mic reads it.
+        pub(in crate::features::session) fn voice(&self) -> &voice::Voice {
+            &self.voice
+        }
+
+        /// The mic toggle: start, stop, or the install confirmation.
+        pub(in crate::features::session) fn voice_toggle(&mut self) -> bool {
+            self.voice.toggle()
+        }
+
+        /// The human approved the install confirmation.
+        pub(in crate::features::session) fn voice_confirm_install(&mut self) -> bool {
+            self.voice.confirm_install()
+        }
+
+        /// The human declined the install confirmation.
+        pub(in crate::features::session) fn voice_dismiss_install(&mut self) {
+            self.voice.dismiss_install();
+        }
+
+        /// Esc while the mic is opening or open: discard the audio.
+        pub(in crate::features::session) fn voice_cancel(&mut self) -> bool {
+            self.voice.cancel()
+        }
+
+        /// A send while the mic is opening or open: cut the transcription.
+        pub(in crate::features::session) fn voice_stop(&mut self) -> bool {
+            self.voice.stop()
+        }
+
+        /// Send what the voice slice owes once the probe has landed, no
+        /// resync is owed and no other request is in flight.
+        pub(in crate::features::session) fn voice_pump(&mut self) -> voice::Applied {
+            if self.step != Step::Ready || self.pending_resync {
+                return voice::Applied::default();
+            }
+            self.voice.pump(&mut self.session)
+        }
+
+        /// [`Self::voice_apply_decoded`] for the raw request.
+        #[cfg(test)]
+        pub(in crate::features::session) fn voice_apply(
+            &mut self,
+            request: &UiRequest,
+        ) -> voice::Applied {
+            self.voice_apply_decoded(pi_rpc::desktop_rpc::decode_widget(request))
+        }
+
+        /// One incoming UI request for the voice slice.
+        /// `decoded` is the request's [`pi_rpc::desktop_rpc::decode_widget`]
+        /// result, so the record is not decoded again.
+        pub(in crate::features::session) fn voice_apply_decoded(
+            &mut self,
+            decoded: Result<Option<DesktopRecord>, DesktopRpcError>,
+        ) -> voice::Applied {
+            self.voice.apply_decoded(&mut self.session, decoded)
+        }
+
+        /// The pending timeout for a voice request.
+        pub(in crate::features::session) fn voice_expire(
+            &mut self,
+            generation: u64,
+        ) -> voice::Applied {
+            self.voice.expire(&mut self.session, generation)
+        }
+
+        /// Pi answered the outer prompt of a voice request.
+        pub(in crate::features::session) fn voice_outer(
+            &mut self,
+            generation: u64,
+            handled: bool,
+        ) -> voice::Applied {
+            self.voice.outer(&mut self.session, generation, handled)
+        }
+
         /// Stop asking this backend and say why once: the channel is unusable
         /// here until the backend is replaced.
         fn unavailable(&mut self, report: Report) -> Applied {
@@ -1646,6 +1733,7 @@ pub(in crate::features::session) mod desktop {
             self.design.rearm();
             self.config.rearm();
             self.review.rearm();
+            self.voice.rearm();
             if self.session.pending().is_some() {
                 // A request is in flight. A channel probe or resync already
                 // covers the gap; a permission request owes one resync once it

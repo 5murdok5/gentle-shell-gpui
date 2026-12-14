@@ -3,7 +3,7 @@
 //! `settings.json`: where the list lives ([`TodoStyle`], [`STYLE_KEY`]),
 //! which corner the corner widget sits in ([`Corner`], [`CORNER_KEY`]), and
 //! two extras: progress on the agent's tab ([`TAB_PROGRESS_KEY`]) and a
-//! notice when a task finishes or blocks ([`TOASTS_KEY`]).
+//! notice when a task finishes ([`TOASTS_KEY`]).
 
 use serde_json::Value;
 

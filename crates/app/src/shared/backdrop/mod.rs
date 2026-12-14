@@ -361,7 +361,19 @@ impl Motion {
     /// and the slower pace the scene computes them at: 8 a second within 3%
     /// at Smooth, 15 within 8% at Fluid. Calm draws only the scene's
     /// frames.
-    fn tween(self) -> Option<(Duration, Pace)> {
+    fn tween(self, active: bool, code: Option<&str>) -> Option<(Duration, Pace)> {
+        // Rain cells appear and disappear, and forest rain sheets wrap.
+        // A chance match doesn't identify the same drops. Keep foreground
+        // rain at the motion's direct pace instead of switching to keyframes.
+        if active
+            && code.is_some_and(|code| {
+                ["context-rain", "heavy-rain-forest"]
+                    .into_iter()
+                    .any(|name| builtin_scene(name) == Some(code))
+            })
+        {
+            return None;
+        }
         let (every, fps, share) = match self {
             Motion::Fluid => (60., 15., 0.08),
             Motion::Smooth => (20., 8., 0.03),
@@ -889,7 +901,9 @@ fn layer(
     let reduce = cx.reduce_motion();
     let moves = |speed| !working && scene_moves(motion, speed, idle, active, unfocused, reduce);
     let moving = moves(backdrop.speed);
-    let tween = motion.tween().filter(|_| moving);
+    let tween = motion
+        .tween(active, backdrop.scene.as_ref().map(|s| s.code.as_ref()))
+        .filter(|_| moving);
     let tween_every = tween.map(|(every, _)| every);
     // A GIF plays whenever motion may run, whatever the scene's speed.
     let lively = moves(1.);

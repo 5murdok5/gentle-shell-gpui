@@ -47,7 +47,7 @@ pub fn tab_progress(cx: &App) -> bool {
     choice(cx).tab_progress
 }
 
-/// A notice when a task finishes or blocks.
+/// A notice when a task finishes.
 pub fn toasts(cx: &App) -> bool {
     choice(cx).toasts
 }

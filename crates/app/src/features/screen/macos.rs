@@ -156,7 +156,10 @@ pub fn input_ready() -> Result<(), String> {
 }
 
 pub fn focus(w: &Window) -> Result<(), String> {
+    use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    use std::time::Duration;
+
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)
         .ok_or("the window's app is gone")?;
     // Already in front: activating again would make the next click only
@@ -166,8 +169,21 @@ pub fn focus(w: &Window) -> Result<(), String> {
     }
     #[allow(deprecated)]
     app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    Ok(())
+    // Activation is only a request. NSRunningApplication caches isActive
+    // until the main run loop turns in a common mode. This CLI runs on the
+    // main thread without an event loop, so run it briefly between checks.
+    for _ in 0..40 {
+        // SAFETY: Core Foundation supplies the default run loop mode.
+        CFRunLoop::run_in_mode(
+            unsafe { kCFRunLoopDefaultMode },
+            Duration::from_millis(25),
+            false,
+        );
+        if app.isActive() {
+            return Ok(());
+        }
+    }
+    Err(super::FOCUS_FAILED.into())
 }
 
 fn source() -> Result<CGEventSource, String> {

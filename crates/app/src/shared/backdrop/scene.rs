@@ -60,6 +60,7 @@ pub struct Frame {
     pub patches: Vec<super::effects::Patch>,
     pub size: (f32, f32),
     pub follows: bool,
+    rosefall: bool,
     pub at: Instant,
 }
 
@@ -111,21 +112,29 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
             }
         }
     }
-    // A subpath's end (NaN, closed flag) stays as it is.
-    let points = from
-        .points
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(to.points.as_chunks::<2>().0)
-        .flat_map(|(a, b)| {
-            if b[0].is_nan() {
-                *b
-            } else {
-                [lerp(a[0], b[0]), lerp(a[1], b[1])]
-            }
-        })
-        .collect();
+    // Leave subpath ends (NaN, closed flag) alone. A falling shape that
+    // wraps from below the window to above it mustn't fly back through it.
+    let mut points = to.points.clone();
+    let height = f64::from(to.size.1);
+    let mut previous = from.points.as_chunks::<2>().0;
+    for path in points.as_chunks_mut::<2>().0.split_mut(|p| p[0].is_nan()) {
+        let (before, rest) = previous.split_at(path.len());
+        previous = rest.get(1..).unwrap_or_default();
+        // Rosefall sways horizontally and falls through 44 px margins.
+        // A fast step can eat into the wrap, but rolling alone can't lift
+        // a whole petal half a window. Other scenes can move freely.
+        if to.rosefall
+            && before
+                .iter()
+                .zip(path.iter())
+                .all(|(a, b)| a[1] - b[1] > height / 2.)
+        {
+            continue;
+        }
+        for (a, b) in before.iter().zip(path) {
+            *b = [lerp(a[0], b[0]), lerp(a[1], b[1])];
+        }
+    }
     let image = match (from.image, to.image) {
         (Some(a), Some(b)) => Some(std::array::from_fn(|i| {
             lerp(f64::from(a[i]), f64::from(b[i])) as f32
@@ -139,6 +148,7 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
         patches: to.patches.clone(),
         size: to.size,
         follows: to.follows,
+        rosefall: to.rosefall,
         at: to.at,
     }
 }
@@ -168,6 +178,13 @@ struct Latest {
 }
 
 impl Latest {
+    fn push(&mut self, frame: Frame) {
+        self.earlier.extend(self.frame.replace(Arc::new(frame)));
+        let keep = self.earlier.len().saturating_sub(2);
+        self.earlier.drain(..keep);
+        self.fresh = true;
+    }
+
     /// The window moves between these frames, drawing at its own rate:
     /// tweens are on and a recent frame follows the one before it.
     fn ticking(&self, tween: bool) -> bool {
@@ -477,6 +494,7 @@ pub struct Engine {
     /// Milliseconds since `epoch` after which running JS is cut off.
     deadline: Arc<AtomicU64>,
     cell: f32,
+    rosefall: bool,
 }
 
 impl Engine {
@@ -497,6 +515,9 @@ impl Engine {
             epoch,
             deadline,
             cell,
+            // Include identical copies shipped with imported themes, not
+            // unrelated scripts with the same name.
+            rosefall: super::builtin_scene("rosefall") == Some(code),
         };
         engine.arm(Duration::from_secs(2));
         engine.context.with(|ctx| -> Result<(), String> {
@@ -630,7 +651,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
         });
-        match engine.frame(size, time, image) {
+        let (mut window_ticking, notify) = match engine.frame(size, time, image) {
             Ok((commands, points)) => {
                 failures = 0;
                 if drawn.is_none() {
@@ -649,39 +670,33 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 let mut latest = shared.latest.lock().unwrap();
                 let tween = shared.tween.lock().unwrap().is_some();
                 let ticking_before = latest.ticking(tween);
-                let previous = latest.frame.take();
-                let follows = previous
+                let follows = latest
+                    .frame
                     .as_ref()
                     .is_some_and(|p| p.size == size && same_shapes(p, &commands, &points));
-                latest.earlier.extend(previous);
-                let keep = latest.earlier.len().saturating_sub(2);
-                latest.earlier.drain(..keep);
-                latest.frame = Some(Arc::new(Frame {
+                latest.push(Frame {
                     commands,
                     points,
                     image,
                     patches,
                     size,
                     follows,
+                    rosefall: engine.rosefall,
                     at: started,
-                }));
-                latest.fresh = true;
+                });
                 // A window moving between frames already draws at its own
                 // rate and picks this one up: telling it would add a draw.
-                let quiet = ticking_before && latest.ticking(tween);
-                drop(latest);
-                if !quiet {
-                    // Full: the window has yet to fetch the one it was told of.
-                    let _ = ready.try_send(());
-                }
+                let ticking_after = latest.ticking(tween);
+                (ticking_after, !(ticking_before && ticking_after))
             }
             Err(err) => {
                 failures += 1;
                 if failures >= MAX_FAILURES {
                     return Err(err);
                 }
+                (false, false)
             }
-        }
+        };
         let spent = started.elapsed();
         cost = if cost.is_zero() {
             spent
@@ -700,6 +715,11 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         shared
             .interval
             .store(interval.as_micros() as u64, Ordering::Relaxed);
+        // Ready::next schedules the window's only direct redraw. Publish
+        // this frame's gap first so it can't use a shorter previous one.
+        if notify {
+            let _ = ready.try_send(());
+        }
         // The next frame starts no sooner than the pace allows, less the
         // slack the window keeps to catch the display's refresh. A heavy
         // scene rests long, so the rest ends early for a new size, holding
@@ -727,6 +747,13 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                 latest.fresh && !latest.ticking(shared.tween.lock().unwrap().is_some())
             }
         {
+            // Focus can stop the window's tween clock while this frame is
+            // still fresh. Hand it back once before parking; Ready::next
+            // waits out any remaining gap since the last frame shown.
+            if window_ticking {
+                window_ticking = false;
+                let _ = ready.try_send(());
+            }
             std::thread::park();
         }
     }
@@ -760,6 +787,91 @@ mod tests {
         }
     }
 
+    // A chance match must not slow the rain to Fluid's keyframe rate:
+    // the next drops or cells won't necessarily be the same ones.
+    fn check_rain_cadence(name: &str) {
+        let code = super::super::builtin_scene(name).unwrap();
+        let engine = Engine::new(code, COLORS, 22.).unwrap();
+        let motion = super::super::Motion::Fluid;
+        let normal = motion.tween(true, None).unwrap();
+        assert_eq!(motion.tween(false, Some(code)), Some(normal));
+        let policy = motion.tween(true, Some(code));
+        let size = (1440., 900.);
+        let start = Instant::now() + Duration::from_secs(1);
+        let end = start + Duration::from_secs(1);
+        let mut elapsed = Duration::ZERO;
+        let mut latest = Latest::default();
+        let mut previous_positions = Vec::new();
+        let mut repeats = 0;
+        let mut matches = 0;
+        let mut drawn = 0;
+        let mut display_at = start;
+        while display_at < end {
+            let (commands, points) = engine.frame(size, elapsed.as_secs_f64(), None).unwrap();
+            let mut follows = false;
+            if let Some(previous) = &latest.frame {
+                follows = same_shapes(previous, &commands, &points);
+                matches += usize::from(follows);
+            }
+            latest.push(Frame {
+                commands,
+                points,
+                image: None,
+                patches: Vec::new(),
+                size,
+                follows,
+                rosefall: engine.rosefall,
+                at: start + elapsed,
+            });
+            drawn += 1;
+            let keyframe = policy.filter(|_| latest.ticking(true));
+            let limit = keyframe.map_or_else(|| motion.pace(), |(_, pace)| pace);
+            let interval = pace(Duration::ZERO, limit);
+            elapsed += interval;
+            let frames: Vec<_> = latest.earlier.iter().chain(&latest.frame).collect();
+            while display_at < start + elapsed && display_at < end {
+                let shown = if keyframe.is_some() {
+                    let (from, to) = shown_at(&frames, display_at - interval * 3 / 2).unwrap();
+                    match to {
+                        Some((to, along)) => Arc::new(tween(&from, &to, along)),
+                        None => from,
+                    }
+                } else {
+                    latest.frame.clone().unwrap()
+                };
+                // Compare positions, not redraws or changing opacity. NaN
+                // subpath separators compare by their bits, not as floats.
+                let positions: Vec<_> = shown
+                    .commands
+                    .as_chunks::<STRIDE>()
+                    .0
+                    .iter()
+                    .filter(|c| c[0] == 3.)
+                    .flat_map(|c| &c[1..3])
+                    .chain(&shown.points)
+                    .map(|v| v.to_bits())
+                    .collect();
+                repeats += usize::from(positions == previous_positions);
+                previous_positions = positions;
+                display_at += normal.0;
+            }
+        }
+        assert_eq!(
+            repeats, 0,
+            "{name}: {matches} compatible pairs in {drawn} frames"
+        );
+    }
+
+    #[test]
+    fn context_rain_keeps_fluid_cadence() {
+        check_rain_cadence("context-rain");
+    }
+
+    #[test]
+    fn heavy_rain_forest_keeps_fluid_cadence() {
+        check_rain_cadence("heavy-rain-forest");
+    }
+
     #[test]
     fn the_window_shows_the_scene_by_when_each_frame_was_computed() {
         let start = Instant::now();
@@ -774,6 +886,7 @@ mod tests {
                 patches: Vec::new(),
                 size: (1., 1.),
                 follows,
+                rosefall: false,
                 at,
             })
         };
@@ -800,6 +913,118 @@ mod tests {
     }
 
     #[test]
+    fn fast_upward_motion_from_inside_the_window_is_not_a_wrap() {
+        let frame = |y: f64, height: f64| Frame {
+            commands: vec![],
+            points: vec![0., y, 10., y + height, f64::NAN, 1.],
+            image: None,
+            patches: Vec::new(),
+            size: (100., 100.),
+            follows: true,
+            rosefall: false,
+            at: Instant::now(),
+        };
+        let half = tween(&frame(70., 20.), &frame(-40., 20.), 0.5);
+        assert_eq!(&half.points[..4], &[0., 15., 10., 35.]);
+        // A shape clipped at the bottom can still travel through the window.
+        let half = tween(&frame(60., 41.), &frame(-50., 41.), 0.5);
+        assert_eq!(&half.points[..4], &[0., 5., 10., 46.]);
+    }
+
+    #[test]
+    fn turning_a_curve_after_a_nonuniform_scale_keeps_its_point_count() {
+        let engine = Engine::new(
+            "const curve = path().moveTo(0, 0).quadTo(0, 30, 30, 30);
+             SCENES.x = { draw(g, t) {
+               g.scale(2, 1); g.rotate(t); curve.stroke('#fff');
+             } }",
+            COLORS,
+            22.,
+        )
+        .unwrap();
+        let count = |angle| engine.frame((800., 600.), angle, None).unwrap().1.len() / 2;
+        let initial = count(0.);
+        assert!(initial > 0);
+        for angle in [std::f64::consts::FRAC_PI_4, 1., 2.] {
+            assert_eq!(count(angle), initial, "angle {angle}");
+        }
+    }
+
+    #[test]
+    fn rosefall_tweens_rolling_petals_without_sweeping_wrapped_ones_back_up() {
+        let code = super::super::builtin_scene("rosefall").unwrap();
+        let engine = Engine::new(code, r##"{"accent":"#f4a1b5"}"##, 22.).unwrap();
+        let size = (945., 1007.);
+        let draw = |time| {
+            let (commands, points) = engine.frame(size, time, None).unwrap();
+            Frame {
+                commands,
+                points,
+                image: None,
+                patches: Vec::new(),
+                size,
+                follows: true,
+                rosefall: engine.rosefall,
+                at: Instant::now(),
+            }
+        };
+        let mut before = draw(0.);
+        let mut wrapped = false;
+        for tick in 1..=15 {
+            let after = draw(f64::from(tick) / 15.);
+            assert!(
+                same_shapes(&before, &after.commands, &after.points),
+                "tick {tick}"
+            );
+            let half = tween(&before, &after, 0.5);
+            for i in (1..after.points.len()).step_by(2) {
+                let (a, b) = (before.points[i], after.points[i]);
+                if a > f64::from(size.1) && b < 0. {
+                    wrapped = true;
+                    assert!(half.points[i] < 0. || half.points[i] > f64::from(size.1));
+                } else {
+                    assert!((half.points[i] - (a + b) / 2.).abs() < 1e-8);
+                }
+            }
+            before = after;
+        }
+        assert!(wrapped);
+
+        // At 8× (or 2× with a 250 ms worker step) the edge of a petal can
+        // still be visible on one side when it wraps to the other.
+        for (start, end) in [(16. / 15., 24. / 15.), (1., 1.5)] {
+            let before = draw(start);
+            let after = draw(end);
+            assert!(same_shapes(&before, &after.commands, &after.points));
+            let half = tween(&before, &after, 0.5);
+            for i in (1..after.points.len()).step_by(2) {
+                let (a, b) = (before.points[i], after.points[i]);
+                if a - b > f64::from(size.1) {
+                    assert_eq!(half.points[i], b, "wrapped point {} at {start}", i / 2);
+                } else {
+                    assert!((half.points[i] - (a + b) / 2.).abs() < 1e-8);
+                }
+            }
+        }
+
+        // At 16× the worker's longest step advances the scene four seconds.
+        let before = draw(0.);
+        let after = draw(4.);
+        assert!(same_shapes(&before, &after.commands, &after.points));
+        let half = tween(&before, &after, 0.5);
+        let height = f64::from(size.1);
+        let mut crossed = false;
+        for i in (1..after.points.len()).step_by(2) {
+            let (a, b) = (before.points[i], after.points[i]);
+            if a > 0.75 * height && b < 0.25 * height && a - b < height {
+                crossed = true;
+                assert_eq!(half.points[i], b, "recycled point {}: {a} to {b}", i / 2);
+            }
+        }
+        assert!(crossed);
+    }
+
+    #[test]
     fn frames_that_follow_one_another_tween_and_others_do_not() {
         let frame = |commands: Vec<f64>, points: Vec<f64>| Frame {
             commands,
@@ -808,6 +1033,7 @@ mod tests {
             patches: Vec::new(),
             size: (800., 600.),
             follows: true,
+            rosefall: false,
             at: Instant::now(),
         };
         // A rect (x 0 → 10, color 0x111111 → 0x222222, alpha .2 → .6) and a
@@ -1120,6 +1346,78 @@ mod tests {
                     .as_ref()
                     .is_some_and(|f| !Arc::ptr_eq(f, &shown))
         });
+    }
+
+    #[test]
+    fn a_direct_frame_notifies_the_window_only_after_publishing_its_new_gap() {
+        let scene = small_scene(Pace {
+            period: Duration::from_millis(1),
+            share: 1.,
+        });
+        let ready = scene.ready();
+        scene.set_moving(true);
+        scene.set_size(300., 200.);
+        wait_until("the first frame has its pace", || {
+            !scene.ready.is_empty() && !scene.shared.gap().is_zero()
+        });
+        std::thread::sleep(smol::block_on(ready.next()).unwrap());
+
+        // Hold the worker just before it computes the longer interval.
+        // If it already notified the window, the only redraw will use the
+        // first frame's short gap and leave the second frame unacknowledged.
+        let mut pace = scene.shared.pace.lock().unwrap();
+        pace.period = Duration::from_millis(250);
+        let first = scene.frame().unwrap();
+        wait_until("the second frame is fresh", || {
+            let latest = scene.shared.latest.lock().unwrap();
+            latest.fresh && !Arc::ptr_eq(&first, latest.frame.as_ref().unwrap())
+        });
+        let early = smol::block_on(smol::future::poll_once(ready.next()));
+        drop(pace);
+        assert_eq!(early, None, "ready before the longer gap was published");
+        wait_until("the longer gap is published", || !scene.ready.is_empty());
+        let hold = smol::block_on(ready.next()).unwrap();
+        std::thread::sleep(hold);
+        scene.frame().unwrap();
+        wait_until("the next direct frame is ready", || !scene.ready.is_empty());
+    }
+
+    #[test]
+    fn focusing_rain_before_the_gap_ends_hands_the_frame_back_to_the_window_once() {
+        let motion = super::super::Motion::Fluid;
+        let rain = super::super::builtin_scene("context-rain").unwrap();
+        let tween = |active| motion.tween(active, Some(rain)).map(|(_, pace)| pace);
+        // A matching pair starts the inactive window's tween clock. The
+        // third frame is quiet: the worker expects that clock to show it.
+        let scene = small_scene(motion.pace());
+        scene.set_tween(tween(false));
+        scene.set_moving(true);
+        scene.set_size(300., 200.);
+        wait_until("the first direct frame is shown", || {
+            scene.frame().is_some() && !scene.shared.latest.lock().unwrap().fresh
+        });
+        wait_until("a quiet tween frame", || {
+            let latest = scene.shared.latest.lock().unwrap();
+            latest.earlier.len() == 2 && latest.ticking(true) && latest.fresh
+        });
+        scene.ready.try_recv().unwrap();
+        // Focus with a frame just shown. Even the last tween redraw is
+        // too early to release the worker, and no new tween is scheduled.
+        *scene.shared.shown.lock().unwrap() = Instant::now();
+        scene.set_tween(tween(true));
+        let pending = scene.frame().unwrap();
+        assert!(scene.tweened().is_none());
+        assert!(scene.shared.latest.lock().unwrap().fresh);
+        wait_until("the pending frame requests a direct draw", || {
+            scene.ready.try_recv().is_ok()
+        });
+        assert!(scene.ready.is_empty());
+        let gap = scene.shared.gap();
+        std::thread::sleep(gap);
+        assert!(scene.ready.is_empty());
+        assert!(Arc::ptr_eq(&pending, &scene.frame().unwrap()));
+        wait_until("direct drawing resumes", || scene.ready.try_recv().is_ok());
+        assert!(!Arc::ptr_eq(&pending, &scene.frame().unwrap()));
     }
 
     #[test]

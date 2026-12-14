@@ -3087,13 +3087,8 @@ exec /bin/cat >/dev/null
         });
     }
 
-    /// Two agent tabs: the first gets `method` from its backend while the
-    /// second is shown and holds the keyboard. Returns the first's session
-    /// and pane.
-    fn question_in_the_background(
+    fn agent_window(
         cx: &mut TestAppContext,
-        method: pi_rpc::UiMethod,
-        typed: &str,
     ) -> (
         gpui_kit::Entity<Workspace>,
         gpui_kit::VisualTestContext,
@@ -3114,6 +3109,110 @@ exec /bin/cat >/dev/null
             })
         });
         cx.run_until_parked();
+        (workspace, cx, session, pane)
+    }
+
+    fn question_while_typing(cx: &mut TestAppContext, split: bool) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut wcx, session, pane) = agent_window(cx);
+        let typing = wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                if split {
+                    ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                } else {
+                    ws.open_agent_tab(ws.root(), window, cx);
+                }
+                ws.focus_active(window, cx);
+                ws.active_session().unwrap()
+            })
+        });
+        wcx.run_until_parked();
+        let composer = typing.update(&mut wcx, |view, cx| {
+            view.enable_test_composer(cx);
+            view.composer()
+        });
+        wcx.run_until_parked();
+        wcx.simulate_input("before");
+        assert_eq!(
+            composer.read_with(&wcx, |c, _| c.value().to_string()),
+            "before"
+        );
+        let before = wcx.update(|window, cx| window.notifications(cx).len());
+        session.update_in(&mut wcx, |view, window, cx| {
+            view.receive_ui(
+                pi_rpc::UiRequest {
+                    id: "question".into(),
+                    timeout: None,
+                    method: if split {
+                        pi_rpc::UiMethod::Editor {
+                            title: "Edit".into(),
+                            prefill: Some("draft".into()),
+                        }
+                    } else {
+                        pick(&["First", "Second"])
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        wcx.run_until_parked();
+        wcx.update(|window, cx| {
+            assert_eq!(
+                (
+                    composer.read(cx).focus_handle(cx).is_focused(window),
+                    window.notifications(cx).len(),
+                ),
+                (true, before + 1),
+                "the composer keeps focus and one toast appears"
+            );
+        });
+        wcx.simulate_input(" after");
+        assert_eq!(
+            composer.read_with(&wcx, |c, _| c.value().to_string()),
+            "before after"
+        );
+        let toast = wcx.update(|window, cx| window.notifications(cx).last().unwrap().clone());
+        click_toast(cx, toast);
+        wcx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(&wcx, |ws, _| ws.focused_pane()),
+            Some(pane)
+        );
+        if split {
+            wcx.simulate_input("!");
+            assert_eq!(session.read_with(&wcx, |s, cx| s.dialog_text(cx)), "!draft");
+        } else {
+            wcx.simulate_keystrokes("down enter");
+            assert!(!session.read_with(&wcx, |s, _| s.needs_you()));
+        }
+    }
+
+    #[gpui::test]
+    fn hidden_question_while_typing(cx: &mut TestAppContext) {
+        question_while_typing(cx, false);
+    }
+
+    #[gpui::test]
+    fn split_question_while_typing(cx: &mut TestAppContext) {
+        question_while_typing(cx, true);
+    }
+
+    /// Two agent tabs: the first gets `method` from its backend while the
+    /// second is shown and holds the keyboard. Returns the first's session
+    /// and pane.
+    fn question_in_the_background(
+        cx: &mut TestAppContext,
+        method: pi_rpc::UiMethod,
+        typed: &str,
+    ) -> (
+        gpui_kit::Entity<Workspace>,
+        gpui_kit::VisualTestContext,
+        gpui_kit::Entity<crate::features::session::SessionView>,
+        super::super::PaneId,
+    ) {
+        let (workspace, mut cx, session, pane) = agent_window(cx);
         session.update_in(&mut cx, |view, window, cx| {
             view.receive_ui(
                 pi_rpc::UiRequest {

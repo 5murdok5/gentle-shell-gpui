@@ -486,7 +486,7 @@ impl SessionView {
     }
 
     /// A new list from the agent: show it, draw in what just finished and,
-    /// with Task notices on, announce what finished or blocked.
+    /// with Task notices on, announce only finished tasks.
     pub(crate) fn apply_todo(&mut self, tasks: Vec<TodoTask>, cx: &mut Context<Self>) {
         let changes = self.todo.apply(tasks);
         if self.todo.drawing() {
@@ -497,19 +497,13 @@ impl SessionView {
         }
         let progress = Progress::of(&self.todo.tasks);
         let done = language::text(cx, "session.todo.task_done.prefix");
-        let blocked = language::text(cx, "session.todo.blocked.prefix");
-        let waiting = language::text(cx, "session.todo.waiting");
         for change in changes {
             let note = match change {
                 Change::Done(title) => {
                     Notification::success(title).title(format!("{done} {}", progress.label()))
                 }
-                Change::Blocked(title, why) => {
-                    Notification::warning(why.unwrap_or_else(|| waiting.clone()))
-                        .title(format!("{blocked} {title}"))
-                        // It waits on you: it stays until you look.
-                        .autohide(false)
-                }
+                // A task can wait on a tool while the session continues.
+                Change::Blocked(..) => continue,
             };
             // A click only shows the agent: unfolding the list here left it
             // open on every later visit to that tab.
@@ -1370,6 +1364,7 @@ impl SessionView {
                         .right_0()
                         .bottom(rems(-offset / 16.))
                         .h(rems(sheet_h / 16.))
+                        .debug_selector(|| "todo-drawer-sheet".into())
                         .rounded_t_xl()
                         .bg(ui::popover_bg())
                         .border_1()
@@ -1422,6 +1417,20 @@ impl SessionView {
                                 .pb(rems(DRAWER_TUCK / 16.))
                                 .gap(rems(TODO_ROW_GAP / 16.))
                                 .children(rows),
+                        )
+                        // The conversation's live indicators (the Working pulse
+                        // at its end) don't show through the sheet. Only its
+                        // part above the composer's top covers: the composer
+                        // paints over the rest, and its own indicators (the
+                        // ring round Stop) stay lit.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom(rems((DRAWER_TUCK + offset) / 16.))
+                                .child(self.live_slots.cover()),
                         ),
                 )
                 .into_any_element(),
