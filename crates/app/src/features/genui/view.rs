@@ -856,11 +856,14 @@ impl DiagramView {
                             })
                             .size(px(12. * s)),
                         )
+                        .role(Role::Link)
+                        .aria_label(code_ref.text())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
-                        })),
+                        }))
+                        .test_support(),
                 )
             })
             .child(handle(false))
@@ -1066,6 +1069,8 @@ impl DiagramView {
                         .cursor_pointer()
                         .text_color(ui::faint())
                         .hover(|d| d.text_color(ui::muted()))
+                        .role(Role::Button)
+                        .aria_label(language::text(cx, "genui.diagram.add_note"))
                         .child(language::text(cx, "genui.diagram.add_note"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.note_input(window, cx);
@@ -1074,6 +1079,7 @@ impl DiagramView {
                             }
                             cx.notify();
                         }))
+                        .test_support()
                         .into_any_element(),
                 })
                 .child(

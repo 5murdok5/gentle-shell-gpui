@@ -108,6 +108,7 @@ impl SessionView {
         if !self.expanded.contains(&step_key) {
             return self
                 .custom_step_line(ix, &look, step_key, false, cx)
+                .test_support()
                 .into_any_element();
         }
         ui::card()
@@ -116,19 +117,28 @@ impl SessionView {
             .when(matches!(look.tone, Tone::Danger | Tone::Warning), |this| {
                 this.border_color(color.opacity(0.35))
             })
-            .child(self.custom_step_line(ix, &look, step_key, true, cx))
+            .child(
+                self.custom_step_line(ix, &look, step_key, true, cx)
+                    .test_support(),
+            )
             .children(body)
             .when(more > 0, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        show_less.clone()
-                    } else {
-                        format!("{more} {more_lines}")
-                    },
-                    open,
-                    cx,
-                )))
+                this.child(
+                    div().pb_1().child(
+                        self.fold_toggle(
+                            key,
+                            if open {
+                                show_less.clone()
+                            } else {
+                                format!("{more} {more_lines}")
+                            },
+                            open,
+                            cx,
+                        )
+                        .aria_expanded(open)
+                        .test_support(),
+                    ),
+                )
             })
             .into_any_element()
     }
@@ -149,6 +159,9 @@ impl SessionView {
         };
         h_flex()
             .id(("custom-step", ix))
+            .role(Role::Button)
+            .aria_label(look.title.clone())
+            .aria_expanded(up)
             .w_full()
             .px_3()
             .py_2()

@@ -119,6 +119,7 @@ impl SettingsView {
                     ),
                     Some(browser) => browser.name.to_string(),
                 };
+                let aria = label.clone();
                 ui::picker_row(
                     ("external-browser", ix),
                     false,
@@ -136,10 +137,14 @@ impl SettingsView {
                         .text_color(if selected { ui::fg() } else { ui::muted() })
                         .child(label),
                 )
+                .role(Role::ListBoxOption)
+                .aria_label(aria)
+                .aria_selected(selected)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     external::set_browser(choice, cx);
                     cx.notify();
                 }))
+                .test_support()
             }))
             .into_any_element()
     }

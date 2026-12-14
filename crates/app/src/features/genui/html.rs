@@ -845,6 +845,8 @@ impl HtmlView {
         };
         v_flex()
             .id("genui-html-card")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "genui.html.open"))
             .size_full()
             .px_3()
             .py_2()
@@ -888,6 +890,7 @@ impl HtmlView {
                     .text_color(note.0)
                     .child(note.1),
             )
+            .test_support()
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {

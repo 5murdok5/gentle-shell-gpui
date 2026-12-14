@@ -435,6 +435,9 @@ impl SessionView {
             Some(
                 side(div())
                     .id(("rail-mark", ix))
+                    .role(Role::Button)
+                    .aria_label(text.clone())
+                    .aria_selected(is_active)
                     .absolute()
                     .top(px(mark.y))
                     .w(px(16.))
@@ -458,7 +461,8 @@ impl SessionView {
                             .w(px(if is_active { 12. } else { 9. }))
                             .rounded_full()
                             .bg(if is_active { ui::accent() } else { ui::fg() }),
-                    ),
+                    )
+                    .test_support(),
             )
         });
         Some(
@@ -499,6 +503,8 @@ impl SessionView {
                 .child(
                     div()
                         .id("jump-down")
+                        .role(Role::Button)
+                        .aria_label(language::text(cx, "session.rail.latest_output"))
                         .size(rems(32. / 16.))
                         .flex()
                         .items_center()
@@ -515,7 +521,8 @@ impl SessionView {
                                 .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.start_glide(Target::End, cx)))
-                        .child(Icon::new(IconName::ArrowDown).small()),
+                        .child(Icon::new(IconName::ArrowDown).small())
+                        .test_support(),
                 )
                 .into_any_element(),
         )

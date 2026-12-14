@@ -476,6 +476,9 @@ fn effort_labels(cx: &App, levels: &[String], index: usize, weak: &WeakEntity<Se
             let pick = level.clone();
             div()
                 .id(("effort-label", i))
+                .role(Role::ListBoxOption)
+                .aria_label(effort_name(cx, level))
+                .aria_selected(i == index)
                 .absolute()
                 .top_0()
                 .left(rems((effort_stop_x(i, count) - 22.) / 16.))
@@ -491,6 +494,7 @@ fn effort_labels(cx: &App, levels: &[String], index: usize, weak: &WeakEntity<Se
                     let _ = weak.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
                 })
                 .child(effort_short_name(cx, level))
+                .test_support()
         }))
 }
 

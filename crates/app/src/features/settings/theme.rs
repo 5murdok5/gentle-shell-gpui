@@ -1313,6 +1313,9 @@ fn anchor_picker(selected: Option<usize>, cx: &mut Context<SettingsView>) -> Div
             let on = selected == Some(index);
             div()
                 .id(("background-anchor", index))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(on)
                 .size(cell)
                 .flex()
                 .items_center()
@@ -1337,6 +1340,7 @@ fn anchor_picker(selected: Option<usize>, cx: &mut Context<SettingsView>) -> Div
                     edit_background(cx, |c| c.position = position);
                     cx.notify();
                 }))
+                .test_support()
         }))
     }))
 }
@@ -1666,13 +1670,16 @@ fn theme_card(
     theme: &themes::Theme,
     selected: bool,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let solid = |hex: u32| -> Hsla { rgb(hex).into() };
     let swatches = swatches(theme);
     let sky = sky(theme);
     let shareable = theme.source == themes::Source::App;
     div()
         .id(("theme-card", index))
+        .role(Role::ListBoxOption)
+        .aria_label(theme.name.clone())
+        .aria_selected(selected)
         .flex()
         .flex_col()
         .gap_1p5()
@@ -1736,6 +1743,7 @@ fn theme_card(
                 })
                 .when(shareable, |d| d.child(share_button(index, cx))),
         )
+        .test_support()
 }
 
 #[cfg(test)]

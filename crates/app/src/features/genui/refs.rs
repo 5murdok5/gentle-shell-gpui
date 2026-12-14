@@ -74,6 +74,8 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
     div()
         .id(SharedString::from(id))
         .debug_selector(move || selector)
+        .role(Role::Link)
+        .aria_label(code_ref.label())
         .flex()
         .flex_shrink_0()
         .items_center()

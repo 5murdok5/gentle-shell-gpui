@@ -99,6 +99,10 @@ impl Workspace {
             let folded = (!open).then_some(&space.activity);
             let row = h_flex()
                 .id(("compact-workspace", index))
+                .role(Role::Button)
+                .aria_label(space.name.clone())
+                .aria_expanded(open)
+                .aria_selected(space.current)
                 .relative()
                 .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 .w(rems(TILE_WIDTH / 16.))
@@ -170,7 +174,8 @@ impl Workspace {
                             .text_color(tone)
                             .child(space.tabs.to_string()),
                     )
-                });
+                })
+                .test_support();
             list = list.child(row);
             if !open {
                 continue;
@@ -224,6 +229,9 @@ impl Workspace {
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .role(Role::Tab)
+                                .aria_label(title)
+                                .aria_selected(selected)
                                 .relative()
                                 .when(leaf == 0, |d| {
                                     d.child(self.track_tab_row(tab_id, TabListKind::Rail))
@@ -272,7 +280,8 @@ impl Workspace {
                                         this.spaces[index].active = tab_index;
                                         this.switch_workspace(index, window, cx);
                                     }
-                                })),
+                                }))
+                                .test_support(),
                         );
                     }
                     continue;
@@ -334,6 +343,11 @@ impl Workspace {
             list = list.child(
                 h_flex()
                     .id(("compact-add-session", index))
+                    .role(Role::Button)
+                    .aria_label(language::text(
+                        cx,
+                        "workspace.sidebar.new_agent_or_terminal_short",
+                    ))
                     .mt_px()
                     .w(rems(TILE_WIDTH / 16.))
                     .h(rems(SESSION_HEIGHT / 16.))
@@ -358,7 +372,8 @@ impl Workspace {
                             this.open_workspace_add_menu(index, event.position, window, cx);
                         }),
                     )
-                    .child(Icon::new(IconName::Plus).small().text_color(ui::muted())),
+                    .child(Icon::new(IconName::Plus).small().text_color(ui::muted()))
+                    .test_support(),
             );
         }
 

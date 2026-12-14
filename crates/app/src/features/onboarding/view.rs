@@ -531,6 +531,7 @@ impl Render for OnboardingView {
                     .child(
                         h_flex().absolute().top_3().right_3().gap_2().child(
                             ActionButton::new("onboarding-close")
+                                .aria_label(language::text(cx, "ui.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

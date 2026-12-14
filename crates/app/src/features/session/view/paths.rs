@@ -318,6 +318,8 @@ impl MarkdownPlugin for AnswerPaths {
         let span = div()
             .id((NAME, id))
             .debug_selector(move || format!("{NAME}-{id}"))
+            .role(Role::Link)
+            .aria_label(found.path.display().to_string())
             .flex()
             .cursor_pointer()
             .font_family(cx.theme().font_family.clone())

@@ -65,6 +65,7 @@ impl Render for SettingsView {
                         )
                         .child(
                             ActionButton::new("settings-close")
+                                .aria_label(language::text(cx, "ui.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

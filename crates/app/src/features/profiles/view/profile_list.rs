@@ -96,6 +96,9 @@ impl ProfilesView {
                                     let target = name.clone();
                                     let row = v_flex()
                                         .id(("profile", ix))
+                                        .role(Role::Tab)
+                                        .aria_label(SharedString::from(name.clone()))
+                                        .aria_selected(selected)
                                         .px_2()
                                         .py_1p5()
                                         .gap_1()
@@ -225,7 +228,8 @@ impl ProfilesView {
                                                         )
                                                     }),
                                             )
-                                        });
+                                        })
+                                        .test_support();
                                     ui::appear(("profile-in", ix), div().child(row))
                                 },
                             )),

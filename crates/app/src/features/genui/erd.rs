@@ -611,11 +611,14 @@ impl PanelView {
                 })
                 .size(px(12. * scale)),
             )
+            .role(Role::Link)
+            .aria_label(code_ref.text())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
             }))
+            .test_support()
             .into_any_element()
     }
 

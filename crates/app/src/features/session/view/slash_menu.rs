@@ -197,6 +197,9 @@ impl SessionView {
                                                 .debug_selector(move || {
                                                     format!("slash-command-{i}")
                                                 })
+                                                .role(Role::ListBoxOption)
+                                                .aria_label(format!("/{name}"))
+                                                .aria_selected(i == cursor)
                                                 .w_full()
                                                 .px_2()
                                                 .py_1p5()
@@ -278,6 +281,7 @@ impl SessionView {
                                                         this.pick_command(&name, window, cx)
                                                     },
                                                 ))
+                                                .test_support()
                                         },
                                     )),
                             )

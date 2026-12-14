@@ -908,6 +908,8 @@ impl SessionView {
             h_flex()
                 .id("review-changes")
                 .debug_selector(|| "review-changes".into())
+                .role(Role::Button)
+                .aria_label(tip.clone())
                 .flex_none()
                 // The box of an xsmall ghost button, as its neighbours.
                 .h_5()
@@ -930,7 +932,8 @@ impl SessionView {
                     cx.emit(crate::features::session::SessionEvent::OpenScreen(
                         gentle_core::commands::Screen::Changes,
                     ))
-                })),
+                }))
+                .test_support(),
         )
     }
 
@@ -1038,6 +1041,8 @@ fn render_memory_button(
     let tip = format!("{}\n{opens}", memory_status_text(&status, cx));
     h_flex()
         .id("engram-memory")
+        .role(Role::Button)
+        .aria_label(opens)
         .flex_none()
         // The box of an xsmall ghost button, as its neighbours.
         .h_5()
@@ -1062,6 +1067,7 @@ fn render_memory_button(
                 target.clone(),
             ))
         }))
+        .test_support()
 }
 
 /// An extra control at a chip card header's right side (where the count
@@ -1400,6 +1406,9 @@ pub(super) fn chip_popover(
                     let click = click.clone();
                     div()
                         .id((SharedString::from(format!("{id}-row")), ix))
+                        .role(Role::ListBoxOption)
+                        .aria_label(format!("{title} {}", ix + 1))
+                        .aria_selected(cursor == Some(ix))
                         .px_1()
                         .py_0p5()
                         .rounded(px(ui::ISLAND_ROW))
@@ -1411,6 +1420,7 @@ pub(super) fn chip_popover(
                             click(ix, window, cx);
                         }))
                         .child(row)
+                        .test_support()
                         .into_any_element()
                 }));
             let list = match keys {

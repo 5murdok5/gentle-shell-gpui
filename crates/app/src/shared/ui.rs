@@ -20,8 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, canvas, div, ease_out_quint, point, px, rems, rgb,
+    ParentElement as _, Pixels, Rems, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, canvas, div,
+    ease_out_quint, point, px, rems, rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -953,11 +954,15 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
 }
 
 /// A clickable [`kbd`]: same cap, with a pointer and a hover; the caller adds
-/// `.on_click(...)` doing what the key does.
+/// `.on_click(...)` doing what the key does, a better `.aria_label(..)` when
+/// the cap alone ("↵", "esc") doesn't say it, and `.test_support()` last.
 pub fn key_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
-    kbd(text)
+    let text: SharedString = text.into();
+    kbd(text.clone())
         .id(id)
+        .role(Role::Button)
+        .aria_label(text)
         .cursor_pointer()
         .hover(|d| d.text_color(fg()).border_color(petal().opacity(0.6)))
 }
@@ -1126,7 +1131,8 @@ pub fn search_well(search: &gpui_kit::Entity<InputState>) -> Div {
 }
 
 /// An island picker row. Highlight follows the cursor, while the check marks
-/// the applied choice. The caller supplies the row content and click handler.
+/// the applied choice. The caller supplies the row content, its
+/// `.aria_label(..)` and click handler, and adds `.test_support()` last.
 pub fn picker_row(
     id: impl Into<ElementId>,
     highlighted: bool,
@@ -1137,6 +1143,8 @@ pub fn picker_row(
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(chosen)
         .w_full()
         .gap_2()
         .px_3()
@@ -1166,11 +1174,14 @@ pub fn accent_bar() -> Div {
 
 /// A full-width choice row of a dialog list (an extension's select, a
 /// sign-in method): a hover surface, and the [`accent_bar`] on the keyboard
-/// cursor. The caller adds the content and the click handler.
+/// cursor. The caller adds the content, its `.aria_label(..)` and the click
+/// handler, and `.test_support()` last.
 pub fn option_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(selected)
         .relative()
         .w_full()
         .gap_3()
@@ -1404,6 +1415,9 @@ fn segmented_options(
             let on_select = on_select.clone();
             div()
                 .id((id, i))
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1444,6 +1458,7 @@ fn segmented_options(
                     }))
                 })
                 .child(label)
+                .test_support()
         }))
 }
 
@@ -1981,7 +1996,8 @@ pub fn orbit(color: Hsla, radius: Rems) -> Div {
         .child(frames_every(SLOW_FRAME))
 }
 
-/// A sidebar section tab: inactive sections are icons, the active one has a label.
+/// A sidebar section tab: inactive sections are icons, the active one has a
+/// label. The caller adds the click handler and `.test_support()` last.
 pub(crate) fn sidebar_section_tab(
     icon: IconName,
     label: impl Into<SharedString>,
@@ -1991,6 +2007,9 @@ pub(crate) fn sidebar_section_tab(
     let label: SharedString = label.into();
     h_flex()
         .id(label.clone())
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
         .h(rems(26. / 16.))
         .min_w(rems(32. / 16.))
         .px_2()

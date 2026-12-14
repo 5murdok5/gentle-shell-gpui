@@ -668,8 +668,11 @@ impl PanelView {
                 .text_color(ui::faint())
                 .hover(|d| d.text_color(ui::muted()))
                 .child(Icon::new(IconName::Plus).xsmall())
+                .role(Role::Button)
+                .aria_label(add_label.clone())
                 .child(add_label)
                 .on_click(cx.listener(|this, _, window, cx| this.start_add_item(window, cx)))
+                .test_support()
                 .into_any_element(),
         };
         v_flex()
@@ -868,7 +871,14 @@ impl PanelView {
             .when(!locked, |d| d.cursor_pointer())
             .child(Icon::new(icon).small().text_color(color))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(&toggle_id, cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(&toggle_id, cx)))
+            .role(Role::CheckBox)
+            .aria_label(label.clone())
+            .aria_toggled(if item.done {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
         // A fresh check pops in.
         let check = if animate && item.done {
             check
@@ -883,7 +893,7 @@ impl PanelView {
                 )
                 .into_any_element()
         } else {
-            check.into_any_element()
+            check.test_support().into_any_element()
         };
         let progress = (!item.items.is_empty()).then(|| {
             let done = item.items.iter().filter(|i| i.done).count();
@@ -1013,6 +1023,9 @@ impl PanelView {
         let row = h_flex()
             .id(SharedString::from(format!("genui-item-{}", item.id)))
             .debug_selector(move || row_selector)
+            .role(Role::ListBoxOption)
+            .aria_label(item.label.clone())
+            .aria_selected(selected)
             .group("genui-item")
             .h(rems(ROW_H / 16.))
             .flex_shrink_0()
@@ -1075,8 +1088,11 @@ impl PanelView {
                 .shadow_lg()
                 .rounded_md()
                 .bg(ui::raised())
+                .test_support()
                 .into_any_element(),
-            None => motion::placed(row, self.glides.at(&item.id)).into_any_element(),
+            None => motion::placed(row, self.glides.at(&item.id))
+                .test_support()
+                .into_any_element(),
         };
         match adding_here {
             Some(edit) => v_flex()

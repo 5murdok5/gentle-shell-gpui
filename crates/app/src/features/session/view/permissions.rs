@@ -102,6 +102,9 @@ impl SessionView {
                         let is_current = default == Some(mode);
                         h_flex()
                             .id(("mode", i))
+                            .role(Role::ListBoxOption)
+                            .aria_label(language::text(cx, mode.label_key()))
+                            .aria_selected(is_current)
                             .relative()
                             .w_full()
                             .gap_3()
@@ -152,6 +155,7 @@ impl SessionView {
                                         .update(cx, |this, cx| this.choose_mode(mode, window, cx));
                                 },
                             ))
+                            .test_support()
                     });
                 let content = v_flex()
                     .w_full()

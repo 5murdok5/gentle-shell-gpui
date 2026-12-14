@@ -119,6 +119,9 @@ impl SettingsView {
                             .child(
                                 h_flex()
                                     .id(("changelog-version", index))
+                                    .role(Role::Button)
+                                    .aria_label(note.title.clone())
+                                    .aria_expanded(expanded)
                                     .gap_2()
                                     .cursor_pointer()
                                     .child(
@@ -149,7 +152,8 @@ impl SettingsView {
                                         this.changelog.expanded =
                                             if expanded { None } else { Some(index) };
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .test_support(),
                             )
                             .when(expanded, |card| {
                                 card.child(render_notes(

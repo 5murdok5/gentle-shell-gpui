@@ -134,20 +134,21 @@ impl PaletteView {
                     .child(Icon::new(row.icon).small()),
             )
             .map(|d| match renaming {
-                Some(state) => {
-                    d.child(
-                        ui::field()
-                            .h(rems(30. / 16.))
-                            .w(rems(280. / 16.))
-                            .child(div().flex_1().child(Input::new(&state).appearance(false)))
-                            .child(ui::key_button("palette-rename-enter", "↵").on_click(
-                                cx.listener(|this, _, window, cx| {
+                Some(state) => d.child(
+                    ui::field()
+                        .h(rems(30. / 16.))
+                        .w(rems(280. / 16.))
+                        .child(div().flex_1().child(Input::new(&state).appearance(false)))
+                        .child(
+                            ui::key_button("palette-rename-enter", "↵")
+                                .aria_label(language::text(cx, "palette.row.rename"))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.press_enter(window, cx);
-                                }),
-                            )),
-                    )
-                }
+                                }))
+                                .test_support(),
+                        ),
+                ),
                 None => d.child(
                     h_flex()
                         .flex_1()
@@ -366,6 +367,7 @@ impl Render for PaletteView {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
+                            .tooltip(language::text(cx, "palette.footer.close"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
                             ),
@@ -398,10 +400,12 @@ impl Render for PaletteView {
                             ),
                             ui::hint(
                                 [ui::key_button("palette-run", "↵")
+                                    .aria_label(language::text(cx, "palette.footer.run"))
                                     .debug_selector(|| "palette-run".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.press_enter(window, cx)
-                                    }))],
+                                    }))
+                                    .test_support()],
                                 language::text(cx, "palette.footer.run"),
                             ),
                             ui::hint(
@@ -417,10 +421,12 @@ impl Render for PaletteView {
                     )
                     .child(ui::hint(
                         [ui::key_button("palette-close", "esc")
+                            .aria_label(language::text(cx, "palette.footer.close"))
                             .debug_selector(|| "palette-esc".into())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
-                            )],
+                            )
+                            .test_support()],
                         language::text(cx, "palette.footer.close"),
                     )),
             );

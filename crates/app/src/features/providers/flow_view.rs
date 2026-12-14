@@ -138,6 +138,7 @@ impl ProvidersView {
                             options.iter().enumerate().map(|(i, option)| {
                                 let id = option.id.clone();
                                 ui::option_row(("auth-option", i), i == cursor)
+                                    .aria_label(option.label.clone())
                                     .child(div().flex_1().min_w_0().child(option.label.clone()))
                                     .when_some(
                                         default.as_ref().filter(|(d, _)| *d == i),
@@ -157,6 +158,7 @@ impl ProvidersView {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.respond(id.clone(), window, cx)
                                     }))
+                                    .test_support()
                             }),
                         ))
                         .into_any_element()

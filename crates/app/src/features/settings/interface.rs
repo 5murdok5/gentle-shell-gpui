@@ -449,7 +449,7 @@ fn preset_card(
     profile: &LayoutProfile,
     selected: bool,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let description = language::text(
         cx,
         match preset {
@@ -460,6 +460,9 @@ fn preset_card(
     let default_chip = language::text(cx, "settings.appearance.layout.default");
     div()
         .id(("layout-preset-card", preset as usize))
+        .role(Role::ListBoxOption)
+        .aria_label(language::text(cx, preset.label_key()))
+        .aria_selected(selected)
         .flex()
         .flex_col()
         .min_w_0()
@@ -503,6 +506,7 @@ fn preset_card(
                 .text_color(ui::muted())
                 .child(description),
         )
+        .test_support()
 }
 
 /// Tabs: one presentation, horizontal or vertical. Switching orientation

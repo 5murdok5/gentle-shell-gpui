@@ -293,6 +293,13 @@ impl SessionView {
                 h_flex()
                     .id("context-auto-compaction")
                     .debug_selector(|| "context-auto-compaction".into())
+                    .role(Role::CheckBox)
+                    .aria_label(auto_compact.clone())
+                    .aria_toggled(if auto.unwrap_or(false) {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
                     .gap_2()
                     .pt_1()
                     .cursor(CursorStyle::Arrow)
@@ -307,6 +314,7 @@ impl SessionView {
                                 .update(cx, |this, cx| this.set_auto_compaction(!enabled, cx));
                         })
                     })
+                    .test_support()
                     .into_any_element(),
             ]);
             let toggle_details = weak.clone();
@@ -350,6 +358,7 @@ impl SessionView {
         if self.attachments.is_empty() && self.files.is_empty() && self.pasted.is_empty() {
             return None;
         }
+        let remove = language::text(cx, "session.composer.remove");
         let images: Vec<_> = self
             .attachments
             .iter()
@@ -369,7 +378,9 @@ impl SessionView {
                             this.remove_attachment(ix, window, cx)
                         }),
                     )
-                    .debug_selector(move || format!("attachment-remove-{ix}")),
+                    .debug_selector(move || format!("attachment-remove-{ix}"))
+                    .aria_label(format!("{remove} {}", ix + 1))
+                    .test_support(),
                 )
             })
             .collect();
@@ -387,7 +398,9 @@ impl SessionView {
                         ("file-remove", ix),
                         cx.listener(move |this, _, _, cx| this.remove_file(ix, cx)),
                     )
-                    .debug_selector(move || format!("file-remove-{ix}")),
+                    .debug_selector(move || format!("file-remove-{ix}"))
+                    .aria_label(format!("{remove} {}", file.name))
+                    .test_support(),
                 )
         });
         let pastes = self.pasted.iter().enumerate().map(|(ix, paste)| {
@@ -396,10 +409,14 @@ impl SessionView {
             } else {
                 language::text(cx, "session.composer.pasted_lines.other")
             };
-            pasted_card(ix + 1, paste, &unit).child(remove_button(
-                ("pasted-remove", ix),
-                cx.listener(move |this, _, window, cx| this.remove_pasted(ix, window, cx)),
-            ))
+            pasted_card(ix + 1, paste, &unit).child(
+                remove_button(
+                    ("pasted-remove", ix),
+                    cx.listener(move |this, _, window, cx| this.remove_pasted(ix, window, cx)),
+                )
+                .aria_label(format!("{remove} {}", ix + 1))
+                .test_support(),
+            )
         });
         Some(
             h_flex()
@@ -1014,6 +1031,8 @@ impl SessionView {
             let stop_word = language::text(cx, "session.composer.stop");
             return h_flex()
                 .id("stop")
+                .role(Role::Button)
+                .aria_label(stop_word.clone())
                 .h(rems(28. / 16.))
                 .px_2p5()
                 .gap_1p5()
@@ -1045,10 +1064,13 @@ impl SessionView {
                         .text_color(ui::faint())
                         .child("esc"),
                 )
+                .test_support()
                 .into_any_element();
         }
         h_flex()
             .id("send")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "session.composer.send"))
             .h(rems(26. / 16.))
             .min_w(rems(30. / 16.))
             .px_2()
@@ -1070,6 +1092,7 @@ impl SessionView {
                 }
             })
             .child("↵")
+            .test_support()
             .into_any_element()
     }
 
@@ -1090,6 +1113,8 @@ impl SessionView {
         let stop_agent = language::text(cx, "session.composer.stop_agent");
         h_flex()
             .id(if stop { "stop" } else { "send" })
+            .role(Role::Button)
+            .aria_label(word.clone())
             .gap_1()
             .child(div().text_color(ui::muted()).child(key))
             .child(word)
@@ -1110,6 +1135,7 @@ impl SessionView {
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 }
             })
+            .test_support()
             .into_any_element()
     }
 
@@ -1125,6 +1151,12 @@ impl SessionView {
     ) -> AnyElement {
         let button = h_flex()
             .id(if stop { "stop" } else { "send" })
+            .role(Role::Button)
+            .aria_label(if stop {
+                language::text(cx, "session.composer.stop")
+            } else {
+                language::text(cx, "session.composer.send")
+            })
             .size(rems(28. / 16.))
             .flex_none()
             .justify_center()
@@ -1137,6 +1169,7 @@ impl SessionView {
                 .tooltip(move |window, cx| Tooltip::new(stop_tip(cx)).build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::screen_bg()))
+                .test_support()
                 .into_any_element();
         }
         button
@@ -1155,6 +1188,7 @@ impl SessionView {
                     .small()
                     .text_color(ui::screen_bg()),
             )
+            .test_support()
             .into_any_element()
     }
 }
@@ -1184,6 +1218,7 @@ fn remove_button(
 ) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .role(Role::Button)
         .absolute()
         .top(rems(3. / 16.))
         .right(rems(3. / 16.))

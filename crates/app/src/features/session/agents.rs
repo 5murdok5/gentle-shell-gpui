@@ -783,12 +783,16 @@ pub(super) fn job_row(
                 .text_color(ui::faint())
                 .child(row.state.clone()),
         );
+    let job_label = row.label.clone();
     let summary = match &tail {
-        JobTail::Unavailable => summary,
+        JobTail::Unavailable => summary.into_any_element(),
         JobTail::Folded | JobTail::Open { .. } => {
             let open = matches!(tail, JobTail::Open { .. });
             let (id, view) = (row.id.clone(), view.clone());
             summary
+                .role(Role::Button)
+                .aria_label(job_label)
+                .aria_expanded(open)
                 .cursor_pointer()
                 .child(
                     Icon::new(if open {
@@ -802,6 +806,8 @@ pub(super) fn job_row(
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| this.toggle_job_output(&id, cx));
                 })
+                .test_support()
+                .into_any_element()
         }
     };
     let line = h_flex()
@@ -1305,6 +1311,7 @@ impl SessionView {
             )
             .child(
                 ActionButton::new("agents-close")
+                    .aria_label(language::text(cx, "session.agents.close"))
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::X))
@@ -1633,6 +1640,9 @@ impl SessionView {
             let running = helper.status() == "running";
             let row = h_flex()
                 .id(SharedString::from(format!("agent-row-{}", helper.id())))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(is_selected)
                 .px_3()
                 .py_2()
                 .gap_3()
@@ -1732,7 +1742,7 @@ impl SessionView {
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 );
-            ui::appear(("agent-row-in", ix), div().child(row))
+            ui::appear(("agent-row-in", ix), div().child(row.test_support()))
         });
         v_flex()
             .gap_0p5()
@@ -2076,6 +2086,9 @@ impl SessionView {
                         .child(
                             h_flex()
                                 .id(SharedString::from(format!("thread-{id}-{ix}")))
+                                .role(Role::Button)
+                                .aria_label(name.clone())
+                                .aria_expanded(open)
                                 .px_3()
                                 .py_1p5()
                                 .gap_2()
@@ -2116,7 +2129,8 @@ impl SessionView {
                                         .text_color(ui::muted())
                                         .child(ThreadItem::tool_subject(args)),
                                 )
-                                .child(status),
+                                .child(status)
+                                .test_support(),
                         )
                         .when(!shown.trim().is_empty(), |d| {
                             d.child(

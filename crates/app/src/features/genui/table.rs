@@ -424,6 +424,8 @@ impl PanelView {
                 h_flex()
                     .id(("genui-th", i))
                     .debug_selector(move || selector)
+                    .role(Role::Button)
+                    .aria_label(column.label.clone())
                     .map(|d| sized(d, column.kind, flexible))
                     .gap_1()
                     .cursor_pointer()
@@ -434,6 +436,7 @@ impl PanelView {
                     .child(div().min_w_0().truncate().child(column.label.clone()))
                     .children(arrow.map(|a| Icon::new(a).xsmall().text_color(ui::accent())))
                     .on_click(cx.listener(move |this, _, _, cx| this.cycle_sort(&key, cx)))
+                    .test_support()
             }))
             .when(table.rows.iter().any(|r| r.code_ref.is_some()), |d| {
                 d.child(
@@ -548,7 +551,10 @@ impl PanelView {
             // In an editable table a click belongs to the cell (double-click
             // edits); rows are selected with their checkbox.
             .when(table.selectable && !table.editable, |d| {
-                d.cursor_pointer()
+                d.role(Role::ListBoxOption)
+                    .aria_label(table.row_label(&row.id))
+                    .aria_selected(selected)
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(&id, cx)))
             })
             .hover(|d| d.bg(ui::surface_hover()));
@@ -633,13 +639,16 @@ impl PanelView {
                 .text_color(ui::muted())
                 .hover(|d| d.text_color(ui::fg()))
                 .child(Icon::new(IconName::MessageSquare).xsmall())
+                .role(Role::Button)
+                .aria_label(ask_tip.clone())
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(ask_tip.clone()).build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.ask(&format!("the row “{label}” ({ask_id})"), cx);
-                })),
+                }))
+                .test_support(),
         );
         let place = self.glides.at(&row.id);
         let element = motion::placed(element, place);
@@ -653,7 +662,7 @@ impl PanelView {
                 )
                 .into_any_element()
         } else {
-            element.into_any_element()
+            element.test_support().into_any_element()
         }
     }
 
@@ -704,11 +713,14 @@ impl PanelView {
                     .text_color(ui::accent())
                     .cursor_pointer()
                     .hover(|d| d.underline())
+                    .role(Role::Link)
+                    .aria_label(text.clone())
                     .child(text)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
                         cx.open_url(&url);
                     }))
+                    .test_support()
                     .into_any_element(),
                 None => div().truncate().child(text).into_any_element(),
             },

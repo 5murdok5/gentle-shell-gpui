@@ -275,6 +275,7 @@ impl ProfilesView {
                         };
                     let weak = weak.clone();
                     let key = key.clone();
+                    let name = title.clone();
                     list = list.child(
                         ui::picker_row(
                             ("model-menu-row", index),
@@ -304,10 +305,14 @@ impl ProfilesView {
                                         .child(id)
                                 })),
                         )
+                        .role(Role::ListBoxOption)
+                        .aria_label(name)
+                        .aria_selected(chosen)
                         .when(pick == Pick::Custom, |d| d.mt_1())
                         .on_click(move |_, window, cx| {
                             let _ = weak.update(cx, |this, cx| this.choose(&key, pick, window, cx));
-                        }),
+                        })
+                        .test_support(),
                     );
                 }
                 let content = v_flex()

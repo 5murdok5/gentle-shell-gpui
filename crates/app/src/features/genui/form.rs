@@ -508,6 +508,9 @@ impl PanelView {
                     h_flex()
                         .id((SharedString::from(format!("genui-radio-{}", field.id)), i))
                         .debug_selector(move || selector)
+                        .role(Role::ListBoxOption)
+                        .aria_label(option.label.clone())
+                        .aria_selected(on)
                         .gap_2()
                         .min_h(rems(24. / 16.))
                         .py_0p5()
@@ -540,6 +543,7 @@ impl PanelView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.pick_option(&id, json!(value), window, cx)
                         }))
+                        .test_support()
                 }))
                 .into_any_element(),
             FieldType::Select | FieldType::Multiselect => {
@@ -560,6 +564,9 @@ impl PanelView {
                         h_flex()
                             .id((SharedString::from(format!("genui-pill-{}", field.id)), i))
                             .debug_selector(move || selector)
+                            .role(Role::ListBoxOption)
+                            .aria_label(option.label.clone())
+                            .aria_selected(on)
                             .gap_1()
                             .px_2p5()
                             .min_h(rems(26. / 16.))
@@ -597,6 +604,7 @@ impl PanelView {
                                     this.pick_option(&id, json!(value), window, cx)
                                 }
                             }))
+                            .test_support()
                     }))
                     .into_any_element()
             }

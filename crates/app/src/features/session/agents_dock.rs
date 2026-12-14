@@ -47,6 +47,13 @@ impl SessionView {
                 v_flex()
                     .id(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone())
+                    .role(Role::Button)
+                    .aria_label(match helper.label() {
+                        Some(label) if !label.is_empty() => {
+                            format!("{} {label}", helper.agent())
+                        }
+                        _ => helper.agent().to_string(),
+                    })
                     .px_2()
                     .py_1p5()
                     .gap_0p5()
@@ -83,6 +90,7 @@ impl SessionView {
                             }),
                     )
                     .child(figures_line(helper, now))
+                    .test_support()
                     .into_any_element()
             }))
             .into_any_element()

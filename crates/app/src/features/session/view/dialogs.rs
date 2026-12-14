@@ -215,6 +215,7 @@ impl SessionView {
                     rows = rows.child(
                         ui::option_row(("option", i), selected)
                             .debug_selector(move || format!("dialog-option-{i}"))
+                            .aria_label(label.clone())
                             .when_some(checkbox, |this, (checked, _)| {
                                 this.child(checkbox_box(checked))
                             })
@@ -225,7 +226,8 @@ impl SessionView {
                                 )
                             })
                             .when(i < 9, |this| this.child(ui::kbd(format!("{}", i + 1))))
-                            .on_click(choose),
+                            .on_click(choose)
+                            .test_support(),
                     );
                 }
                 v_flex()

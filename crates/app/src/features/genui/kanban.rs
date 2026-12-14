@@ -758,10 +758,13 @@ impl PanelView {
                             .text_color(ui::faint())
                             .hover(|d| d.text_color(ui::muted()))
                             .child(Icon::new(IconName::Plus).xsmall())
+                            .role(Role::Button)
+                            .aria_label(add_card_label.clone())
                             .child(add_card_label.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_add_card(Some(column_id.clone()), window, cx)
-                            })),
+                            }))
+                            .test_support(),
                     ),
             );
         }

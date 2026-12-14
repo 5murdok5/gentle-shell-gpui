@@ -309,6 +309,9 @@ impl ForkView {
             h_flex()
                 .id(("fork-message", index))
                 .debug_selector(move || format!("fork-message-{index}"))
+                .role(Role::ListBoxOption)
+                .aria_label(format!("{message} {}", index + 1))
+                .aria_selected(selected)
                 .min_w_0()
                 .gap_3()
                 .px_3()
@@ -353,6 +356,7 @@ impl ForkView {
                 .when(selected, |d| {
                     d.child(Icon::new(IconName::Check).small().text_color(ui::success()))
                 })
+                .test_support()
         }));
         list
     }
@@ -411,6 +415,7 @@ impl Render for ForkView {
                         )
                         .child(
                             ActionButton::new("fork-close")
+                                .aria_label(language::text(cx, "session.fork.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

@@ -114,8 +114,9 @@ impl Workspace {
         if let Some(note) = note.filter(|_| !searching) {
             let retry = note == "bots.note.list_failed";
             let target_owned = target.to_owned();
+            let text = language::text(cx, note);
             rows = rows.child(
-                Self::quiet_row(language::text(cx, note), BOT_INDENT - 6.)
+                Self::quiet_row(text.clone(), BOT_INDENT - 6.)
                     .id(SharedString::from(format!("bots-note-{target}")))
                     .debug_selector({
                         let target = target.to_owned();
@@ -125,12 +126,15 @@ impl Workspace {
                     .h_auto()
                     .min_h(rems(ROW / 16.))
                     .when(retry, |row| {
-                        row.cursor_pointer()
+                        row.role(Role::Button)
+                            .aria_label(text)
+                            .cursor_pointer()
                             .hover(|s| s.text_color(ui::muted()))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 remote::refresh_bots(&target_owned, cx)
                             }))
-                    }),
+                    })
+                    .test_support(),
             );
         }
         for (id, name) in listed {
@@ -223,6 +227,8 @@ impl Workspace {
                         d.child(
                             h_flex()
                                 .id(SharedString::from(format!("bots-new-{target}")))
+                                .role(Role::Button)
+                                .aria_label(language::text(cx, "bots.new"))
                                 .debug_selector({
                                     let target = target.to_owned();
                                     move || format!("bots-new-{target}")
@@ -242,7 +248,8 @@ impl Workspace {
                                     cx.stop_propagation();
                                     this.open_new_bot(owner.clone(), window, cx)
                                 }))
-                                .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted())),
+                                .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+                                .test_support(),
                         )
                     })
                     .children(reveal),
@@ -297,10 +304,14 @@ impl Workspace {
             .map(|(sheet, _)| Self::hang(sheet.clone().into_any_element()));
         let selector = format!("bot-{target}-{bot}");
         let (open, menu, keys, gear) = (key.clone(), key.clone(), row.clone(), key.clone());
+        let settings_label = language::text(cx, "bots.settings.open");
         v_flex()
             .child(
                 h_flex()
                     .id(SharedString::from(selector.clone()))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .aria_expanded(expanded)
                     .debug_selector(move || selector)
                     .group("sidebar-bot")
                     .track_focus(&focus)
@@ -358,6 +369,8 @@ impl Workspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("bot-settings-{target}-{bot}")))
+                            .role(Role::Button)
+                            .aria_label(settings_label)
                             .debug_selector({
                                 let selector = format!("bot-settings-{target}-{bot}");
                                 move || selector
@@ -381,8 +394,10 @@ impl Workspace {
                                 cx.stop_propagation();
                                 this.open_bot_sheet(&gear, window, cx)
                             }))
-                            .child(Icon::new(IconName::Settings).xsmall()),
-                    ),
+                            .child(Icon::new(IconName::Settings).xsmall())
+                            .test_support(),
+                    )
+                    .test_support(),
             )
             .children(sheet)
     }
@@ -440,30 +455,31 @@ impl Workspace {
         let mut rows = Vec::new();
         if count == 0 && (failed || loading) {
             let retry = key.clone();
+            let text = language::text(
+                cx,
+                if failed {
+                    "bots.assignments.failed"
+                } else {
+                    "bots.assignments.loading"
+                },
+            );
             rows.push(
-                Self::quiet_row(
-                    language::text(
-                        cx,
-                        if failed {
-                            "bots.assignments.failed"
-                        } else {
-                            "bots.assignments.loading"
-                        },
-                    ),
-                    ASSIGNMENT_INDENT - 6.,
-                )
-                .id(SharedString::from(format!(
-                    "bot-assignments-state-{target}-{bot}"
-                )))
-                .when(failed, |row| {
-                    row.cursor_pointer()
-                        .debug_selector(|| "bot-assignments-failed".into())
-                        .hover(|s| s.text_color(ui::muted()))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            remote::refresh_assignments(&retry.0, &retry.1, cx)
-                        }))
-                })
-                .into_any_element(),
+                Self::quiet_row(text.clone(), ASSIGNMENT_INDENT - 6.)
+                    .id(SharedString::from(format!(
+                        "bot-assignments-state-{target}-{bot}"
+                    )))
+                    .when(failed, |row| {
+                        row.role(Role::Button)
+                            .aria_label(text)
+                            .cursor_pointer()
+                            .debug_selector(|| "bot-assignments-failed".into())
+                            .hover(|s| s.text_color(ui::muted()))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                remote::refresh_assignments(&retry.0, &retry.1, cx)
+                            }))
+                    })
+                    .test_support()
+                    .into_any_element(),
             );
         }
         for line in lines {
@@ -475,8 +491,11 @@ impl Workspace {
             order.push(row.focus_key());
             let (more, keys) = (key.clone(), row.clone());
             let selector = format!("bot-show-all-{target}-{bot}");
+            let label =
+                language::text(cx, "bots.assignments.show_all").replace("{}", &count.to_string());
             rows.push(
                 Self::bots_action_row(selector, &focus)
+                    .aria_label(label.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bots.show_all.insert(more.clone());
                         cx.notify();
@@ -484,10 +503,8 @@ impl Workspace {
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         this.bots_row_key(&keys, event, window, cx)
                     }))
-                    .child(
-                        language::text(cx, "bots.assignments.show_all")
-                            .replace("{}", &count.to_string()),
-                    )
+                    .child(label)
+                    .test_support()
                     .into_any_element(),
             );
         }
@@ -535,6 +552,9 @@ impl Workspace {
         let (click, keys) = (key.clone(), row.clone());
         h_flex()
             .id(SharedString::from(selector.clone()))
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_selected(shown)
             .debug_selector(move || selector)
             .track_focus(&focus)
             .flex_none()
@@ -584,6 +604,7 @@ impl Workspace {
                     .child(word),
             )
             .children(indicator)
+            .test_support()
             .into_any_element()
     }
 
@@ -652,7 +673,9 @@ impl Workspace {
         order.push(row.focus_key());
         let can = bots::machine(target, cx).is_some_and(|m| m.assignments_online());
         let (open, keys) = (key.clone(), row.clone());
+        let label = language::text(cx, "bots.assignments.new");
         Self::bots_action_row(format!("bot-new-assignment-{target}-{bot}"), &focus)
+            .aria_label(label.clone())
             .when(can, |d| {
                 d.on_click(
                     cx.listener(move |this, _, window, cx| this.open_composer(&open, window, cx)),
@@ -663,14 +686,17 @@ impl Workspace {
             }))
             .gap_1()
             .child(Icon::new(IconName::Plus).xsmall())
-            .child(language::text(cx, "bots.assignments.new"))
+            .child(label)
+            .test_support()
             .into_any_element()
     }
 
-    /// A quiet row that acts: "Show all", "New assignment…".
+    /// A quiet row that acts: "Show all", "New assignment…". The caller
+    /// names it and adds `.test_support()` last.
     fn bots_action_row(selector: String, focus: &FocusHandle) -> Stateful<Div> {
         h_flex()
             .id(SharedString::from(selector.clone()))
+            .role(Role::Button)
             .debug_selector(move || selector)
             .track_focus(focus)
             .flex_none()

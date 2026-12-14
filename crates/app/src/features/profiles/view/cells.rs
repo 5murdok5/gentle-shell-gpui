@@ -203,6 +203,9 @@ impl ProfilesView {
                     let key = key.clone();
                     h_flex()
                         .id(("effort-row", i))
+                        .role(Role::ListBoxOption)
+                        .aria_label(label.clone())
+                        .aria_selected(chosen)
                         .w_full()
                         .gap_2()
                         .px_3()
@@ -238,6 +241,7 @@ impl ProfilesView {
                                 this.set_thinking(&key, level.clone(), cx);
                             });
                         })
+                        .test_support()
                 };
                 let rows = std::iter::once(row(0, inherit.clone().into(), None)).chain(
                     options

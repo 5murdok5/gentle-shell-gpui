@@ -182,6 +182,9 @@ impl Render for MemoryView {
                 let active = self.selected == Some(id);
                 let row = v_flex()
                     .id(("memory", id as u64))
+                    .role(Role::ListBoxOption)
+                    .aria_label(o.title.clone())
+                    .aria_selected(active)
                     .px_3()
                     .py_2()
                     .gap_1()
@@ -229,7 +232,8 @@ impl Render for MemoryView {
                                     .map(|p| format!(" · {p}"))
                                     .unwrap_or_default()
                             )),
-                    );
+                    )
+                    .test_support();
                 ui::appear(("memory-row", i), div().child(row)).into_any_element()
             })
             .collect();
@@ -485,6 +489,7 @@ impl Render for MemoryView {
                     .child(
                         ActionButton::new("memory-close")
                             .debug_selector(|| "memory-close".into())
+                            .aria_label(language::text(cx, "ui.close"))
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
