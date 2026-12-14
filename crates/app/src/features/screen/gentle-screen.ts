@@ -40,7 +40,7 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"launch {command: [program, ...args], app?, cwd?, wait?} starts it and answers its first window (app names the app when the command hands off, e.g. ['open', '-a', 'Calculator'] with app 'Calculator'). " +
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
 			"click {window, x, y, button?, count?}, type {window, text}, key {window, keys: 'enter', 'cmd+s', 'ctrl+shift+tab'}, scroll {window, dy, x?, y?}: x and y are pixels of that window's screenshot. " +
-			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. Take a screenshot after each step to check it.",
+			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. If the launched app can't be brought to the front, input fails without sending anything. Take a screenshot after each step to check it.",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			command: Type.Optional(Type.Array(Type.String(), { description: "launch: the program and its arguments" })),
