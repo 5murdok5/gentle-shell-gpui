@@ -1096,12 +1096,18 @@ impl SessionView {
         // The previous snapshot's last message is left out: taken mid-turn,
         // it was still being written and comes back finished.
         let settled = |messages: &[Value]| messages.len().saturating_sub(1);
-        let continues = !self.transcript.items.is_empty()
-            && all
-                .zip(self.remote_shown)
-                .is_some_and(|(messages, (count, key))| {
-                    messages.len() >= count && conversation_key(session, &messages[..count]) == key
-                });
+        // The session file's conversation, shown while the agent woke, is
+        // the snapshot's own: kept, and left for `get_messages` to compare.
+        let preloaded = matches!(&self.backend.preload,
+            Preload::Shown(file) if all.is_some_and(|messages| file.messages == *messages));
+        let continues = preloaded
+            || !self.transcript.items.is_empty()
+                && all
+                    .zip(self.remote_shown)
+                    .is_some_and(|(messages, (count, key))| {
+                        messages.len() >= count
+                            && conversation_key(session, &messages[..count]) == key
+                    });
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
             (count, conversation_key(session, &messages[..count]))

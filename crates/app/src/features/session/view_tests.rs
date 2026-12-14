@@ -6632,6 +6632,56 @@ fn an_answer_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Tes
     let _ = std::fs::remove_file(&saved);
 }
 
+/// A server session's snapshot that brings the conversation the file already
+/// showed keeps it: the view is not started over while the agent wakes.
+#[gpui::test]
+fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!(
+        "gs-served-same-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+               "message": {"role": "user", "content": "hello"}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&saved, text).unwrap();
+
+    view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+    assert!(drawn(cx, "user-text-0"), "the file's conversation is drawn");
+    // A reset would clear this (it is keyed by item index).
+    view.update(cx, |view, _| {
+        view.expanded.insert(0);
+    });
+
+    let snapshot = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "state": {"sessionId": "s1", "isStreaming": false},
+        "questions": [],
+    });
+    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    assert!(drawn(cx, "user-text-0"), "the conversation is still drawn");
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation shown was started over"
+        );
+        // Still the file's, for the `get_messages` answer to compare with.
+        assert!(matches!(
+            view.backend.preload,
+            super::state::Preload::Shown(_)
+        ));
+    });
+    let _ = std::fs::remove_file(&saved);
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.

@@ -2564,8 +2564,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since` and `error` are
-/// optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
+/// `sessionFile` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2585,6 +2585,9 @@ pub struct SessionInfo {
     /// It is asleep: it stays listed, its conversation with it, and no agent
     /// of its own runs until a client attaches to it or writes to it.
     pub hibernated: bool,
+    /// Its conversation file on the server's machine: what a tab on that
+    /// machine shows at once while the agent wakes.
+    pub session_file: Option<String>,
 }
 
 impl SessionInfo {
@@ -2600,6 +2603,7 @@ impl SessionInfo {
             restored: false,
             closed: false,
             hibernated: false,
+            session_file: None,
         }
     }
 
@@ -2625,6 +2629,9 @@ impl SessionInfo {
         }
         if self.hibernated {
             entry["hibernated"] = json!(true);
+        }
+        if let Some(file) = &self.session_file {
+            entry["sessionFile"] = json!(file);
         }
         entry
     }
@@ -2655,6 +2662,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 restored: entry["restored"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
+                session_file: text(entry, "sessionFile"),
             })
         })
         .collect()
@@ -4112,6 +4120,26 @@ mod tests {
     }
 
     #[test]
+    fn a_session_names_its_conversation_file_and_an_older_list_names_none() {
+        let list = [SessionInfo {
+            session_file: Some("/home/me/.gs/sessions/a.jsonl".into()),
+            ..SessionInfo::named("s", "web")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(
+            sent["sessions"][0]["sessionFile"],
+            "/home/me/.gs/sessions/a.jsonl"
+        );
+        assert_eq!(parse_sessions(&sent), list);
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].session_file, None);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("sessionFile"),
+            None
+        );
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -4125,6 +4153,7 @@ mod tests {
                 restored: true,
                 closed: true,
                 hibernated: false,
+                session_file: None,
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);

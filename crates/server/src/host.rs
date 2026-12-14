@@ -1072,6 +1072,7 @@ impl State {
                 restored: s.restored,
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
+                session_file: s.session_file.clone(),
             })
             .collect();
         wire::sessions(&list)

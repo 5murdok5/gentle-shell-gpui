@@ -225,6 +225,9 @@ pub struct SessionView {
     /// The next start only follows `served` again (it already runs there),
     /// instead of starting it again.
     attach_served: bool,
+    /// The conversation file of `served` on this machine, as its server
+    /// listed it: shown at the next start while the agent wakes.
+    served_file: Option<PathBuf>,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
@@ -570,6 +573,7 @@ impl SessionView {
             wake_asked: false,
             served: None,
             attach_served: false,
+            served_file: None,
             keep_running: false,
             end_remote: false,
             remote_shown: None,
@@ -686,16 +690,19 @@ impl SessionView {
     }
 
     /// A local tab for the session `id` already running in this machine's
-    /// server, in `cwd`: it follows that agent when first shown.
+    /// server, in `cwd`: it follows that agent when first shown, showing
+    /// its conversation `file` (as the server listed it) meanwhile.
     pub fn new_served(
         cwd: PathBuf,
         id: String,
+        file: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.served = Some(id);
         this.attach_served = true;
+        this.served_file = file;
         this
     }
 

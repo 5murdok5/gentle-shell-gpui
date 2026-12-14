@@ -514,7 +514,10 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         let launched = resume.clone();
-        match &resume {
+        // A session of this machine's server shows its file while it wakes,
+        // though it is not resumed from it (it already runs there).
+        let served_file = self.served_file.take();
+        match resume.as_ref().or(served_file.as_ref()) {
             Some(path) => self.preload_session(path.clone(), cx),
             None => {
                 self.backend.preload = Preload::Off;
@@ -1910,6 +1913,56 @@ mod tests {
         };
         assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
         assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab opened on a session of this machine's server shows the
+    /// conversation file the server listed for it at once, before its
+    /// (sleeping) agent answers the attach.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_served_tab_shows_its_listed_file_while_its_agent_wakes(cx: &mut gpui::TestAppContext) {
+        use std::io::BufRead as _;
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_served_tab_shows_its_listed_file_while_its_agent_wakes",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("served-file");
+        let file = dir.join("asleep.jsonl");
+        let lines = [
+            serde_json::json!({"type": "session", "version": 3, "id": "asleep", "cwd": "/w",
+                   "timestamp": "2026-01-01T00:00:00.000Z"}),
+            serde_json::json!({"type": "message", "id": "a", "parentId": null,
+                   "message": {"role": "user", "content": "from the file"}}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&file, text).unwrap();
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        // A server that takes the attach and never answers it.
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            "this machine".into(),
+        )
+        .unwrap();
+        std::thread::spawn(move || for _ in std::io::BufReader::new(theirs).lines() {});
+        cx.update(|_, cx| crate::features::remote::serve_this_machine(connection, Vec::new(), cx));
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.follow_served(Some("asleep".into()));
+            view.served_file = Some(file.clone());
+            view.start(window, cx);
+        });
+        let shown = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+        });
+        assert!(shown, "the listed file was not shown");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
