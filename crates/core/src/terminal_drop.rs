@@ -4,12 +4,12 @@
 
 use std::path::Path;
 
-use crate::paths::{ShellKind, encode_control_characters, shell_path};
+use crate::paths::{ShellKind, ansi_c_quoted, shell_path};
 
 /// The text typed at the prompt for `paths`, or `None` when there are none.
-/// A POSIX shell reads backslash escaping (control characters as `$'…'`);
-/// PowerShell and cmd read what [`shell_path`] quotes, control characters
-/// encoded first.
+/// A POSIX shell reads backslash escaping (control characters through
+/// [`ansi_c_quoted`], as a pasted path is); PowerShell and cmd read what
+/// [`shell_path`] types for them.
 pub fn dropped_paths<P: AsRef<Path>>(paths: &[P], shell: ShellKind) -> Option<String> {
     if paths.is_empty() {
         return None;
@@ -19,9 +19,7 @@ pub fn dropped_paths<P: AsRef<Path>>(paths: &[P], shell: ShellKind) -> Option<St
         let path = path.as_ref().to_string_lossy();
         match shell {
             ShellKind::Posix => escape_posix(&path, &mut typed),
-            ShellKind::PowerShell | ShellKind::Cmd => {
-                typed.push_str(&shell_path(&encode_control_characters(&path), shell))
-            }
+            ShellKind::PowerShell | ShellKind::Cmd => typed.push_str(&shell_path(&path, shell)),
         }
         typed.push(' ');
     }
@@ -34,7 +32,7 @@ const POSIX_SPECIAL: &str = " \t\\'\"`$&|;<>()[]{}*?!#~^";
 
 fn escape_posix(path: &str, out: &mut String) {
     if path.chars().any(char::is_control) {
-        return quote_ansi_c(path, out);
+        return out.push_str(&ansi_c_quoted(path));
     }
     for ch in path.chars() {
         if POSIX_SPECIAL.contains(ch) {
@@ -42,28 +40,6 @@ fn escape_posix(path: &str, out: &mut String) {
         }
         out.push(ch);
     }
-}
-
-/// A name with control characters (a line end, ESC) as `$'...'`, which
-/// zsh, bash and ksh read back as the same bytes: a raw line end would
-/// reach the shell as Return and run the rest of the name as a command.
-fn quote_ansi_c(path: &str, out: &mut String) {
-    out.push_str("$'");
-    for ch in path.chars() {
-        match ch {
-            '\\' => out.push_str(r"\\"),
-            '\'' => out.push_str(r"\'"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            '\t' => out.push_str(r"\t"),
-            ch if (ch as u32) < 0x80 && ch.is_control() => {
-                out.push_str(&format!(r"\x{:02x}", ch as u32))
-            }
-            ch if ch.is_control() => out.push_str(&format!(r"\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('\'');
 }
 
 #[cfg(test)]
@@ -160,6 +136,26 @@ mod tests {
         );
         let typed = dropped_paths(&["/x\n\x1b\x7f\u{85}"], Posix).unwrap();
         assert!(!typed.chars().any(char::is_control), "{typed:?}");
+    }
+
+    /// PowerShell reads U+2018, U+2019, U+201A and U+201B as single quotes
+    /// too: each inside a dropped name is doubled, so none closes the word.
+    #[test]
+    fn powershell_doubles_its_other_single_quotes() {
+        assert_eq!(
+            dropped_paths(&["C:\\tmp\\a\u{2019};whoami;\u{2018}b.txt"], PowerShell).as_deref(),
+            Some("'C:\\tmp\\a\u{2019}\u{2019};whoami;\u{2018}\u{2018}b.txt' ")
+        );
+    }
+
+    /// Every control character reads back as the same character: a short
+    /// escape where the shell has one, else \x and two hex digits.
+    #[test]
+    fn a_posix_name_with_control_characters_is_ansi_c_quoted() {
+        assert_eq!(
+            dropped_paths(&["/tmp/a\u{85}b\nc\td\x1be\x7f.png"], Posix).as_deref(),
+            Some(r"$'/tmp/a\x85b\nc\td\x1be\x7f.png' ")
+        );
     }
 
     #[test]

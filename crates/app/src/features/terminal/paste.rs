@@ -252,15 +252,11 @@ fn sweep_stale_temp_images_in(
 /// The paths of the images a paste saved, typed as one word each and
 /// separated by single spaces: quoted as the shell that reads them needs,
 /// like a dropped file's path, since the temp folder may have a space. A
-/// control character in a path is encoded first, so none reaches the shell
-/// as a key.
+/// control character in a path is typed so none reaches the shell as a key.
 pub(super) fn pasted_paths_text(paths: &[String], shell: ShellKind) -> String {
     paths
         .iter()
-        .map(|path| {
-            let encoded = gentle_core::paths::encode_control_characters(path);
-            gentle_core::paths::shell_path(&encoded, shell).into_owned()
-        })
+        .map(|path| gentle_core::paths::shell_path(path, shell))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -499,16 +495,43 @@ mod tests {
     fn a_control_character_in_a_pasted_path_is_encoded() {
         let dirty = ["/tmp/a\nb\tc\x1bd\x7f.png".to_string()];
         let encoded = "/tmp/a\\x0ab\\x09c\\x1bd\\x7f.png";
-        // `\` is plain to PowerShell and cmd, so there the path needs no quotes.
+        // To a POSIX shell the name reads back as it was; `\` is plain to
+        // PowerShell and cmd, so there the path needs no quotes.
         assert_eq!(
             pasted_paths_text(&dirty, ShellKind::Posix),
-            format!("'{encoded}'")
+            r"$'/tmp/a\nb\tc\x1bd\x7f.png'"
         );
         for shell in [ShellKind::PowerShell, ShellKind::Cmd] {
             let typed = pasted_paths_text(&dirty, shell);
             assert_eq!(typed, encoded, "{shell:?}");
             assert!(!typed.chars().any(char::is_control), "{typed:?}");
         }
+    }
+
+    /// PowerShell reads U+2018, U+2019, U+201A and U+201B as single quotes
+    /// too: each inside a pasted path is doubled, as in a dropped one.
+    #[test]
+    fn powershell_doubles_its_other_single_quotes() {
+        let path = ["C:\\tmp\\a\u{2019};whoami;\u{2018}b.png".to_string()];
+        assert_eq!(
+            pasted_paths_text(&path, ShellKind::PowerShell),
+            "'C:\\tmp\\a\u{2019}\u{2019};whoami;\u{2018}\u{2018}b.png'"
+        );
+    }
+
+    /// A control character in a path pasted into a POSIX shell is typed
+    /// as the ANSI-C quoting of a dropped path, which bash, zsh and ksh
+    /// read back as the same name.
+    #[test]
+    fn a_control_character_in_a_posix_pasted_path_is_ansi_c_quoted() {
+        let paths = [
+            "/tmp/a\u{85}b\nc\td\x1be\x7f.png".to_string(),
+            "/tmp/plain.png".to_string(),
+        ];
+        assert_eq!(
+            pasted_paths_text(&paths, ShellKind::Posix),
+            r"$'/tmp/a\x85b\nc\td\x1be\x7f.png' /tmp/plain.png"
+        );
     }
 
     /// The PNGs a paste wrote go away with the pane that wrote them, and

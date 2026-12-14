@@ -97,7 +97,7 @@ impl ImageStore {
     pub(super) fn update(&mut self, queues: UpdateQueues) -> Vec<RawImage> {
         let mut raw = Vec::new();
         for key in queues.remove_queue {
-            self.remove(key);
+            self.forget(key);
         }
         for (image_id, data) in queues.pending_images {
             raw.extend(self.enqueue(u64::from(image_id), data.width, data.height, data.pixels));
@@ -165,6 +165,13 @@ impl ImageStore {
             };
             self.remove(oldest);
         }
+    }
+
+    /// The image of `key` goes for good, decoded or not: a conversion of
+    /// its pixels still in flight is passed over when it lands.
+    fn forget(&mut self, key: u64) {
+        self.conversions.remove(&key);
+        self.remove(key);
     }
 
     /// The image of `key` goes, its texture to be freed at the next repaint.
@@ -561,6 +568,69 @@ mod tests {
             images.dropped[0].as_bytes(0).unwrap()[0],
             10,
             "the image that arrived first is the one that went"
+        );
+    }
+
+    /// A key the engine removes while its pixels were converting is gone
+    /// for good: the conversion, back later, doesn't bring the image back.
+    #[test]
+    fn a_key_removed_by_the_engine_stays_removed_when_its_conversion_lands() {
+        let mut images = ImageStore::default();
+        let raw = images.enqueue(7, 2, 2, vec![0; 16]);
+        images.update(UpdateQueues {
+            pending: Vec::new(),
+            pending_images: Vec::new(),
+            remove_queue: vec![7],
+        });
+        assert!(images.images.is_empty());
+        converted(&mut images, raw);
+        assert!(
+            images.images.is_empty(),
+            "the removed image came back with its conversion"
+        );
+        assert!(images.dropped.is_empty(), "nothing was kept to free");
+    }
+
+    /// The same for a replacement the pane can't show: it settles the
+    /// conversion of the pixels it replaces, which lands after it.
+    #[test]
+    fn a_rejected_replacement_settles_the_conversion_it_replaces() {
+        let mut images = ImageStore::default();
+        let raw = images.enqueue(7, 2, 2, vec![0; 16]);
+        assert!(
+            images
+                .enqueue(7, MAX_IMAGE_SIDE + 1, 1, Vec::new())
+                .is_none()
+        );
+        converted(&mut images, raw);
+        assert!(
+            images.images.is_empty(),
+            "the pixels the rejected upload replaced came back"
+        );
+        assert!(images.dropped.is_empty(), "nothing was kept to free");
+    }
+
+    /// The budget evicting a key's old image is no removal: a replacement
+    /// of that key, still converting, lands as it would have.
+    #[test]
+    fn a_budget_eviction_keeps_the_conversion_of_the_key() {
+        // Room for one 2 x 2 image, 16 bytes.
+        let mut images = ImageStore {
+            budget: 16,
+            ..ImageStore::default()
+        };
+        let raw = images.enqueue(1, 2, 2, vec![10; 16]);
+        converted(&mut images, raw);
+        let replacement = images.enqueue(1, 2, 2, vec![20; 16]);
+        let raw = images.enqueue(2, 2, 2, vec![30; 16]);
+        converted(&mut images, raw);
+        assert!(!images.images.contains_key(&1), "the oldest went");
+        assert_eq!(images.dropped.len(), 1);
+        converted(&mut images, replacement);
+        assert_eq!(
+            images.images[&1].image.as_bytes(0),
+            Some(&[20u8; 16][..]),
+            "the replacement of the evicted key lands"
         );
     }
 

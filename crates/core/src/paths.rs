@@ -11,10 +11,11 @@ use std::borrow::Cow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
     /// sh, bash, zsh: `'…'` keeps everything literal, each `'` inside
-    /// closed, escaped and reopened (`'\''`).
+    /// closed, escaped and reopened (`'\''`); a control character, as
+    /// ANSI-C `$'…'` ([`ansi_c_quoted`]).
     Posix,
-    /// `'…'` keeps everything literal, `$VAR` included; each `'` inside
-    /// is doubled.
+    /// `'…'` keeps everything literal, `$VAR` included; each `'` inside,
+    /// U+2018 to U+201B included, is doubled.
     PowerShell,
     /// Only `"…"`, each `"` inside doubled. It still expands `%VAR%`.
     Cmd,
@@ -35,13 +36,30 @@ impl ShellKind {
 }
 
 /// `path` as it is typed at a shell's prompt for the shell to read it as
-/// one word: as it is while it holds nothing a shell reads (letters,
-/// digits and `/ . _ - + :`, plus `, @` for a POSIX shell and `\` for
-/// PowerShell and cmd), else quoted as [`ShellKind`] says.
+/// the same file name, as one word: as it is while it holds nothing a
+/// shell reads (letters, digits and `/ . _ - + :`, plus `, @` for a POSIX
+/// shell and `\` for PowerShell and cmd), else quoted as [`ShellKind`]
+/// says. A control character reads back as itself: ANSI-C quoted for a
+/// POSIX shell, as `\xHH` for PowerShell and cmd, which have no form that
+/// decodes.
 pub fn shell_path(path: &str, shell: ShellKind) -> Cow<'_, str> {
+    if path.chars().any(char::is_control) {
+        if shell == ShellKind::Posix {
+            return ansi_c_quoted(path).into();
+        }
+        // What it reads as is the shell's to say; none reaches it as a key.
+        return shell_path(&encode_control_characters(path), shell)
+            .into_owned()
+            .into();
+    }
     if path.chars().all(|c| plain(c, shell)) {
         return path.into();
     }
+    quoted(path, shell)
+}
+
+/// `path` between the quotes [`ShellKind`] reads literally.
+fn quoted(path: &str, shell: ShellKind) -> Cow<'_, str> {
     let quote = match shell {
         ShellKind::Posix | ShellKind::PowerShell => '\'',
         ShellKind::Cmd => '"',
@@ -51,7 +69,10 @@ pub fn shell_path(path: &str, shell: ShellKind) -> Cow<'_, str> {
     for c in path.chars() {
         match (shell, c) {
             (ShellKind::Posix, '\'') => word.push_str("'\\''"),
-            (ShellKind::PowerShell, '\'') => word.push_str("''"),
+            (ShellKind::PowerShell, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') => {
+                word.push(c);
+                word.push(c);
+            }
             (ShellKind::Cmd, '"') => word.push_str("\"\""),
             _ => word.push(c),
         }
@@ -71,13 +92,11 @@ fn plain(c: char, shell: ShellKind) -> bool {
 }
 
 /// `path` with each control character (C0, DEL, C1) written as `\x` and two
-/// hex digits, for a path pasted into a shell: a raw line end would reach
-/// the shell as Return and run the rest of the name as a command. Applied
-/// before [`shell_path`], whose quotes then keep the text literal.
-pub fn encode_control_characters(path: &str) -> Cow<'_, str> {
-    if !path.chars().any(char::is_control) {
-        return path.into();
-    }
+/// hex digits, for a path typed into PowerShell or cmd: a raw line end
+/// would reach the shell as Return and run the rest of the name as a
+/// command. Neither shell has a quoting form that decodes it, so the name
+/// typed is not the name read.
+fn encode_control_characters(path: &str) -> Cow<'_, str> {
     let mut encoded = String::with_capacity(path.len());
     for c in path.chars() {
         if c.is_control() {
@@ -87,6 +106,29 @@ pub fn encode_control_characters(path: &str) -> Cow<'_, str> {
         }
     }
     encoded.into()
+}
+
+/// `path` as the ANSI-C word `$'…'`, which bash, zsh and ksh read back as
+/// the same name, control characters included: each as its short escape
+/// where it has one (line end, Return, tab), a backslash and a quote
+/// escaped, any other as `\xHH`. A raw line end would otherwise reach the
+/// shell as Return and run the rest of the name as a command.
+pub fn ansi_c_quoted(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len() + 3);
+    quoted.push_str("$'");
+    for ch in path.chars() {
+        match ch {
+            '\\' => quoted.push_str(r"\\"),
+            '\'' => quoted.push_str(r"\'"),
+            '\n' => quoted.push_str(r"\n"),
+            '\r' => quoted.push_str(r"\r"),
+            '\t' => quoted.push_str(r"\t"),
+            ch if ch.is_control() => quoted.push_str(&format!(r"\x{:02x}", ch as u32)),
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// `path` is `folder` or lies inside it, whole names only (`C:\installer` is
@@ -206,8 +248,9 @@ mod tests {
         assert_eq!(shell_path("/tmp/it\"s.md", Cmd), r#""/tmp/it""s.md""#);
     }
 
-    /// A control character in a pasted path is written as `\x` and two hex
-    /// digits, so none reaches the shell as a key (Return, Tab, ESC).
+    /// A control character in a path for PowerShell or cmd is written as
+    /// `\x` and two hex digits, so none reaches the shell as a key (Return,
+    /// Tab, ESC).
     #[test]
     fn control_characters_are_encoded() {
         assert_eq!(
@@ -241,6 +284,46 @@ mod tests {
             r"C:\Program Files\PowerShell\7\pwsh.exe",
         ] {
             assert_eq!(ShellKind::windows_program(program), PowerShell, "{program}");
+        }
+    }
+
+    /// PowerShell reads U+2018, U+2019, U+201A and U+201B as single quotes
+    /// too, so each inside a name is doubled as ' is: else one closes the
+    /// word and what follows it runs as a command.
+    #[test]
+    fn powershell_doubles_its_other_single_quotes() {
+        assert_eq!(
+            shell_path("C:\\tmp\\a\u{2019};whoami;\u{2018}b.txt", PowerShell),
+            "'C:\\tmp\\a\u{2019}\u{2019};whoami;\u{2018}\u{2018}b.txt'"
+        );
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let path = format!("C:\\tmp\\a{quote};whoami;b.txt");
+            assert_eq!(
+                shell_path(&path, PowerShell),
+                format!("'C:\\tmp\\a{quote}{quote};whoami;b.txt'"),
+                "U+{:04X}",
+                quote as u32
+            );
+            // To bash and zsh they are plain letters.
+            assert_eq!(shell_path(&path, Posix), format!("'{path}'"));
+        }
+    }
+
+    /// A control character in a name typed at a POSIX shell is ANSI-C
+    /// quoted, which bash, zsh and ksh read back as the same name: a bare
+    /// \x85 in single quotes would be read as those four characters.
+    #[test]
+    fn a_posix_path_with_control_characters_is_ansi_c_quoted() {
+        assert_eq!(
+            shell_path("/tmp/a\u{85}b\nc\td\x1be\x7f.png", Posix),
+            r"$'/tmp/a\x85b\nc\td\x1be\x7f.png'"
+        );
+        for shell in [PowerShell, Cmd] {
+            assert_eq!(
+                shell_path("/tmp/a\u{85}b.png", shell),
+                r"/tmp/a\x85b.png",
+                "{shell:?}"
+            );
         }
     }
 

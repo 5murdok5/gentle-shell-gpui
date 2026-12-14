@@ -1313,9 +1313,14 @@ impl TerminalView {
                 image: image.image,
             });
         }
-        // The pictures that go keep their PNG, which the shell may still open.
+        // The pictures that go keep their PNG, which the shell may still open;
+        // their textures are freed at the next repaint, as the engine's
+        // dropped images are.
         let over = pasted.len().saturating_sub(MAX_PASTED_IMAGES);
-        pasted.drain(..over);
+        self.images
+            .borrow_mut()
+            .dropped
+            .extend(pasted.drain(..over).map(|image| image.image.image));
         drop(pasted);
         if !typed_paths.is_empty() {
             self.paste_text(&pasted_paths_text(&typed_paths, self.shell_kind), cx);
@@ -1454,8 +1459,8 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer.set(Some(event.position));
         if !self.selecting {
-            self.pointer.set(Some(event.position));
             // A pasted path under the pointer shows its picture.
             let hovered = hovered_path(&self.path_bounds.borrow(), event.position);
             if hovered != *self.hovered.borrow() {
@@ -1483,12 +1488,15 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// The pointer left the pane: no pasted path is hovered any more.
+    /// The pointer left the pane: where it was is forgotten, whether or not
+    /// a pasted path was hovered, and none is hovered any more.
     fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
-        if !*hovered && self.hovered.borrow().is_some() {
+        if !*hovered {
             self.pointer.set(None);
-            *self.hovered.borrow_mut() = None;
-            cx.notify();
+            if self.hovered.borrow().is_some() {
+                *self.hovered.borrow_mut() = None;
+                cx.notify();
+            }
         }
     }
 
@@ -3119,6 +3127,259 @@ mod tests {
     /// An image the engine decoded is converted off the UI thread: the
     /// store takes it only once the background task ran, never while the
     /// pane handled the engine's update.
+    /// A pane over cat, which writes each key back and shows no prompt,
+    /// so a line is where the test put it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn cat_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        gpui_kit::Subscription,
+    ) {
+        told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(
+                std::env::temp_dir(),
+                || {
+                    (
+                        "/bin/sh".to_string(),
+                        vec!["-c".to_string(), "exec cat".to_string()],
+                    )
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    /// Runs frames until ready says so, for up to five seconds; whether it
+    /// got there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_until(
+        cx: &mut gpui::VisualTestContext,
+        ready: impl Fn(&gpui::VisualTestContext) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready(cx) && std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        ready(cx)
+    }
+
+    /// A picture a pane lets go of over its bound has its texture freed as
+    /// the engine's dropped images are: it is on the list the next repaint
+    /// frees, and not among the kept ones; every PNG stays for the shell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_picture_over_the_bound_has_its_texture_freed(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, _, _subscription) = cat_view(cx);
+        cx.run_until_parked();
+        let bound = super::paste::MAX_PASTED_IMAGES;
+        let mut textures = Vec::new();
+        for n in 0..bound + 5 {
+            let saved = saved_image(&format!("/tmp/gentle-shell-image-{n}.png"));
+            textures.push(saved.saved[0].image.image.clone());
+            let freed = cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.images_saved(saved, window, cx);
+                    // Read before any frame is built, as the next repaint does.
+                    view.images.borrow().dropped.clone()
+                })
+            });
+            let gone = n >= bound;
+            assert_eq!(
+                freed.len(),
+                usize::from(gone),
+                "picture {n}: only it goes, and only once the bound is past"
+            );
+            if gone {
+                assert!(
+                    freed
+                        .iter()
+                        .any(|image| std::sync::Arc::ptr_eq(image, &textures[n - bound])),
+                    "picture {}: the oldest picture's texture is the one to free",
+                    n - bound
+                );
+            }
+        }
+        let (kept, pngs) = view.read_with(&cx, |view, _| {
+            let kept: Vec<_> = view
+                .pasted
+                .borrow()
+                .iter()
+                .map(|image| image.image.image.clone())
+                .collect();
+            (kept, view.temp_images.0.len())
+        });
+        assert_eq!(pngs, bound + 5, "every PNG stays for the shell");
+        assert_eq!(kept, textures[5..], "only the newest pictures are kept");
+    }
+
+    /// Where the frames paint the path of the pasted image image, once it
+    /// is there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_for_path(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+        image: usize,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        cx.run_until_parked();
+        let shown = wait_until(cx, |cx| path_of(view, cx, image).is_some());
+        assert!(shown, "the path of image {image} never reached the pane");
+        path_of(view, cx, image).unwrap()
+    }
+
+    /// Where the frames paint the path of the pasted image image, if they
+    /// do.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn path_of(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui::VisualTestContext,
+        image: usize,
+    ) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        view.read_with(cx, |view, _| {
+            view.path_bounds
+                .borrow()
+                .iter()
+                .find(|(_, of)| *of == image)
+                .map(|(bounds, _)| *bounds)
+        })
+    }
+
+    /// Whether a pasted path is under the pointer.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn hovered(view: &gpui_kit::Entity<super::TerminalView>, cx: &gpui::VisualTestContext) -> bool {
+        view.read_with(cx, |view, _| view.hovered.borrow().is_some())
+    }
+
+    /// Types `bytes` at the shell and lets the frames that follow settle.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn type_in(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+        bytes: &[u8],
+    ) {
+        cx.update(|_, cx| view.update(cx, |view, cx| view.shell_key(bytes, cx)));
+        cx.run_until_parked();
+    }
+
+    /// The pointer's place follows a selection drag: dragged from a path to
+    /// an empty place, a path that appears later is looked for where the
+    /// drag ended, not where it began.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_pointer_follows_a_selection_drag(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, _, _subscription) = cat_view(cx);
+        cx.run_until_parked();
+        let first = "/tmp/gentle-shell-image-1.png";
+        let second = "/tmp/gentle-shell-image-2.png";
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.pasted
+                    .borrow_mut()
+                    .extend([pasted(first), pasted(second)]);
+            })
+        });
+        // The first path on the last row, with room to its right.
+        let lines = view.read_with(&cx, |view, _| view.term.lock().screen_lines());
+        type_in(&view, &mut cx, &vec![10u8; lines + 2]);
+        type_in(&view, &mut cx, first.as_bytes());
+        let first_path = wait_for_path(&view, &mut cx, 0);
+        let (columns, cell) = view.read_with(&cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            (geometry.columns, geometry.cell)
+        });
+        assert!(
+            columns > 80,
+            "room for both paths on one row: {columns} columns"
+        );
+        let from = first_path.center();
+        // The middle of the gap the second path is typed after.
+        let to = gpui_kit::point(
+            first_path.origin.x
+                + first_path.size.width
+                + cell.width * (first.len() as f32 + 2.) / 2.,
+            from.y,
+        );
+        cx.simulate_mouse_move(from, None, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(hovered(&view, &cx), "the pointer rests on the path");
+        cx.simulate_mouse_down(
+            from,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            to,
+            Some(gpui_kit::MouseButton::Left),
+            gpui_kit::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        // The second path is typed after the first, on the same row: the
+        // paths moved, and none is where the drag ended.
+        let spaces = vec![b' '; first.len() + 2];
+        type_in(
+            &view,
+            &mut cx,
+            &[spaces.as_slice(), second.as_bytes()].concat(),
+        );
+        let second_path = wait_for_path(&view, &mut cx, 1);
+        assert!(
+            second_path.origin.x > to.x,
+            "the second path starts right of where the drag ended: {second_path:?} vs {to:?}"
+        );
+        assert!(
+            !hovered(&view, &cx),
+            "the drag ended over an empty place: no path is under the pointer"
+        );
+    }
+
+    /// The pointer leaving the pane forgets where it was, whether or not a
+    /// path was hovered: one that moves under that place later shows no
+    /// preview.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_pointer_that_left_with_nothing_hovered_is_forgotten(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, _, _subscription) = cat_view(cx);
+        cx.run_until_parked();
+        let path = "/tmp/gentle-shell-image-1.png";
+        let saved = |path: &str| saved_image(path);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.images_saved(saved(path), window, cx))
+        });
+        // The path scrolls off the top: the pointer rests on the last
+        // row, where nothing is.
+        let first = wait_for_path(&view, &mut cx, 0);
+        let lines = view.read_with(&cx, |view, _| view.term.lock().screen_lines());
+        type_in(&view, &mut cx, &vec![10u8; lines + 2]);
+        assert!(wait_until(&mut cx, |cx| path_of(&view, cx, 0).is_none()));
+        let last_row = gpui_kit::point(
+            first.origin.x + px(1.),
+            first.origin.y + first.size.height * (lines as f32 - 0.5),
+        );
+        cx.simulate_mouse_move(last_row, None, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!hovered(&view, &cx), "nothing is under the pointer");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.on_hover(&false, window, cx)));
+        cx.run_until_parked();
+        // Pasted again, the path is typed on that last row.
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.images_saved(saved(path), window, cx))
+        });
+        assert!(
+            wait_for_path(&view, &mut cx, 0).contains(&last_row),
+            "the path never reached the row the pointer had rested on"
+        );
+        assert!(
+            !hovered(&view, &cx),
+            "the pointer left the pane: its old place shows no preview"
+        );
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn an_image_the_engine_decoded_is_converted_off_the_ui_thread(cx: &mut gpui::TestAppContext) {

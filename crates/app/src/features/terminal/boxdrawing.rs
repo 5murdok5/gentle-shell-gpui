@@ -845,8 +845,10 @@ mod tests {
     }
 
     /// In a cell of odd size, as a font's cells often are, the parts of a
-    /// block meet on one pixel: none is left out between two halves, and a
-    /// part that reaches the cell's edge reaches its last pixel.
+    /// block meet, on one pixel at most: none is left out between two
+    /// halves (in a 9 px cell the left half ends at 5 and the right one
+    /// starts at 4), and a part that reaches the cell's edge reaches its
+    /// last pixel.
     #[test]
     fn block_elements_meet_in_a_cell_of_odd_size() {
         let near = |a: f32, b: f32| (a - b).abs() < 0.001;
@@ -862,28 +864,33 @@ mod tests {
                     .filter(|block| block.width > 0.)
                     .map(|block| (*block, bounds(*block, cell)))
                     .collect();
-                for ((a, a_px), (b, b_px)) in pixels.iter().zip(pixels.iter()) {
-                    if near(a.x + a.width, b.x) {
-                        assert!(
-                            near(
-                                f32::from(a_px.origin.x + a_px.size.width),
-                                f32::from(b_px.origin.x)
-                            ),
-                            "{c} in {width} x {height}: {:?} and {:?}",
-                            a_px,
-                            b_px
-                        );
-                    }
-                    if near(a.y + a.height, b.y) {
-                        assert!(
-                            near(
-                                f32::from(a_px.origin.y + a_px.size.height),
-                                f32::from(b_px.origin.y)
-                            ),
-                            "{c} in {width} x {height}: {:?} and {:?}",
-                            a_px,
-                            b_px
-                        );
+                // Every part against every other: a part that ends where
+                // another begins meets it, with no pixel left out between
+                // them and at most the one they share.
+                let meets = |end: Pixels, start: Pixels| {
+                    (-1.001..=0.001).contains(&(f32::from(start) - f32::from(end)))
+                };
+                for (a, a_px) in &pixels {
+                    for (b, b_px) in &pixels {
+                        if (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height) {
+                            continue;
+                        }
+                        if near(a.x + a.width, b.x) {
+                            assert!(
+                                meets(a_px.origin.x + a_px.size.width, b_px.origin.x),
+                                "{c} in {width} x {height}: {:?} and {:?} don't meet",
+                                a_px,
+                                b_px
+                            );
+                        }
+                        if near(a.y + a.height, b.y) {
+                            assert!(
+                                meets(a_px.origin.y + a_px.size.height, b_px.origin.y),
+                                "{c} in {width} x {height}: {:?} and {:?} don't meet",
+                                a_px,
+                                b_px
+                            );
+                        }
                     }
                 }
                 for (block, px) in pixels {
