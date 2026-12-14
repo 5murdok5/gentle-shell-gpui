@@ -97,6 +97,7 @@ impl Workspace {
         cx.set_global(Asking(true));
         window.open_alert_dialog(cx, move |alert, _, cx| {
             alert
+                .bg(ui::popover_bg())
                 .title(language::text(cx, "workspace.quit.title"))
                 .description(description.clone())
                 .ok_text(language::text(cx, ok))

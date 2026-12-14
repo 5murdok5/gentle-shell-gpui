@@ -251,9 +251,25 @@ fn detach(process: &mut std::process::Command) {
 #[cfg(windows)]
 fn detach(process: &mut std::process::Command) {
     use std::os::windows::process::CommandExt as _;
+    use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     process.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    // Windows hands every inheritable handle to the new process, even with
+    // its stdio set to null: without this, the app would keep a copy of the
+    // pipes the agent's tool reads this answer from, and the tool (and its
+    // Stop) would wait until that app exits. Unix closes them on exec.
+    for std in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain Win32 calls on this process's own standard handles.
+        unsafe {
+            if let Ok(handle) = GetStdHandle(std) {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            }
+        }
+    }
 }
 
 fn kill(pid: u32) {

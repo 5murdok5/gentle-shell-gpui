@@ -135,6 +135,7 @@ session/
 ├── agents_dock.rs  # the docked Agents panel's body: helper list, one helper's activity (`features/agents_dock` draws the frame and follows the shown tab's agent)
 ├── builtins.rs     # command classification and capture of extension output (pure)
 ├── attachments.rs  # image validation, payload and decode cache; reading a dropped or picked path (the pure rules live in `core`'s `attachments`)
+├── voice.rs        # dictation actions: toggle, install confirmation, Esc cancel; the slice lives in `state/desktop/voice.rs` over `core`'s `voice` machine
 └── view.rs, view/  # render (see below)
 ```
 
@@ -158,10 +159,13 @@ session/
     ├── effort.rs             # effort control (thinking level) and its slider
     ├── permissions.rs        # permission mode chip and picker
     ├── dialogs.rs            # extension dialogs and their keyboard handling
+    ├── voice.rs              # dictation mic toggle and install confirmation card
     └── todo_island.rs        # todo island over the conversation
 ```
 
 `transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
+
+Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
 
 The agent tab is one drop target for both a drag from Finder and one from the file tree (`files::FileDrag`): `view.rs` follows the drag (`follow_file_drag`, since GPUI has no drag-leave hook) and veils the tab (`render_drop_veil`) while it lasts, and both payloads go through `submit.rs`'s `attach_paths`, so the rules for folders, duplicates and warnings stay in one place.
 
