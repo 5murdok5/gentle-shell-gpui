@@ -964,7 +964,8 @@ function toolRow(item, expanded, reveal, fetchImage) {
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
-// One sent by reference is fetched with `fetchImage` and kept on the image.
+// One sent by reference is fetched with `fetchImage` once (every draw waits
+// on the same fetch) and kept on the image.
 function imageStrip(images, fetchImage) {
   if (!images?.length) return null;
   return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
@@ -973,11 +974,10 @@ function imageStrip(images, fetchImage) {
     const show = () => thumb.setAttribute('src', `data:${img.mimeType};base64,${img.data}`);
     if (img.data) show();
     else if (img.ref && fetchImage) {
-      fetchImage(img.ref).then((got) => {
-        if (typeof got?.data !== 'string') return;
-        img.data = got.data;
-        show();
+      img.fetching ??= fetchImage(img.ref).then((got) => {
+        if (typeof got?.data === 'string') img.data = got.data;
       }, () => {});
+      img.fetching.then(() => { if (img.data) show(); });
     }
     return h('li', {}, h('button', {
       class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,

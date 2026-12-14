@@ -298,6 +298,29 @@ test('message and tool images show as thumbnails; a tap opens one full size', (t
   assert.equal(byTag(renderItem({ kind: 'user', text: 'plain' }), 'IMG').length, 0);
 });
 
+test('an image sent by reference is fetched once, however often it is drawn', async (t) => {
+  withDom(t);
+  const asked = [];
+  let answer;
+  const fetchImage = (ref) => {
+    asked.push(ref);
+    return new Promise((resolve) => { answer = resolve; });
+  };
+  const item = { kind: 'user', text: 'look', images: [{ mimeType: 'image/png', ref: 'ab12-300000' }] };
+  const first = renderItem(item, new Set(), { fetchImage });
+  const again = renderItem(item, new Set(), { fetchImage });
+  assert.deepEqual(asked, ['ab12-300000'], 'a second draw waits for the same fetch');
+  assert.equal(byTag(again, 'IMG')[0].getAttribute('src'), null);
+
+  answer({ mimeType: 'image/png', data: 'iVBORw0KGgo=' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  for (const row of [first, again]) {
+    assert.equal(byTag(row, 'IMG')[0].getAttribute('src'), 'data:image/png;base64,iVBORw0KGgo=');
+  }
+  renderItem(item, new Set(), { fetchImage });
+  assert.deepEqual(asked, ['ab12-300000'], 'kept once fetched');
+});
+
 // The phone's own words, as the app hands them to a surface (`ctx.ui`).
 const words = (language) => {
   const catalog = JSON.parse(readFileSync(new URL(`../../../core/locales/${language}.json`, import.meta.url), 'utf8'));
