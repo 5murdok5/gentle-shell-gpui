@@ -840,6 +840,7 @@ impl SessionView {
             messages,
             history,
             todo,
+            seeded: self.prompt_history.clone(),
         });
         self.backend.startup.file_shown();
         cx.notify();

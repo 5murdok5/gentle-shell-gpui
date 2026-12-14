@@ -22,7 +22,7 @@ use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::voice::Applied as VoiceApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, Link, ModelInfo, Preload, Provisional};
+use super::state::{BackendStatus, Link, ModelInfo, Preload, Preloaded, Provisional};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -1119,7 +1119,7 @@ impl SessionView {
             // back to before the file seeded it, for the snapshot's to seed.
             if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
             {
-                self.prompt_history = file.history;
+                self.unseed_history(file);
             }
             self.reset_conversation();
         }
@@ -1148,14 +1148,22 @@ impl SessionView {
         match shown {
             Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
             Preload::Shown(file) => {
-                self.prompt_history = file.history;
-                self.todo.load(file.todo);
+                self.todo.load(file.todo.clone());
+                self.unseed_history(file);
                 if messages.is_empty() {
                     self.transcript.load_messages(&[]);
                 }
                 self.apply_messages(messages);
             }
             Preload::Off | Preload::Reading => self.apply_messages(messages),
+        }
+    }
+
+    /// The prompt history back to before `file` seeded it, unless a prompt
+    /// was recorded since: that one stays.
+    fn unseed_history(&mut self, file: Preloaded) {
+        if self.prompt_history.same_prompts(&file.seeded) {
+            self.prompt_history = file.history;
         }
     }
 

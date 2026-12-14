@@ -6774,6 +6774,25 @@ fn a_snapshot_other_than_the_session_file_brings_its_own_prompt_history(cx: &mut
     });
 }
 
+/// A prompt sent while the snapshot was on its way stays in the history,
+/// though the snapshot is another conversation than the file's.
+#[gpui::test]
+fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        view.prompt_history.record("/settings");
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("/settings"));
+    });
+}
+
 /// The backend's conversation wins: a file read that lands after its
 /// `get_messages` answer, or after the tab moved to another conversation,
 /// shows nothing.
