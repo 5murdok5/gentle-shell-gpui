@@ -516,6 +516,8 @@ Beside the permission chip, with a Gentle Shell newer than 4.8.0: "Review on / o
 
 To keep reviews enabled without a prompt on each run, use `/gentle:review-session-permission` with a compatible Shell. Choose **Always allow (this session and repository)** before the first review or in the review prompt. The picker and session action follow the interface language, even while open. This applies to the current session and Git clone, including its worktrees. Choose **Ask every time** to restore prompts. Super YOLO does not change this setting.
 
+![RDD session permission choices in Spanish](images/rdd-session-permission.png)
+
 ---
 
 ### Where agents run — WSL2, a Linux VM or a container
