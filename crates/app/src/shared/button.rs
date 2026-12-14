@@ -14,11 +14,15 @@
 //! builder names (`icon`, `label`, `tooltip`, `disabled`, `loading`,
 //! `selected`, `on_click`, `debug_selector`) and is `Selectable`, so it can
 //! open a popover.
+//!
+//! Like the kit's, it is a button to assistive technology and to GPUI Kit's
+//! driver: named by its label, or its tooltip when it shows only an icon;
+//! selected and disabled as drawn.
 
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{A11yDisabledExt as _, StyledExt as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Selectable, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -272,10 +276,14 @@ impl RenderOnce for ActionButton {
             _ => ui::fg(),
         });
         let tooltip = self.tooltip.clone();
+        let name = self.label.clone().or_else(|| tooltip.clone());
         let on_click = self.on_click.clone();
         let selector = self.selector;
 
         self.base
+            .role(Role::Button)
+            .when_some(name, |d, name| d.aria_label(name))
+            .when(self.selected, |d| d.aria_selected(true))
             .flex()
             .flex_row()
             .h(rems(height / 16.))
@@ -378,5 +386,7 @@ impl RenderOnce for ActionButton {
                 d.child(Icon::new(IconName::ChevronDown).xsmall().text_color(accent))
             })
             .refine_style(&caller)
+            .test_support()
+            .a11y_disabled(!interactive)
     }
 }

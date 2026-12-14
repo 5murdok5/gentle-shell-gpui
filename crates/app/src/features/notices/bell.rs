@@ -63,10 +63,13 @@ impl Selectable for BellTrigger {
 }
 
 impl RenderOnce for BellTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let unread = self.unread;
         div()
             .id("notices-bell")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "notices.title"))
+            .aria_expanded(self.open)
             .relative()
             .size(rems(28. / 16.))
             .flex()
@@ -111,5 +114,6 @@ impl RenderOnce for BellTrigger {
                         }),
                 )
             })
+            .test_support()
     }
 }

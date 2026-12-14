@@ -428,6 +428,7 @@ impl SessionView {
             )
             .child(
                 Textarea::new(&self.composer)
+                    .aria_label(language::text(cx, "session.tab.composer_label"))
                     .appearance(false)
                     .disabled(!ready)
                     // A pasted text's or an image's `#N` chip, or — in the

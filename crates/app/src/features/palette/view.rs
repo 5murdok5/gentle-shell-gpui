@@ -31,6 +31,9 @@ impl PaletteView {
                 let active = category == self.category;
                 div()
                     .id(SharedString::from(format!("palette-cat-{category:?}")))
+                    .role(Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
                     .debug_selector(move || format!("palette-cat-{category:?}"))
                     .flex_none()
                     .h(rems(28. / 16.))
@@ -55,6 +58,7 @@ impl PaletteView {
                         this.set_category(category, window, cx)
                     }))
                     .child(label)
+                    .test_support()
             }))
     }
 
@@ -73,6 +77,9 @@ impl PaletteView {
             .and_then(|w| activity_badge(w.activity, cx));
         h_flex()
             .id(("palette-row", i))
+            .role(Role::ListBoxOption)
+            .aria_label(row.title.clone())
+            .aria_selected(selected)
             .group("palette-row")
             .relative()
             .h(rems(44. / 16.))
@@ -225,6 +232,7 @@ impl PaletteView {
                         }),
                 )
             })
+            .test_support()
     }
 
     fn render_empty(&self, cx: &App) -> AnyElement {

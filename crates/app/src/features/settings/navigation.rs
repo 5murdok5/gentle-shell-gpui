@@ -528,10 +528,14 @@ fn nav_row(
     active: bool,
     chevron: Option<bool>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let nested = icon.is_none();
     div()
         .id(id)
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
+        .when_some(chevron, |row, open| row.aria_expanded(open))
         .debug_selector(move || id.to_string())
         .w_full()
         .rounded_md()
@@ -590,6 +594,7 @@ fn nav_row(
                     .text_color(ui::faint())
                 })),
         )
+        .test_support()
 }
 
 fn navigation_items(selected: SettingsPage, query: &str, cx: &mut Context<SettingsView>) -> Div {

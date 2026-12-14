@@ -724,6 +724,9 @@ impl Workspace {
         };
         h_flex()
             .id(("layout-shortcut", tool as usize))
+            .role(Role::Button)
+            .aria_label(language::text(cx, tool.label_key()))
+            .aria_selected(selected)
             .size(rems(size / 16.))
             .flex_none()
             .items_center()
@@ -758,6 +761,7 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, Some(tool), cx);
             }))
             .child(Icon::new(tool.icon()))
+            .test_support()
             .into_any_element()
     }
 
@@ -809,9 +813,19 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, None, cx);
             }));
         if placement == ToolPlacement::Right {
+            let toggle_label = language::text(
+                cx,
+                if panel_open {
+                    "workspace.rail.hide_panels"
+                } else {
+                    "workspace.rail.show_panel"
+                },
+            );
             rail = rail.child(
                 h_flex()
                     .id("right-sidebar-toggle")
+                    .role(Role::Button)
+                    .aria_label(toggle_label)
                     .size(rems(34. / 16.))
                     .flex_none()
                     .items_center()
@@ -838,7 +852,8 @@ impl Workspace {
                         IconName::PanelRightClose
                     } else {
                         IconName::PanelRightOpen
-                    })),
+                    }))
+                    .test_support(),
             );
         }
         let scroll_id = if placement == ToolPlacement::Left {

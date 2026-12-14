@@ -600,6 +600,9 @@ impl Workspace {
     ) -> AnyElement {
         let (space, index, id) = (tab.space, tab.index, tab.id);
         let row = row
+            .role(Role::Tab)
+            .aria_label(tab.title.clone())
+            .aria_selected(tab.shown)
             .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
             .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -641,9 +644,10 @@ impl Workspace {
                 .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
                     this.drop_pane_on_tab_list(drag.pane, index, window, cx);
                 }))
+                .test_support()
                 .into_any_element()
         } else {
-            row.into_any_element()
+            row.test_support().into_any_element()
         }
     }
 

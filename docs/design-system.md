@@ -586,6 +586,17 @@ Every button is `shared::button::ActionButton` (`ActionButton::new(id)`), not th
 
 Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color(ui::border())`, with hints (`ui::hint_row` of `ui::hint`s) or a status line on the left.
 
+### Accessibility
+
+Everything a person clicks is also a named control for screen readers (AccessKit) and for GPUI Kit's driver, which finds elements by the same data ([Driving the app](development.md#driving-the-app)). `ActionButton` and the kit's inputs already are. A hand-drawn clickable (`div` or `h_flex` with `.on_click`) needs:
+
+- `.role(..)`: `Role::Button` for an action, `Role::Tab` for a tab or a navigation row, `Role::ListBoxOption` for a row of a pick list.
+- `.aria_label(..)`: the text the control shows or its tooltip, from the catalogs; an icon-only control uses its tooltip's text, without the shortcut.
+- Its state: `.aria_selected(..)` for the current tab, row or tool, and `.aria_expanded(..)` for something that folds or opens a popover.
+- `.test_support()` last, after the rest of the chain: it registers the element with the driver in builds that have it, and is nothing otherwise.
+
+A function that hands back a `Stateful<Div>` for its caller to extend sets the role and label, and the caller adds `.test_support()`. Labels name what the control shows and never hold secrets (tokens, keys, passwords): other programs on the machine can read them.
+
 ### Empty, loading and error
 
 | State | Shape |
@@ -627,3 +638,4 @@ Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color
 10. Sizes in rems (`rems(px / 16.)`), and checked at 80 %, 100 % and 150 % interface size: nothing clips or overlaps.
 11. Follow the [responsive layout contract](#responsive-layout): measured bounds, flexible content, reserved actions, reachable overflow and no duplicated presentations.
 12. Test narrow and wide panes, resize in both directions, long labels and relevant panel combinations; add regression tests and screenshots for changed behavior.
+13. Every clickable has a role, a label and its state ([Accessibility](#accessibility)); check it with the driver's `find`.
