@@ -6,23 +6,53 @@
 
 use std::borrow::Cow;
 
+/// The shell that reads a path typed at its prompt. It is the shell, not
+/// the system: a WSL pane's bash on Windows is `Posix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    /// sh, bash, zsh: `'…'` keeps everything literal, each `'` inside
+    /// closed, escaped and reopened (`'\''`).
+    Posix,
+    /// `'…'` keeps everything literal, `$VAR` included; each `'` inside
+    /// is doubled.
+    PowerShell,
+    /// Only `"…"`, each `"` inside doubled. It still expands `%VAR%`.
+    Cmd,
+}
+
+impl ShellKind {
+    /// The Windows shell a `program` starts as: cmd when its name is
+    /// `cmd` (`COMSPEC`'s usual value), PowerShell for any other.
+    pub fn windows_program(program: &str) -> Self {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        if stem.eq_ignore_ascii_case("cmd") {
+            Self::Cmd
+        } else {
+            Self::PowerShell
+        }
+    }
+}
+
 /// `path` as it is typed at a shell's prompt for the shell to read it as
 /// one word: as it is while it holds nothing a shell reads (letters,
-/// digits and `/ . _ - + :`, plus `, @` for a POSIX shell and `\` on
-/// Windows), else quoted: `'…'` for a POSIX shell, each `'` inside closed,
-/// escaped and reopened (`'\''`); `"…"` for cmd and PowerShell. `windows`
-/// says which shell reads it, not which system runs it: a WSL pane's bash
-/// reads POSIX quotes on Windows.
-pub fn shell_path(path: &str, windows: bool) -> Cow<'_, str> {
-    if path.chars().all(|c| plain(c, windows)) {
+/// digits and `/ . _ - + :`, plus `, @` for a POSIX shell and `\` for
+/// PowerShell and cmd), else quoted as [`ShellKind`] says.
+pub fn shell_path(path: &str, shell: ShellKind) -> Cow<'_, str> {
+    if path.chars().all(|c| plain(c, shell)) {
         return path.into();
     }
-    let quote = if windows { '"' } else { '\'' };
+    let quote = match shell {
+        ShellKind::Posix | ShellKind::PowerShell => '\'',
+        ShellKind::Cmd => '"',
+    };
     let mut word = String::with_capacity(path.len() + 2);
     word.push(quote);
     for c in path.chars() {
-        match c {
-            '\'' if !windows => word.push_str("'\\''"),
+        match (shell, c) {
+            (ShellKind::Posix, '\'') => word.push_str("'\\''"),
+            (ShellKind::PowerShell, '\'') => word.push_str("''"),
+            (ShellKind::Cmd, '"') => word.push_str("\"\""),
             _ => word.push(c),
         }
     }
@@ -30,13 +60,33 @@ pub fn shell_path(path: &str, windows: bool) -> Cow<'_, str> {
     word.into()
 }
 
-/// Whether both shells read `c` as part of a word: letters, digits and
-/// `/ . _ - + :`, plus `,` and `@` for a POSIX shell and `\` on Windows.
-fn plain(c: char, windows: bool) -> bool {
+/// Whether the shell reads `c` as part of a word: letters, digits and
+/// `/ . _ - + :`, plus `,` and `@` for a POSIX shell and `\` for PowerShell
+/// and cmd.
+fn plain(c: char, shell: ShellKind) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(c, '/' | '.' | '_' | '-' | '+' | ':')
-        || (windows && c == '\\')
-        || (!windows && matches!(c, ',' | '@'))
+        || (shell != ShellKind::Posix && c == '\\')
+        || (shell == ShellKind::Posix && matches!(c, ',' | '@'))
+}
+
+/// `path` with each control character (C0, DEL, C1) written as `\x` and two
+/// hex digits, for a path pasted into a shell: a raw line end would reach
+/// the shell as Return and run the rest of the name as a command. Applied
+/// before [`shell_path`], whose quotes then keep the text literal.
+pub fn encode_control_characters(path: &str) -> Cow<'_, str> {
+    if !path.chars().any(char::is_control) {
+        return path.into();
+    }
+    let mut encoded = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control() {
+            encoded.push_str(&format!("\\x{:02x}", c as u32));
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded.into()
 }
 
 /// `path` is `folder` or lies inside it, whole names only (`C:\installer` is
@@ -81,47 +131,117 @@ pub(crate) fn strip_dir<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_path, within};
+    use super::{ShellKind, encode_control_characters, shell_path, within};
+    use ShellKind::{Cmd, Posix, PowerShell};
 
     /// A path a shell reads as one word is typed as it is, by either shell.
     #[test]
     fn a_plain_path_is_typed_as_it_is() {
+        for shell in [Posix, PowerShell, Cmd] {
+            assert_eq!(
+                shell_path(r"C:/Users/devel/x-1_2.3+a.txt", shell),
+                "C:/Users/devel/x-1_2.3+a.txt",
+                "{shell:?}"
+            );
+        }
         assert_eq!(
-            shell_path("/tmp/install/home-x_1.2+:@,a", false),
+            shell_path("/tmp/install/home-x_1.2+:@,a", Posix),
             "/tmp/install/home-x_1.2+:@,a"
         );
-        assert_eq!(
-            shell_path(r"C:\Users\devel\x-1_2.3+a.txt", true),
-            r"C:\Users\devel\x-1_2.3+a.txt"
-        );
+        for shell in [PowerShell, Cmd] {
+            assert_eq!(
+                shell_path(r"C:\Users\devel\x-1_2.3+a.txt", shell),
+                r"C:\Users\devel\x-1_2.3+a.txt",
+                "{shell:?}"
+            );
+        }
         // A backslash is part of a name on Unix, and `\x` reads as `x` there.
-        assert_eq!(shell_path(r"/tmp/install\x", false), r"'/tmp/install\x'");
+        assert_eq!(shell_path(r"/tmp/install\x", Posix), r"'/tmp/install\x'");
     }
 
     /// A path with a space, or anything else the shell would read, comes
-    /// quoted: single quotes for a POSIX shell, double quotes for cmd and
-    /// PowerShell (which splits on a comma).
+    /// quoted: single quotes for a POSIX shell, double quotes for cmd.
     #[test]
     fn a_path_the_shell_would_read_is_quoted() {
         assert_eq!(
-            shell_path("/tmp/My Project/notes.txt", false),
+            shell_path("/tmp/My Project/notes.txt", Posix),
             "'/tmp/My Project/notes.txt'"
         );
         assert_eq!(
-            shell_path("/tmp/$HOME#a~b.txt", false),
+            shell_path("/tmp/$HOME#a~b.txt", Posix),
             "'/tmp/$HOME#a~b.txt'"
         );
         assert_eq!(
-            shell_path(r"C:\My Project\notes.txt", true),
+            shell_path(r"C:\My Project\notes.txt", Cmd),
             r#""C:\My Project\notes.txt""#
         );
-        assert_eq!(shell_path(r"C:\a,b.txt", true), r#""C:\a,b.txt""#);
+        assert_eq!(shell_path(r"C:\a,b.txt", Cmd), r#""C:\a,b.txt""#);
     }
 
     /// A quote inside is closed, escaped and reopened, so the word stays one.
     #[test]
     fn a_quote_inside_a_posix_path_is_escaped() {
-        assert_eq!(shell_path("/tmp/it's.md", false), r"'/tmp/it'\''s.md'");
+        assert_eq!(shell_path("/tmp/it's.md", Posix), r"'/tmp/it'\''s.md'");
+    }
+
+    /// PowerShell reads single quotes as literal, so `$VAR` and a backtick
+    /// stay as written; each `'` inside is doubled.
+    #[test]
+    fn powershell_single_quotes_keep_a_variable_literal_and_double_a_quote() {
+        assert_eq!(
+            shell_path(r"C:\My Project\$HOME`x.txt", PowerShell),
+            r"'C:\My Project\$HOME`x.txt'"
+        );
+        assert_eq!(shell_path("/tmp/it's.md", PowerShell), "'/tmp/it''s.md'");
+    }
+
+    /// cmd has no single quotes: the path goes between double quotes, each
+    /// `"` inside doubled (`%VAR%` inside is still expanded).
+    #[test]
+    fn cmd_double_quotes_a_path_and_doubles_a_quote_inside() {
+        assert_eq!(
+            shell_path(r"C:\My Project\notes.txt", Cmd),
+            r#""C:\My Project\notes.txt""#
+        );
+        assert_eq!(shell_path("/tmp/it\"s.md", Cmd), r#""/tmp/it""s.md""#);
+    }
+
+    /// A control character in a pasted path is written as `\x` and two hex
+    /// digits, so none reaches the shell as a key (Return, Tab, ESC).
+    #[test]
+    fn control_characters_are_encoded() {
+        assert_eq!(
+            encode_control_characters("/tmp/a\nb\tc\x1bd\x7fe"),
+            r"/tmp/a\x0ab\x09c\x1bd\x7fe"
+        );
+        assert_eq!(
+            encode_control_characters("/tmp/\u{85}\u{9f}.txt"),
+            r"/tmp/\x85\x9f.txt"
+        );
+        let plain = "/tmp/plain.txt";
+        assert!(encode_control_characters(plain) == plain);
+        assert!(
+            !encode_control_characters("/tmp/a\nb")
+                .chars()
+                .any(char::is_control)
+        );
+    }
+
+    /// The Windows shell a program starts as: cmd by its name, PowerShell
+    /// for any other, however either is spelled.
+    #[test]
+    fn a_windows_shell_kind_comes_from_its_program_name() {
+        for program in ["cmd.exe", "cmd", r"C:\Windows\System32\cmd.EXE"] {
+            assert_eq!(ShellKind::windows_program(program), Cmd, "{program}");
+        }
+        for program in [
+            "powershell.exe",
+            "pwsh.exe",
+            "pwsh",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+        ] {
+            assert_eq!(ShellKind::windows_program(program), PowerShell, "{program}");
+        }
     }
 
     const INSTALL: &str = r"C:\Users\devel\AppData\Local\gentle-shell\install";

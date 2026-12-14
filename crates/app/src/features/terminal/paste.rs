@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{ClipboardEntry, ClipboardItem};
 
 use super::images::{DecodedImage, within_image_cap};
+use gentle_core::paths::ShellKind;
 /// What a paste of the clipboard carries: its text, or else its images.
 #[derive(Debug, PartialEq)]
 pub(super) enum ClipboardPaste {
@@ -225,11 +226,16 @@ fn sweep_stale_temp_images_in(
 
 /// The paths of the images a paste saved, typed as one word each and
 /// separated by single spaces: quoted as the shell that reads them needs,
-/// like a dropped file's path, since the temp folder may have a space.
-pub(super) fn pasted_paths_text(paths: &[String], windows: bool) -> String {
+/// like a dropped file's path, since the temp folder may have a space. A
+/// control character in a path is encoded first, so none reaches the shell
+/// as a key.
+pub(super) fn pasted_paths_text(paths: &[String], shell: ShellKind) -> String {
     paths
         .iter()
-        .map(|path| gentle_core::paths::shell_path(path, windows))
+        .map(|path| {
+            let encoded = gentle_core::paths::encode_control_characters(path);
+            gentle_core::paths::shell_path(&encoded, shell).into_owned()
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -324,11 +330,13 @@ mod tests {
     /// A pasted image's path is typed as one word, quoted as the shell that
     /// reads it needs (the temp folder may have a space in its name), and
     /// several are separated by single spaces: as a dropped file's path is.
+    /// PowerShell reads single quotes, so a `$VAR` stays literal; cmd double
+    /// quotes.
     #[test]
     fn pasted_paths_are_quoted_as_a_dropped_path_is() {
         let plain = ["/tmp/gentle-shell-image-1.png".to_string()];
         assert_eq!(
-            pasted_paths_text(&plain, false),
+            pasted_paths_text(&plain, ShellKind::Posix),
             "/tmp/gentle-shell-image-1.png"
         );
         let spaced = [
@@ -336,14 +344,36 @@ mod tests {
             "/tmp/with space/gentle-shell-image-2.png".to_string(),
         ];
         assert_eq!(
-            pasted_paths_text(&spaced, false),
+            pasted_paths_text(&spaced, ShellKind::Posix),
             "'/tmp/with space/gentle-shell-image-1.png' '/tmp/with space/gentle-shell-image-2.png'"
         );
         let windows = [r"C:\Temp gs827\gentle-shell-image-1.png".to_string()];
         assert_eq!(
-            pasted_paths_text(&windows, true),
+            pasted_paths_text(&windows, ShellKind::PowerShell),
+            r"'C:\Temp gs827\gentle-shell-image-1.png'"
+        );
+        assert_eq!(
+            pasted_paths_text(&windows, ShellKind::Cmd),
             r#""C:\Temp gs827\gentle-shell-image-1.png""#
         );
+    }
+
+    /// A control character in a pasted path (a line end, a tab, ESC, DEL)
+    /// is encoded, so none reaches the shell as Return, Tab or an escape.
+    #[test]
+    fn a_control_character_in_a_pasted_path_is_encoded() {
+        let dirty = ["/tmp/a\nb\tc\x1bd\x7f.png".to_string()];
+        let encoded = "/tmp/a\\x0ab\\x09c\\x1bd\\x7f.png";
+        // `\` is plain to PowerShell and cmd, so there the path needs no quotes.
+        assert_eq!(
+            pasted_paths_text(&dirty, ShellKind::Posix),
+            format!("'{encoded}'")
+        );
+        for shell in [ShellKind::PowerShell, ShellKind::Cmd] {
+            let typed = pasted_paths_text(&dirty, shell);
+            assert_eq!(typed, encoded, "{shell:?}");
+            assert!(!typed.chars().any(char::is_control), "{typed:?}");
+        }
     }
 
     /// The PNGs a paste wrote go away with the pane that wrote them, and

@@ -32,6 +32,7 @@ use std::time::Instant;
 
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
+use gentle_core::paths::ShellKind;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
@@ -251,10 +252,11 @@ pub struct TerminalView {
     close_hints: u64,
     /// The shell's output repaints at most ~30 times a second.
     stream_pace: ui::StreamPace,
-    /// The shell reads sh syntax, so a dropped path is escaped for it:
-    /// everywhere but this Windows computer's own shell (cmd). A backend's
-    /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
-    posix_shell: bool,
+    /// The syntax the shell reads, so a dropped or pasted path is quoted
+    /// for it: a POSIX shell's everywhere but this Windows computer's own
+    /// shell (cmd or PowerShell). A backend's (`wsl.exe`, `ssh`) and another
+    /// machine's are Linux or macOS shells.
+    shell_kind: ShellKind,
     /// The shell runs on this computer (the floating one), so a dropped
     /// path is typed as this computer writes it; a pane's shell runs where
     /// the workspace's agents do and reads it as that backend spells it.
@@ -300,6 +302,15 @@ fn login_shell() -> (String, Vec<String>) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "powershell.exe".to_string());
     (program, Vec::new())
+}
+
+/// The syntax the shell a `program` of this computer starts as reads.
+fn local_shell_kind(program: &str) -> ShellKind {
+    if cfg!(windows) {
+        ShellKind::windows_program(program)
+    } else {
+        ShellKind::Posix
+    }
 }
 
 /// macOS GUI launches (`launchd`) inherit no locale variables, leaving shells
@@ -553,7 +564,11 @@ impl TerminalView {
             columns: 80,
             lines: 24,
         };
-        let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
+        let shell_kind = match &launch {
+            // A backend's (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
+            Launch::Pty(_, Some(_), _) | Launch::Relay(_) => ShellKind::Posix,
+            Launch::Pty(_, None, local_shell) => local_shell_kind(&local_shell().0),
+        };
         let term = Arc::new(FairMutex::new(Crosswords::new(
             geometry.size(),
             DEFAULT_CURSOR,
@@ -655,7 +670,7 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
             stream_pace: Default::default(),
-            posix_shell,
+            shell_kind,
             local_shell,
         }
     }
@@ -1151,7 +1166,7 @@ impl TerminalView {
             .iter()
             .map(|path| PathBuf::from(self.shell_side_path(path)))
             .collect();
-        let Some(text) = gentle_core::terminal_drop::dropped_paths(&translated, self.posix_shell)
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(&translated, self.shell_kind)
         else {
             return;
         };
@@ -1223,9 +1238,7 @@ impl TerminalView {
         }
         drop(pasted);
         if !typed_paths.is_empty() {
-            // A backend's shell is a POSIX one, wherever it runs.
-            let windows = self.local_shell && cfg!(windows);
-            self.paste_text(&pasted_paths_text(&typed_paths, windows), cx);
+            self.paste_text(&pasted_paths_text(&typed_paths, self.shell_kind), cx);
         }
     }
 
