@@ -1,21 +1,20 @@
 //! A session's large images, kept out of the history sent to clients.
 //!
-//! A conversation stores screenshots inline as base64 (`{"type":"image",
-//! "data":…,"mimeType":…}`), so a long one easily outgrows the longest line
-//! a connection carries. Before a history goes out (an attach's `snapshot`,
-//! a `get_messages` answer), each image over [`INLINE_LIMIT`] becomes
-//! `{"type":"image","mimeType":…,"ref":…}` and its bytes stay here, for the
-//! client to fetch one at a time with `get_image`. What is kept is bounded
-//! by [`KEPT_BYTES`]; an image no longer kept is still in the session's
-//! conversation file, which [`find`] reads it from.
+//! Before a history goes out (an attach's `snapshot`, a `get_messages`
+//! answer), each image over [`INLINE_LIMIT`] becomes a reference
+//! ([`pi_rpc::remote::images`]) and its bytes stay here, for the client to
+//! fetch one at a time with `get_image`. What is kept is bounded by
+//! [`KEPT_BYTES`]; an image no longer kept is still in the session's
+//! conversation file, which [`FileIndex`] reads it from.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
 
+#[cfg(test)]
+use pi_rpc::remote::images::INLINE_LIMIT;
+use pi_rpc::remote::images::by_reference;
 use serde_json::{Value, json};
-
-/// Base64 bytes an image may have and still travel inside a history.
-pub const INLINE_LIMIT: usize = 256 * 1024;
 
 /// Base64 bytes of the images a session keeps in memory, at most.
 pub const KEPT_BYTES: usize = 64 * 1024 * 1024;
@@ -33,37 +32,10 @@ impl Images {
     /// reference in its place: what they were, by reference.
     pub fn detach(messages: &mut Value) -> Self {
         let mut images = Self::default();
-        images.walk(messages);
+        by_reference(messages, &mut |name, mime_type, data| {
+            images.insert(name, mime_type, data.into());
+        });
         images
-    }
-
-    fn walk(&mut self, value: &mut Value) {
-        match value {
-            Value::Array(items) => items.iter_mut().for_each(|item| self.walk(item)),
-            Value::Object(fields) => {
-                let large = fields.get("type").is_some_and(|kind| kind == "image")
-                    && fields
-                        .get("data")
-                        .and_then(Value::as_str)
-                        .is_some_and(|data| data.len() > INLINE_LIMIT);
-                if !large {
-                    fields.values_mut().for_each(|field| self.walk(field));
-                    return;
-                }
-                let Some(Value::String(data)) = fields.remove("data") else {
-                    return;
-                };
-                let mime_type = fields
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let reference = reference(&data);
-                fields.insert("ref".into(), Value::String(reference.clone()));
-                self.insert(reference, mime_type, data.into());
-            }
-            _ => {}
-        }
     }
 
     fn insert(&mut self, reference: String, mime_type: String, data: Arc<str>) {
@@ -101,24 +73,77 @@ impl Images {
     }
 }
 
-/// The image `reference` names in `text`, a session's conversation file, as
-/// `get_image` answers it.
-pub fn find(text: &str, reference: &str) -> Option<Value> {
-    text.lines()
-        .filter(|line| line.contains("\"image\""))
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|mut entry| {
-            let images = Images::detach(&mut entry);
-            images.get(reference)
-        })
+/// Where each large image of a session's conversation file is: the line
+/// that holds it, by reference. The file is read once, then only from where
+/// the last read ended (it is only ever appended to); one image is then one
+/// line read.
+#[derive(Debug, Default)]
+pub struct FileIndex {
+    path: Option<String>,
+    /// Bytes of the file read so far: up to the last whole line.
+    read: u64,
+    /// Each reference's line: where it starts, and its length.
+    lines: HashMap<String, (u64, usize)>,
 }
 
-/// What names `data` among a session's images: its hash and length.
-fn reference(data: &str) -> String {
-    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-    let mut hasher = DefaultHasher::new();
-    data.hash(&mut hasher);
-    format!("{:016x}-{}", hasher.finish(), data.len())
+impl FileIndex {
+    /// The image `reference` names in the conversation file at `path`, as
+    /// `get_image` answers it; `None` when the file has no such image.
+    pub fn find(&mut self, path: &str, reference: &str) -> std::io::Result<Option<Value>> {
+        let mut file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        // Another file, or this one written anew: read from the start.
+        if self.path.as_deref() != Some(path) || length < self.read {
+            *self = Self {
+                path: Some(path.into()),
+                ..Self::default()
+            };
+        }
+        if !self.lines.contains_key(reference) {
+            self.read_more(&mut file)?;
+        }
+        let Some(&(start, len)) = self.lines.get(reference) else {
+            return Ok(None);
+        };
+        let mut line = vec![0; len];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut line)?;
+        let Ok(mut entry) = serde_json::from_slice::<Value>(&line) else {
+            return Ok(None);
+        };
+        Ok(Images::detach(&mut entry).get(reference))
+    }
+
+    fn read_more(&mut self, file: &mut std::fs::File) -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(self.read))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let len = reader.read_until(b'\n', &mut line)?;
+            // A line still being written is read once it ends.
+            if len == 0 || line.last() != Some(&b'\n') {
+                return Ok(());
+            }
+            let start = self.read;
+            self.read += len as u64;
+            if !contains(&line, b"\"image\"") {
+                continue;
+            }
+            let Ok(mut entry) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            by_reference(&mut entry, &mut |name, _, _| {
+                self.lines.entry(name).or_insert((start, len));
+            });
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 #[cfg(test)]
@@ -192,25 +217,57 @@ mod tests {
         assert!(kept.get(references.last().unwrap()).is_some());
     }
 
+    fn line(content: Value) -> String {
+        format!(
+            "{}\n",
+            json!({"type": "message", "message": {"role": "user", "content": [content]}})
+        )
+    }
+
+    fn reference_of(image: &Value) -> String {
+        let mut history = json!([image]);
+        Images::detach(&mut history);
+        history[0]["ref"].as_str().unwrap().to_string()
+    }
+
     #[test]
     fn an_image_no_longer_kept_is_found_in_the_session_file() {
-        let big = image(INLINE_LIMIT + 1);
-        let mut history = json!([{"role": "user", "content": [big.clone()]}]);
-        Images::detach(&mut history);
-        let reference = history[0]["content"][0]["ref"].as_str().unwrap();
-        let file = [
-            json!({"type": "session", "version": 3, "id": "s"}),
-            json!({"type": "message", "message": {"role": "user", "content": [image(16)]}}),
-            json!({"type": "message", "message": {"role": "user", "content": [big.clone()]}}),
-        ]
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
+        let dir = std::env::temp_dir().join(format!("gss-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let path = path.to_str().unwrap();
+        let first = image(INLINE_LIMIT + 1);
+        let header = json!({"type": "session", "version": 3, "id": "s"});
+        std::fs::write(
+            path,
+            format!("{header}\n{}{}", line(image(16)), line(first.clone())),
+        )
+        .unwrap();
+        let mut index = FileIndex::default();
+        let found = index.find(path, &reference_of(&first)).unwrap();
         assert_eq!(
-            find(&file, reference),
-            Some(json!({"mimeType": "image/png", "data": big["data"]}))
+            found,
+            Some(json!({"mimeType": "image/png", "data": first["data"]}))
         );
-        assert_eq!(find(&file, "0000000000000000-12"), None);
+        assert_eq!(index.find(path, "0000000000000000-12").unwrap(), None);
+
+        // An image written after the file was read is found too, and a line
+        // still being written waits until it ends.
+        let second = image(INLINE_LIMIT + 2);
+        let more = line(second.clone());
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, &more.as_bytes()[..more.len() - 1]).unwrap();
+        assert_eq!(index.find(path, &reference_of(&second)).unwrap(), None);
+        std::io::Write::write_all(&mut file, b"\n").unwrap();
+        let found = index.find(path, &reference_of(&second)).unwrap();
+        assert_eq!(found.unwrap()["data"], second["data"]);
+        // The earlier one is still one line away.
+        assert!(index.find(path, &reference_of(&first)).unwrap().is_some());
+
+        // A file that can't be read is an error, not a missing image.
+        assert!(index.find(dir.join("gone").to_str().unwrap(), "x").is_err());
+        drop(file);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

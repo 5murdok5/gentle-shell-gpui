@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
-use crate::images::Images;
+use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
@@ -598,6 +598,9 @@ struct Session {
     /// The large images of the history last sent to a client, which it
     /// fetches by reference ([`Images`]).
     images: Images,
+    /// Where its conversation file holds each large image, for the ones
+    /// `images` no longer keeps: shared with the `get_image` reads.
+    image_file: Arc<Mutex<FileIndex>>,
 }
 
 impl Session {
@@ -1271,6 +1274,7 @@ impl Server {
             restored: false,
             named: false,
             images: Images::default(),
+            image_file: Arc::default(),
         });
         // It is listed, not a bot session whose agent could not be brought
         // back.
@@ -2364,25 +2368,45 @@ impl Server {
                 id,
                 command,
             } if command["type"] == "get_image" => {
-                let reference = command["ref"].as_str().unwrap_or_default();
-                let (kept, file) = {
+                let reference = command["ref"].as_str().unwrap_or_default().to_string();
+                let (kept, file, index) = {
                     let mut state = self.state.lock().unwrap();
                     state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
                     let listed = state.session(&session).ok_or(NO_SESSION)?;
-                    (listed.images.get(reference), listed.session_file.clone())
+                    (
+                        listed.images.get(&reference),
+                        listed.session_file.clone(),
+                        listed.image_file.clone(),
+                    )
                 };
-                // One no longer kept is still in its conversation file.
-                let image = kept.or_else(|| {
-                    let text = std::fs::read_to_string(file?).ok()?;
-                    crate::images::find(&text, reference)
-                });
-                let record = match image {
-                    Some(data) => json!({"type": "response", "command": "get_image",
-                        "success": true, "data": data}),
-                    None => json!({"type": "response", "command": "get_image",
-                        "success": false, "error": wire::IMAGE_GONE}),
-                };
-                Ok(Some(wire::response(&session, &id, record)))
+                // Sent apart and paced, as a large answer: many at once never
+                // outrun the client. One no longer kept is still in its
+                // conversation file; a file that can't be read now is not
+                // the image being gone.
+                self.answer_apart(number, "get-image", move |_| {
+                    let found = match (kept, file) {
+                        (Some(image), _) => Ok(Some(image)),
+                        (None, Some(path)) => index
+                            .lock()
+                            .unwrap()
+                            .find(&path, &reference)
+                            .map_err(|error| {
+                                format!("could not read its conversation file: {error}")
+                            }),
+                        (None, None) => Ok(None),
+                    };
+                    let record = match found {
+                        Ok(Some(data)) => json!({"type": "response", "command": "get_image",
+                            "success": true, "data": data}),
+                        Ok(None) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": wire::IMAGE_GONE}),
+                        Err(error) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": error}),
+                    };
+                    wire::response(&session, &id, record)
+                })
+                .map(|()| None)
+                .map_err(|error| format!("could not fetch it: {error}"))
             }
             DeviceMessage::Request {
                 session,
@@ -3394,6 +3418,7 @@ impl Server {
                 restored: start.restored,
                 named: false,
                 images: Images::default(),
+                image_file: Arc::default(),
             });
             state.parked_bots.retain(|(saved, _)| saved.id != id);
             state.persist(&self.saved_path());
@@ -4043,8 +4068,18 @@ impl Forwarder {
     /// keeping them with the session for `get_image`.
     fn keep_large_images(&self, messages: &mut Value) {
         let images = Images::detach(messages);
-        if let Some(server) = self.server.upgrade()
-            && let Some(session) = server.state.lock().unwrap().session(&self.session)
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let mut state = server.state.lock().unwrap();
+        // Only for the agent it still runs: one put to sleep meanwhile
+        // keeps none (a fetch reads them from its file).
+        if let Some(session) = state.session(&self.session)
+            && let Some(running) = &session.process
+            && self
+                .process
+                .upgrade()
+                .is_some_and(|ours| Arc::ptr_eq(&ours, running))
         {
             session.images.absorb(images);
         }

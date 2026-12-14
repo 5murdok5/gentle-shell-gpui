@@ -43,6 +43,7 @@ mod devices;
 mod exec;
 mod host;
 mod identity;
+pub mod images;
 pub mod local;
 mod pairing;
 pub mod plain;
