@@ -53,6 +53,7 @@ use serde_json::{Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
+use crate::images::Images;
 use crate::local;
 use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
@@ -594,6 +595,9 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// The large images of the history last sent to a client, which it
+    /// fetches by reference ([`Images`]).
+    images: Images,
 }
 
 impl Session {
@@ -1265,6 +1269,7 @@ impl Server {
             // Nothing of it was interrupted: it was asleep.
             restored: false,
             named: false,
+            images: Images::default(),
         });
         // It is listed, not a bot session whose agent could not be brought
         // back.
@@ -2351,6 +2356,28 @@ impl Server {
             }
             DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
             DeviceMessage::Detach { session } => self.detach(number, &session),
+            // An image a history sent by reference: answered here, without
+            // waking or asking the agent.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "get_image" => {
+                let mut state = self.state.lock().unwrap();
+                state.attachment(number, &session).ok_or(NOT_ATTACHED)?;
+                let image = state
+                    .session(&session)
+                    .ok_or(NO_SESSION)?
+                    .images
+                    .get(command["ref"].as_str().unwrap_or_default());
+                let record = match image {
+                    Some(data) => json!({"type": "response", "command": "get_image",
+                        "success": true, "data": data}),
+                    None => json!({"type": "response", "command": "get_image",
+                        "success": false, "error": "that image is no longer here"}),
+                };
+                Ok(Some(wire::response(&session, &id, record)))
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -3358,6 +3385,7 @@ impl Server {
                 session_file: start.resume,
                 restored: start.restored,
                 named: false,
+                images: Images::default(),
             });
             state.parked_bots.retain(|(saved, _)| saved.id != id);
             state.persist(&self.saved_path());
@@ -3958,9 +3986,11 @@ impl Forwarder {
                 }
                 None if record["type"] != "response" => {}
                 Some(conversation) if answers(state) => {
+                    let mut conversation = conversation.clone();
+                    self.keep_large_images(&mut conversation);
                     let snapshot = wire::snapshot(
                         &self.session,
-                        conversation.clone(),
+                        conversation,
                         record["data"].clone(),
                         questions,
                     );
@@ -4001,12 +4031,26 @@ impl Forwarder {
         self.process.upgrade().is_none_or(|process| process.ended())
     }
 
+    /// Take the large images out of `messages`, a history about to be sent,
+    /// keeping them with the session for `get_image`.
+    fn keep_large_images(&self, messages: &mut Value) {
+        let images = Images::detach(messages);
+        if let Some(server) = self.server.upgrade()
+            && let Some(session) = server.state.lock().unwrap().session(&self.session)
+        {
+            session.images = images;
+        }
+    }
+
     /// Send `record` as the relay message it makes: a response to one of
     /// this client's requests with its id back, an answer as `resolved`,
     /// anything else as an event. Other clients' responses are not sent.
-    fn forward(&self, record: Value) -> Result<(), End> {
+    fn forward(&self, mut record: Value) -> Result<(), End> {
         let message = match record["type"].as_str() {
             Some("response") => {
+                if record["command"] == "get_messages" {
+                    self.keep_large_images(&mut record["data"]["messages"]);
+                }
                 let ours = record["id"].as_str().unwrap_or_default();
                 let Some(server) = self.server.upgrade() else {
                     return Err(End::Stopped);

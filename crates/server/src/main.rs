@@ -41,6 +41,7 @@ mod exec;
 mod files;
 mod host;
 mod hub;
+mod images;
 mod local;
 mod login;
 mod notify;

@@ -35,6 +35,9 @@ pub struct UserImage {
     pub data: std::sync::Arc<str>,
     /// [`image_key`] of `data`, computed once: the view's decode-cache key.
     pub key: u64,
+    /// What the server named a large image by instead of sending it in the
+    /// history (`data` is then empty): fetched with `get_image` when shown.
+    pub reference: Option<std::sync::Arc<str>>,
 }
 
 impl UserImage {
@@ -43,19 +46,28 @@ impl UserImage {
             mime_type: mime_type.into(),
             key: image_key(&data),
             data,
+            reference: None,
         }
     }
 
-    /// Pi's `ImageContent` block: `{"type":"image","data":…,"mimeType":…}`.
+    /// Pi's `ImageContent` block: `{"type":"image","data":…,"mimeType":…}`,
+    /// or the server's `{"type":"image","ref":…,"mimeType":…}` for one it
+    /// kept out of a history.
     fn parse(block: &Value) -> Option<Self> {
         if block["type"] != "image" {
             return None;
         }
-        let data = block["data"].as_str()?;
-        Some(Self::new(
-            block["mimeType"].as_str().unwrap_or_default(),
-            data.into(),
-        ))
+        let mime_type = block["mimeType"].as_str().unwrap_or_default();
+        if let Some(data) = block["data"].as_str() {
+            return Some(Self::new(mime_type, data.into()));
+        }
+        let reference = block["ref"].as_str()?;
+        Some(Self {
+            mime_type: mime_type.into(),
+            data: "".into(),
+            key: image_key(reference),
+            reference: Some(reference.into()),
+        })
     }
 }
 
@@ -807,6 +819,21 @@ pub fn format_tokens(tokens: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_image_the_server_sent_by_reference_is_kept_to_fetch() {
+        let images = content_images(&json!([
+            {"type": "image", "mimeType": "image/png", "ref": "ab12-300000"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBO"},
+        ]));
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].reference.as_deref(), Some("ab12-300000"));
+        assert_eq!(images[0].mime_type, "image/png");
+        assert!(images[0].data.is_empty());
+        assert_eq!(images[1].reference, None);
+        assert_eq!(&*images[1].data, "iVBO");
+        assert_ne!(images[0].key, images[1].key);
+    }
 
     #[test]
     fn the_agent_wake_is_not_a_user_message() {

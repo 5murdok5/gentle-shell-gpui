@@ -26,7 +26,7 @@ use gentle_core::input_style::InputStyle;
 use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, StepKind};
-use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_visible};
+use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
 
 mod activity;
 mod cards;
@@ -867,6 +867,42 @@ impl SessionView {
             .flatten();
         let jobs = self.image_cache.request(shown, prune);
         self.image_cache.release_evicted(cx);
+        let (fetch, decode): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .partition(|image| image.reference.is_some());
+        for image in fetch {
+            self.fetch_image(image, cx);
+        }
+        self.decode_images(decode, cx);
+    }
+
+    /// Fetch an image the server sent by reference, then decode it under
+    /// the key it was shown with; one it no longer has shows as no image.
+    fn fetch_image(&mut self, image: UserImage, cx: &mut Context<Self>) {
+        let Some(reference) = image.reference.clone() else {
+            return;
+        };
+        let command = serde_json::json!({"type": "get_image", "ref": &*reference});
+        self.request(command, cx, move |this, result, cx| {
+            let fetched = result.ok().and_then(|data| {
+                let bytes = data["data"].as_str()?;
+                let mime_type = data["mimeType"].as_str().unwrap_or(&image.mime_type);
+                Some(UserImage {
+                    mime_type: mime_type.to_string(),
+                    data: bytes.into(),
+                    ..image.clone()
+                })
+            });
+            match fetched {
+                Some(fetched) => this.decode_images(vec![fetched], cx),
+                None => this.image_cache.finish(vec![(image.key, None)]),
+            }
+        });
+    }
+
+    /// Decode `jobs` (from [`attachments::ImageCache::request`]) off the UI
+    /// thread and file them.
+    fn decode_images(&mut self, jobs: Vec<UserImage>, cx: &mut Context<Self>) {
         if jobs.is_empty() {
             return;
         }

@@ -1219,6 +1219,19 @@ test('images in user messages and tool results are kept, live and from a snapsho
   assert.deepEqual(c.tools.get('r2').images, [{ mimeType: 'image/jpeg', data: PNG }]);
 });
 
+test('a large image the server sent by reference is kept, to fetch when shown', () => {
+  const { c, loadSnapshot } = transcriptModel();
+  loadSnapshot({
+    messages: [{ role: 'user', content: [
+      { type: 'text', text: 'look' },
+      { type: 'image', mimeType: 'image/png', ref: 'ab12-300000' },
+      { type: 'image', mimeType: 'image/svg+xml', ref: 'cd34-300000' },
+    ] }],
+    state: { isStreaming: false },
+  });
+  assert.deepEqual(c.items[0].images, [{ mimeType: 'image/png', ref: 'ab12-300000' }]);
+});
+
 // ---------------------------------------------------------------------------
 // The polished client: bugs the audit found, and the motion that must be able to turn off.
 

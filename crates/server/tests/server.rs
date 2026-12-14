@@ -18,7 +18,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// success, `get_messages` with one message ("hello", or `$GENTLE_UI_MODE`
 /// when set, with ` prompt=<file>` when started with
 /// `--append-system-prompt <file>`, or "resumed <file>" when started with
-/// `--session <file>`), `get_state` naming its conversation file
+/// `--session <file>`, or a 300 KB image when its folder holds `big-image`),
+/// `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
@@ -61,7 +62,13 @@ while IFS= read -r line; do
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
   case "$line" in
-    *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
+    *'"type":"get_messages"'*)
+      if [ -f big-image ]; then
+        big=$(head -c 300000 /dev/zero | tr '\0' A)
+        data="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big\"}]}]}"
+      else
+        data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}"
+      fi ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -2246,6 +2253,69 @@ fn private_bot_replies_keep_last_good_data_on_storage_failure() {
     }
     assert_assignment_replies(&client, &bot, id, &[reply]);
     assert_assignment_list(&client, &bot, &[assignment]);
+}
+
+#[test]
+fn a_large_image_travels_by_reference_and_is_fetched_without_the_agent() {
+    let scratch = Scratch::new("images");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(project.join("big-image"), "").unwrap();
+
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+
+    // The history carries a reference, not the image's 300 KB.
+    let snapshot = next(&client, "snapshot");
+    let image = &snapshot["messages"][0]["content"][0];
+    assert_eq!(image["mimeType"], "image/png");
+    assert!(image.get("data").is_none(), "{image}");
+    let reference = image["ref"].as_str().unwrap().to_string();
+
+    // So does a `get_messages` answer.
+    client
+        .send(&relay::request(
+            &session,
+            "m1",
+            json!({"type": "get_messages"}),
+        ))
+        .unwrap();
+    let messages = next(&client, "response");
+    assert_eq!(
+        messages["record"]["data"]["messages"][0]["content"][0]["ref"],
+        reference
+    );
+
+    // The server answers `get_image` from what it kept, the agent unasked.
+    std::fs::remove_file(project.join("big-image")).unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "i1",
+            json!({"type": "get_image", "ref": reference}),
+        ))
+        .unwrap();
+    let fetched = next(&client, "response");
+    assert_eq!(fetched["id"], "i1");
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["mimeType"], "image/png");
+    assert_eq!(fetched["record"]["data"]["data"], "A".repeat(300_000));
+
+    client
+        .send(&relay::request(
+            &session,
+            "i2",
+            json!({"type": "get_image", "ref": "unknown"}),
+        ))
+        .unwrap();
+    let missing = next(&client, "response");
+    assert_eq!(missing["record"]["success"], false);
 }
 
 #[test]
