@@ -408,6 +408,8 @@ fn read_filtered(
 
 #[cfg(test)]
 mod tests {
+    use rio_vt::performer::parser::{Params, Parser, Perform};
+
     use super::*;
 
     fn kitty(control: &str, payload: &str) -> String {
@@ -662,6 +664,109 @@ mod tests {
         assert_eq!(filter.state, State::Dropping);
     }
 
+    /// What the engine's parser is told, in order: each character printed
+    /// and control executed, and each APC it reads as one entry.
+    #[derive(Default)]
+    struct Engine {
+        actions: Vec<String>,
+        apc: Option<Vec<u8>>,
+    }
+
+    impl Perform for Engine {
+        fn print(&mut self, c: char) {
+            self.actions.push(format!("print {c}"));
+        }
+
+        fn execute(&mut self, byte: u8) {
+            self.actions.push(format!("execute {byte:02x}"));
+        }
+
+        fn esc_dispatch(&mut self, intermediates: &[u8], _: bool, byte: u8) {
+            self.actions
+                .push(format!("esc {intermediates:?} {}", byte as char));
+        }
+
+        fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _: bool, action: char) {
+            self.actions
+                .push(format!("csi {params:?} {intermediates:?} {action}"));
+        }
+
+        fn hook(&mut self, params: &Params, intermediates: &[u8], _: bool, action: char) {
+            self.actions
+                .push(format!("hook {params:?} {intermediates:?} {action}"));
+        }
+
+        fn put(&mut self, byte: u8) {
+            self.actions.push(format!("put {byte:02x}"));
+        }
+
+        fn osc_dispatch(&mut self, params: &[&[u8]], bell: bool) {
+            self.actions.push(format!("osc {params:?} {bell}"));
+        }
+
+        fn apc_start(&mut self) {
+            self.apc = Some(Vec::new());
+        }
+
+        fn apc_put(&mut self, byte: u8) {
+            self.apc.as_mut().unwrap().push(byte);
+        }
+
+        fn apc_end(&mut self) {
+            let bytes = self.apc.take().unwrap();
+            self.actions
+                .push(format!("apc {}", String::from_utf8_lossy(&bytes)));
+        }
+    }
+
+    /// What the filter hands the engine when `bytes` is cut at every
+    /// point (and not cut), as what the engine's parser is told, in order.
+    fn filtered_actions(bytes: &[u8]) -> Vec<Vec<String>> {
+        let mut all = Vec::new();
+        for split in 0..=bytes.len() {
+            let mut parser = Parser::default();
+            let mut engine = Engine::default();
+            let mut filter = ApcFilter::new();
+            parser.advance(&mut engine, &filter.feed(&bytes[..split]));
+            parser.advance(&mut engine, &filter.feed(&bytes[split..]));
+            all.push(engine.actions);
+        }
+        all
+    }
+
+    /// Outside Kitty APCs the filter keeps the control bytes in the order
+    /// the engine would read them: around an escape, and around the start
+    /// and the end of an APC, what the engine is told is what the stream
+    /// without the filter tells it, the dropped APC and its terminator
+    /// aside.
+    #[test]
+    fn control_bytes_outside_apcs_keep_their_order() {
+        let file_apc = kitty("a=t,t=f,f=32", "/etc/passwd");
+        for stream in [
+            format!("a\x07\x1b\x0a{}\r\x1b[31m b", kitty("a=t,t=d", "AAAA")),
+            format!("\x1b\x7f\u{80}{file_apc}\x1b\r[31m y"),
+            format!(
+                "\x1b]0;t\x07\x1b\x18{}\x1b\x0a[2J z",
+                kitty("a=t,t=d", "AA")
+            ),
+        ] {
+            let (mut parser, mut engine) = (Parser::default(), Engine::default());
+            parser.advance(&mut engine, stream.as_bytes());
+            let mut expected = engine.actions;
+            let mut drops_terminator = false;
+            expected.retain(|action| {
+                if drops_terminator {
+                    drops_terminator = false;
+                    return action != "esc [] \\";
+                }
+                drops_terminator = action.starts_with("apc ") && action.contains("t=f");
+                !drops_terminator
+            });
+            for (split, actions) in filtered_actions(stream.as_bytes()).into_iter().enumerate() {
+                assert_eq!(actions, expected, "{stream:?}, cut at {split}");
+            }
+        }
+    }
     #[test]
     fn filtered_pty_is_send_without_unsafe() {
         fn assert_send<T: Send>() {}

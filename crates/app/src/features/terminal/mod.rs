@@ -123,6 +123,9 @@ struct Geometry {
     cell: Size<Pixels>,
     columns: usize,
     lines: usize,
+    /// The grid the engine was last sized to, its cells' pixels included:
+    /// it is told again only when this changes.
+    engine_size: Option<(usize, usize, u16, u16)>,
 }
 
 impl Geometry {
@@ -155,6 +158,25 @@ impl Geometry {
             width: width * self.columns as u16,
             height: height * self.lines as u16,
         }
+    }
+
+    /// Sizes `term` for the grid last measured, cells' pixels included (a
+    /// font or zoom change that keeps the counts still moves the images
+    /// the engine places by cells), and says whether its counts of columns
+    /// or lines changed, which is what the PTY is told.
+    fn sync(&mut self, columns: usize, lines: usize, term: &mut Crosswords<Listener>) -> bool {
+        let resized = self.columns != columns || self.lines != lines;
+        if resized {
+            self.columns = columns;
+            self.lines = lines;
+        }
+        let (width, height) = self.cell_px();
+        let size = (self.columns, self.lines, width, height);
+        if self.engine_size != Some(size) {
+            self.engine_size = Some(size);
+            term.resize(self.size());
+        }
+        resized
     }
 
     /// Viewport cell under `position`, clamped to the grid, and the cell half.
@@ -510,6 +532,21 @@ pub(crate) fn init(cx: &mut App) {
         .detach();
 }
 
+/// Gives the engine a relayed shell's `bytes`, and says whether the
+/// frame may then be presented: not while a synchronized update (mode
+/// 2026) holds it. The PTY path's I/O loop parses the output as it comes
+/// and only tells of the damage once the hold is over; the update's end is
+/// output too, so the bytes can't wait for it.
+fn relay_output(
+    term: &mut Crosswords<Listener>,
+    parser: &mut Processor,
+    filter: &mut apc::ApcFilter,
+    bytes: &[u8],
+) -> bool {
+    parser.advance(term, &filter.feed(bytes));
+    !term.synchronized_output()
+}
+
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
@@ -567,6 +604,7 @@ impl TerminalView {
             cell: metrics.size,
             columns: 80,
             lines: 24,
+            engine_size: None,
         };
         let shell_kind = match &launch {
             // A backend's (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
@@ -734,9 +772,16 @@ impl TerminalView {
                     };
                     match record {
                         Ok(Some(TerminalRecord::Output(bytes))) => {
-                            parser.advance(&mut *this.term.lock(), &filter.feed(&bytes));
+                            let presents = relay_output(
+                                &mut this.term.lock(),
+                                &mut parser,
+                                &mut filter,
+                                &bytes,
+                            );
                             remote::shell_wrote(&relay.machine, cx);
-                            ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
+                            if presents {
+                                ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
+                            }
                             return true;
                         }
                         Ok(Some(TerminalRecord::Ended)) => {
@@ -2185,15 +2230,11 @@ impl Render for TerminalView {
                 let mut geometry = geometry.borrow_mut();
                 geometry.origin = bounds.origin;
                 geometry.cell = cell;
-                let resized = geometry.columns != columns || geometry.lines != lines;
                 let mut term = term.lock();
-                if resized {
-                    geometry.columns = columns;
-                    geometry.lines = lines;
-                    term.resize(geometry.size());
-                    if let Some(pty) = &pty {
-                        let _ = pty.send(Msg::Resize(geometry.window_size()));
-                    }
+                if geometry.sync(columns, lines, &mut term)
+                    && let Some(pty) = &pty
+                {
+                    let _ = pty.send(Msg::Resize(geometry.window_size()));
                 }
                 if let Some(connection) = relay_resize.as_ref().and_then(std::rc::Weak::upgrade) {
                     let size = geometry.window_size();
@@ -2335,7 +2376,7 @@ mod tests {
     use super::paste::as_png;
     use super::{
         BACKSLASH, CellMetrics, DEFAULT_CURSOR, Frame, Geometry, ImageLayer, ImageStore, Listener,
-        PastedImage, SCROLLBACK_LINES, build_frame, same_advance, windows_argv,
+        PastedImage, SCROLLBACK_LINES, apc, build_frame, relay_output, same_advance, windows_argv,
     };
     use crate::features::files::FileDrag;
     use gpui_kit::component::h_flex;
@@ -4744,6 +4785,7 @@ mod tests {
             cell: size(px(8.), px(17.)),
             columns: 80,
             lines: 24,
+            engine_size: None,
         };
         assert!(matches!(
             geometry.cell_at(point(px(10.), px(10.))),
@@ -4761,6 +4803,89 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+
+    /// A font or zoom change that keeps the counts of columns and lines
+    /// still reaches the engine: it sizes images with the cell's pixels.
+    #[test]
+    fn a_cell_size_change_with_the_same_counts_reaches_the_engine() {
+        let (mut term, _events) = events_term();
+        let mut geometry = Geometry {
+            origin: point(px(0.), px(0.)),
+            cell: size(px(8.), px(16.)),
+            columns: 20,
+            lines: 4,
+            engine_size: None,
+        };
+        assert!(!geometry.sync(20, 4, &mut term), "nothing changed");
+        geometry.cell = size(px(10.), px(20.));
+        assert!(!geometry.sync(20, 4, &mut term), "the PTY keeps its counts");
+        assert_eq!(term.graphics.cell_width, 10.);
+        assert_eq!(term.graphics.cell_height, 20.);
+        assert_eq!(term.columns(), 20);
+        assert_eq!(term.screen_lines(), 4);
+        assert!(geometry.sync(40, 8, &mut term), "new counts");
+    }
+
+    /// Output a relayed shell sends while mode 2026 holds the frame is
+    /// parsed but not presented, as on the PTY path, until the update ends
+    /// or its deadline passes.
+    #[test]
+    fn relay_output_is_held_while_a_sync_update_is_pending() {
+        let (mut term, _events) = events_term();
+        let (mut parser, mut filter) = (Processor::default(), apc::ApcFilter::new());
+        assert!(relay_output(&mut term, &mut parser, &mut filter, b"before"));
+        assert!(
+            !relay_output(&mut term, &mut parser, &mut filter, b"\x1b[?2026hhalf"),
+            "held while the update is pending"
+        );
+        assert!(term.synchronized_output(), "the output was parsed");
+        assert!(!relay_output(&mut term, &mut parser, &mut filter, b" way"));
+        assert!(relay_output(
+            &mut term,
+            &mut parser,
+            &mut filter,
+            b" done\x1b[?2026l"
+        ));
+        assert!(!term.synchronized_output());
+        // The terminal's deadline ends the hold as the update's end does.
+        assert!(!relay_output(
+            &mut term,
+            &mut parser,
+            &mut filter,
+            b"\x1b[?2026hmore"
+        ));
+        term.end_sync_update();
+        assert!(relay_output(&mut term, &mut parser, &mut filter, b" late"));
+    }
+
+    /// The folder a pane was opened in reaches its title natively on Unix:
+    /// one whose name is not UTF-8 is shown lossily, the only conversion,
+    /// at the display.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_working_directory_that_is_not_utf8_titles_lossily(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::env::temp_dir().join(std::ffi::OsStr::from_bytes(&[0xff]));
+        let (view, _cx) = cx.add_window_view(|window, cx| {
+            super::TerminalView::with_shell(cwd.clone(), waiting_shell, window, cx)
+        });
+        let title = cx.update(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.cwd.as_deref(), Some(cwd.as_path()));
+            view.title()
+        });
+        let leaf = char::REPLACEMENT_CHARACTER.to_string();
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default();
+        let expected = if user.is_empty() {
+            leaf
+        } else {
+            format!("{user}@{leaf}")
+        };
+        assert_eq!(title, gpui_kit::SharedString::from(expected));
     }
 }
 
