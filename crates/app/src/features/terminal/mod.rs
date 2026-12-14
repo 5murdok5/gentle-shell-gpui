@@ -4,10 +4,22 @@
 
 mod apc;
 mod boxdrawing;
+mod card;
 mod colors;
+mod images;
 mod keys;
+mod paste;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
+
+use card::{Hovered, PathBounds, PathPaint, hovered_path, paint_card, path_spans};
+use images::{
+    DecodedImage, ImageLayer, ImagePaint, ImageStore, image_paints, paint_images, render_image,
+};
+use paste::{
+    ClipboardPaste, PastedImage, SavedImage, TempImages, clipboard_paste, paste_sends_ctrl_v,
+    pasted_paths_text, save_images,
+};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -26,10 +38,12 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
+use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
-use rio_vt::crosswords::square::Wide;
+use rio_vt::crosswords::square::{Square, Wide};
 use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::sync::FairMutex;
@@ -39,6 +53,7 @@ use rio_vt::performer::handler::Processor;
 use rio_vt::selection::{Selection, SelectionType};
 use rio_vt::teletypewriter;
 
+use crate::features::files::FileDrag;
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
@@ -208,6 +223,17 @@ pub struct TerminalView {
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
+    images: Rc<RefCell<ImageStore>>,
+    /// The images pasted in this pane, for the card while the pointer rests
+    /// on one of their paths.
+    pasted: Rc<RefCell<Vec<PastedImage>>>,
+    /// The PNGs a paste wrote to the temp folder: they go with the pane.
+    temp_images: TempImages,
+    /// The pasted image whose path the pointer is on, if any, and the
+    /// rectangle it is on: for its card.
+    hovered: Rc<RefCell<Option<Hovered>>>,
+    /// Where the last frame painted each pasted path, for the pointer.
+    path_bounds: Rc<RefCell<PathBounds>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
@@ -229,6 +255,10 @@ pub struct TerminalView {
     /// everywhere but this Windows computer's own shell (cmd). A backend's
     /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
     posix_shell: bool,
+    /// The shell runs on this computer (the floating one), so a dropped
+    /// path is typed as this computer writes it; a pane's shell runs where
+    /// the workspace's agents do and reads it as that backend spells it.
+    local_shell: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -438,6 +468,14 @@ fn windows_argv(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+impl TerminalView {
+    /// The modes the program inside asked for: the alternate screen says a
+    /// full-screen program runs, bracketed paste that it takes pastes itself.
+    fn modes(&self) -> Mode {
+        self.term.lock().mode()
+    }
+}
+
 fn mono_font() -> Font {
     font(ui::terminal_mono())
 }
@@ -447,6 +485,14 @@ fn mono_font() -> Font {
 /// the first terminal installing them once.
 pub(crate) fn bind_keys(cx: &mut App) {
     keys::bind_keys(cx);
+}
+
+/// Starts background maintenance for terminal panes (sweeping leftover
+/// pasted-image PNGs from crashed launches without blocking startup).
+pub(crate) fn init(cx: &mut App) {
+    cx.background_executor()
+        .spawn(async { paste::sweep_stale_temp_images() })
+        .detach();
 }
 
 impl TerminalView {
@@ -519,14 +565,17 @@ impl TerminalView {
         // One cell per code point, as the pane always laid text out; the
         // engine clusters graphemes until told otherwise.
         term.lock().set_grapheme_clustering(false);
+        // A shell of this computer (the login shell, no backend) gets paths
+        // typed into it; a backend's or another machine's doesn't.
+        let local_shell = matches!(&launch, Launch::Pty(_, None, _));
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
-            Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
+            Launch::Pty(cwd, backend, local_shell_fn) => match spawn_pty(
                 &cwd,
                 term.clone(),
                 listener,
                 geometry.window_size(),
                 backend,
-                local_shell,
+                local_shell_fn,
             ) {
                 Ok((sender, shell_idle, shell)) => {
                     (Some(cwd), None, Some(sender), shell_idle, None, shell)
@@ -593,6 +642,11 @@ impl TerminalView {
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
+            images: Rc::new(RefCell::new(ImageStore::default())),
+            pasted: Rc::new(RefCell::new(Vec::new())),
+            temp_images: TempImages::default(),
+            hovered: Rc::new(RefCell::new(None)),
+            path_bounds: Rc::new(RefCell::new(Vec::new())),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             scroll_accum: 0.,
@@ -602,6 +656,7 @@ impl TerminalView {
             close_hints: 0,
             stream_pace: Default::default(),
             posix_shell,
+            local_shell,
         }
     }
 
@@ -1003,6 +1058,7 @@ impl TerminalView {
                 let size = self.geometry.borrow().window_size();
                 self.write(format(size).into_bytes());
             }
+            RioEvent::UpdateGraphics { queues, .. } => self.images.borrow_mut().update(queues),
             RioEvent::ChildExited(..) | RioEvent::CloseTerminal(_) => self.shell_exited(cx),
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
@@ -1037,24 +1093,66 @@ impl TerminalView {
 
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
     /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it.
-    fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
+    /// program asked for it; an image and no text is handed over as Ctrl+V on
+    /// macOS while a full-screen program that didn’t ask for pastes runs (the
+    /// alternate screen, without bracketed paste), or else saved for the shell
+    /// and typed as its path so resting the pointer on the path shows the
+    /// picture.
+    fn paste(&mut self, _: &keys::Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|t| !t.is_empty())
-        else {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        self.paste_text(&text, cx);
+        match clipboard_paste(&item) {
+            ClipboardPaste::Text(text) => self.paste_text(&text, cx),
+            ClipboardPaste::Images(images) => {
+                let mode = self.modes();
+                if paste_sends_ctrl_v(
+                    mode.contains(Mode::ALT_SCREEN),
+                    mode.contains(Mode::BRACKETED_PASTE),
+                ) {
+                    self.shell_key(keys::CTRL_V, cx);
+                } else {
+                    self.paste_images(images, window, cx);
+                }
+            }
+            ClipboardPaste::Nothing => {}
+        }
     }
 
-    /// Files or folders dropped on the pane, from Finder or the file tree:
-    /// their paths typed at the prompt, escaped for the shell, the way a
-    /// paste would type them. The pane takes the focus, so typing goes on.
+    /// `host`, a path on this computer, as this pane's shell reads it.
+    fn shell_side_path(&self, host: &Path) -> String {
+        match (self.local_shell, self.cwd.as_deref()) {
+            // This computer's shell reads the path as it is.
+            (true, _) => host.to_string_lossy().into_owned(),
+            // A backend's shell, as the backend reads it.
+            (false, Some(cwd)) => crate::features::backend::there(cwd, host),
+            // Another machine's shell has no folder here, so no backend
+            // applies: the path as it is.
+            (false, None) => host.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Files or folders dropped on the pane from Finder: their paths typed at
+    /// the prompt, escaped for the shell, the way a paste would type them. The
+    /// pane takes the focus, so typing goes on. Skipped with a short notice on
+    /// remote panes whose shell runs on another machine.
     fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, self.posix_shell) else {
+        if self.is_remote() {
+            if !self.exited && !paths.is_empty() {
+                window.push_notification(
+                    Notification::info(language::text(cx, "terminal.relay.drop_paths_skipped")),
+                    cx,
+                );
+            }
+            return;
+        }
+        let translated: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| PathBuf::from(self.shell_side_path(path)))
+            .collect();
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(&translated, self.posix_shell)
+        else {
             return;
         };
         self.drop_first_interrupt(cx);
@@ -1074,6 +1172,61 @@ impl TerminalView {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
         };
         self.input(bytes, cx);
+    }
+
+    /// Saves each image where the shell can open it and types the paths, as
+    /// a text paste; the pane then shows each path as a token. Skipped with a
+    /// short notice on remote panes whose shell runs on another machine.
+    fn paste_images(&mut self, images: Vec<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited {
+            return;
+        }
+        if self.is_remote() {
+            window.push_notification(
+                Notification::info(language::text(cx, "terminal.relay.paste_image_skipped")),
+                cx,
+            );
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            // Off the UI thread: decoding and encoding a screenshot takes a moment.
+            let saved = cx
+                .background_executor()
+                .spawn(async move { save_images(images, &std::env::temp_dir()) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.images_saved(saved, cx));
+        })
+        .detach();
+    }
+
+    /// Types the saved images' paths as a text paste, each as one word, and
+    /// keeps each picture for the card while the pointer rests on its path.
+    /// The PNGs are the pane's from here on: they go with it.
+    fn images_saved(&mut self, saved: Vec<SavedImage>, cx: &mut Context<Self>) {
+        let mut typed_paths = Vec::with_capacity(saved.len());
+        let mut pasted = self.pasted.borrow_mut();
+        for image in saved {
+            // Host path stays tracked so Drop removes the local temp PNG.
+            self.temp_images.keep(&image.path);
+            let typed = self.shell_side_path(Path::new(&image.path));
+            typed_paths.push(typed.clone());
+            if let Some(rendered) = render_image(image.width, image.height, &image.pixels) {
+                pasted.push(PastedImage {
+                    path: typed,
+                    image: DecodedImage {
+                        image: rendered,
+                        width: image.width,
+                        height: image.height,
+                    },
+                });
+            }
+        }
+        drop(pasted);
+        if !typed_paths.is_empty() {
+            // A backend's shell is a POSIX one, wherever it runs.
+            let windows = self.local_shell && cfg!(windows);
+            self.paste_text(&pasted_paths_text(&typed_paths, windows), cx);
+        }
     }
 
     /// Any key but Ctrl+C drops a first Ctrl+C waiting for its second.
@@ -1208,6 +1361,14 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            // A pasted path under the pointer shows its picture.
+            let hovered = hovered_path(&self.path_bounds.borrow(), event.position);
+            if hovered != *self.hovered.borrow() {
+                *self.hovered.borrow_mut() = hovered;
+                cx.notify();
+            }
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -1226,6 +1387,14 @@ impl TerminalView {
         }
         drop(term);
         cx.notify();
+    }
+
+    /// The pointer left the pane: no pasted path is hovered any more.
+    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered && self.hovered.borrow().is_some() {
+            *self.hovered.borrow_mut() = None;
+            cx.notify();
+        }
     }
 
     fn on_scroll_event(
@@ -1407,6 +1576,17 @@ struct Frame {
     cursor: Option<CursorPaint>,
     origin: Point<Pixels>,
     cell: Size<Pixels>,
+    /// The images this frame shows, in the engine's layers.
+    images: Vec<ImagePaint>,
+    /// The pasted pictures, for their cards.
+    paths: Vec<PathPaint>,
+    /// Where the frame painted each pasted path, with its image.
+    path_bounds: PathBounds,
+    /// The pasted image whose path the pointer is on, and the rectangle.
+    hovered: Option<Hovered>,
+    /// Images the engine dropped since the last repaint; their textures
+    /// are freed when this frame is painted.
+    freed: Vec<Arc<RenderImage>>,
 }
 
 impl Frame {
@@ -1517,8 +1697,12 @@ struct ShapePaint {
     at: Point<Pixels>,
     color: Hsla,
 }
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
+    images: &mut ImageStore,
+    pasted: &[PastedImage],
+    hovered: Option<Hovered>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
@@ -1559,7 +1743,45 @@ fn build_frame(
         cursor: None,
         origin,
         cell,
+        images: Vec::new(),
+        paths: Vec::new(),
+        path_bounds: Vec::new(),
+        hovered,
+        freed: std::mem::take(&mut images.dropped),
     };
+    // Each pasted path's cells, for the pointer and its card; the path's
+    // glyphs stay as they are.
+    let path_fg = palette.foreground(AnsiColor::Named(NamedColor::Foreground), false);
+    let style = || RunStyle {
+        color: path_fg,
+        bold: false,
+        italic: false,
+        underline: false,
+        undercurl: false,
+        strike: false,
+    };
+    for span in path_spans(&rows, pasted) {
+        let Some(picture) = pasted.get(span.image) else {
+            continue;
+        };
+        frame.paths.push(PathPaint {
+            index: span.image,
+            image: picture.image.image.clone(),
+            natural: (picture.image.width, picture.image.height),
+            style: style(),
+        });
+        // Each run of the path's cells is hovered on its own: a path that soft-
+        // wraps is hovered on each of its rows.
+        for &(row, col, count) in &span.parts {
+            let bounds = Bounds::new(
+                origin + gpui_kit::point(cell.width * col as f32, cell.height * row as f32),
+                size(cell.width * count as f32, cell.height),
+            );
+            frame.path_bounds.push((bounds, span.image));
+        }
+    }
+    let columns = rows.first().map_or(0, |cells| cells.inner.len());
+    let hidden = vec![vec![false; columns]; rows.len()];
     let mut bg_run: Option<(usize, usize, usize, Hsla)> = None; // row, start col, end col, color
     let mut batch: Option<Batch> = None;
     let cell_origin = |row: usize, col: usize| {
@@ -1588,6 +1810,7 @@ fn build_frame(
             let point = Pos::new(Line(row as i32 - offset), Column(col));
             let style = styles[col];
             let flags = style.flags;
+            let hidden = hidden[row][col];
 
             let mut fg = palette.foreground(style.fg, flags.contains(StyleFlags::DIM));
             let mut bg = palette.background(style.bg);
@@ -1628,8 +1851,16 @@ fn build_frame(
             }
 
             // Text.
-            let decorated = flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
-            let c = square.c();
+            let decorated =
+                !hidden && flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
+            // A Unicode image placeholder shows its image and a token's path
+            // shows its picture, never a glyph.
+            let placeholder = square.c() == KITTY_PLACEHOLDER;
+            let c = if placeholder || hidden {
+                ' '
+            } else {
+                square.c()
+            };
             let blank = (c == ' ' || c == '\0' || c == '\t') && !decorated;
             let contiguous = batch
                 .as_ref()
@@ -1661,7 +1892,7 @@ fn build_frame(
             let mut utf8 = [0u8; 4];
             let combined: String;
             let text: &str = match square.extras_id_checked().and_then(|id| extras.get(&id)) {
-                Some(extra) if !extra.zerowidth.is_empty() => {
+                Some(extra) if !placeholder && !extra.zerowidth.is_empty() => {
                     combined = std::iter::once(c)
                         .chain(extra.zerowidth.iter().copied())
                         .collect();
@@ -1703,6 +1934,23 @@ fn build_frame(
     if let Some(done) = batch.take() {
         frame.batches.push(done);
     }
+    let viewport = OverlayViewport {
+        cell_width: f32::from(cell.width),
+        cell_height: f32::from(cell.height),
+        origin_x: f32::from(origin.x),
+        origin_y: f32::from(origin.y),
+        // Rows as the engine counts them: from the first line ever printed.
+        history_size: term.lines_evicted() as i64 + term.history_size() as i64,
+        display_offset: term.display_offset() as i64,
+        screen_lines: rows.len() as i64,
+    };
+    let combining = |square: &Square| {
+        square
+            .extras_id_checked()
+            .and_then(|id| extras.get(&id))
+            .map_or_else(Vec::new, |extra| extra.zerowidth.clone())
+    };
+    frame.images = image_paints(term, images, &rows, &row_styles, combining, &viewport);
     frame
 }
 
@@ -1714,13 +1962,20 @@ fn paint_frame(
     cx: &mut App,
 ) {
     let cursor_color = ui::petal_active();
+    let text_system = window.text_system().clone();
+    let shaped = |text: &str, style: &RunStyle| {
+        let runs = [style.run(text.chars().count())];
+        text_system.shape_line(text.to_string().into(), font_size, &runs, None)
+    };
     // One layer for the grid: a screen of text is thousands of glyphs, and
     // each took its own place in the window's draw order on every frame
     // the shell wrote. Within it backgrounds still go under the text.
     window.paint_layer(bounds, |window| {
+        paint_images(&frame.images, ImageLayer::Background, window);
         for (bounds, color) in &frame.backgrounds {
             window.paint_quad(fill(*bounds, *color));
         }
+        paint_images(&frame.images, ImageLayer::BelowText, window);
         if let Some(cursor) = frame
             .cursor
             .as_ref()
@@ -1735,7 +1990,6 @@ fn paint_frame(
                 BorderStyle::default(),
             ));
         }
-        let text_system = window.text_system().clone();
         for batch in &frame.batches {
             let origin = frame.batch_origin(batch);
             let line =
@@ -1746,8 +2000,20 @@ fn paint_frame(
         for shape in &frame.shapes {
             boxdrawing::paint(shape.shape, shape.cell, shape.color, shape.at, window);
         }
+        paint_images(&frame.images, ImageLayer::AboveText, window);
     });
-    if let Some(cursor) = frame.cursor {
+    if let Some(hovered) = frame.hovered {
+        paint_card(
+            &frame.paths,
+            frame.cell,
+            hovered,
+            bounds,
+            &shaped,
+            window,
+            cx,
+        );
+    }
+    if let Some(cursor) = frame.cursor.as_ref() {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
             (true, CursorShape::Block) | (_, CursorShape::Hidden) => {}
@@ -1768,6 +2034,10 @@ fn paint_frame(
                 window.paint_quad(outline(b, cursor_color, BorderStyle::default()));
             }
         }
+    }
+
+    for image in frame.freed {
+        let _ = window.drop_image(image);
     }
 }
 
@@ -1849,6 +2119,10 @@ impl Render for TerminalView {
             self.relay.is_some() && relay.is_none() && !self.exited && !relay_closing;
         let menu_entity = cx.entity().downgrade();
         let geometry = self.geometry.clone();
+        let images = self.images.clone();
+        let pasted = self.pasted.clone();
+        let hovered = self.hovered.clone();
+        let path_bounds = self.path_bounds.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
@@ -1873,7 +2147,18 @@ impl Render for TerminalView {
                     let size = geometry.window_size();
                     let _ = connection.resize(size.rows, size.cols);
                 }
-                build_frame(&mut term, bounds.origin, metrics, focused)
+                let mut images = images.borrow_mut();
+                let frame = build_frame(
+                    &mut term,
+                    &mut images,
+                    &pasted.borrow(),
+                    *hovered.borrow(),
+                    bounds.origin,
+                    metrics,
+                    focused,
+                );
+                *path_bounds.borrow_mut() = frame.path_bounds.clone();
+                frame
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -1902,17 +2187,17 @@ impl Render for TerminalView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx);
             }))
-            .on_drop(cx.listener(
-                |this, drag: &crate::features::files::FileDrag, window, cx| {
-                    this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
-                },
-            ))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
+            .on_hover(cx.listener(Self::on_hover))
+            .drag_over::<FileDrag>(|style, _, _, _| style.bg(ui::surface_hover()))
+            .on_drop(cx.listener(|this, drag: &FileDrag, window, cx| {
+                this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
+            }))
             .child(grid)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
@@ -1986,12 +2271,25 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
+    use super::card::PathSpan;
+    use super::images::{MAX_IMAGE_SIDE, within_image_cap};
+    use super::paste::as_png;
     use super::{
-        BACKSLASH, CellMetrics, DEFAULT_CURSOR, Geometry, Listener, SCROLLBACK_LINES, build_frame,
+        BACKSLASH, CellMetrics, DEFAULT_CURSOR, DecodedImage, Frame, Geometry, ImageLayer,
+        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, build_frame, path_spans, render_image,
         same_advance, windows_argv,
     };
-    use gpui_kit::{point, px, size};
+    use crate::features::files::FileDrag;
+    use gpui_kit::component::h_flex;
+    use gpui_kit::{
+        AppContext as _, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        StatefulInteractiveElement as _, Styled as _, VisualTestContext, Window, div, point, px,
+        size,
+    };
     use rio_vt::ansi::CursorShape;
+    use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, UpdateQueues};
+    use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
+    use rio_vt::corcovado::channel;
     use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
@@ -2131,6 +2429,579 @@ mod tests {
         assert!(
             screen.contains(typed),
             "not typed at the prompt: {screen:?}"
+        );
+    }
+
+    /// Pasting an image into a remote (relay) pane does nothing: it writes
+    /// no local temp file, sends no local path over the relay, and tells the
+    /// user why with a short notice.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn pasting_an_image_on_a_remote_pane_is_skipped(cx: &mut gpui::TestAppContext) {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{
+            AppContext as _, ClipboardEntry, ClipboardItem, Focusable as _, Image, ImageFormat,
+        };
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            });
+            built = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = built.expect("the terminal was built");
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    png_bytes(2),
+                ))],
+            });
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (temp_count, pasted_count) = view.read_with(cx, |view, _| {
+            (view.temp_images.0.len(), view.pasted.borrow().len())
+        });
+        assert_eq!(temp_count, 0, "remote paste must not create temp PNGs");
+        assert_eq!(
+            pasted_count, 0,
+            "remote paste must not record pasted images"
+        );
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("gentle-shell-image"),
+            "remote paste must not send local paths over the relay: {sent:?}"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "remote image paste must show a short notice explaining why it was skipped"
+        );
+    }
+
+    /// Dropping Finder files (`ExternalPaths`) on a remote (relay) pane is
+    /// skipped so local host paths are never typed into another machine's
+    /// shell, and a short notice tells the user why.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_finder_drop_on_a_remote_pane_is_skipped_with_a_notice(cx: &mut gpui::TestAppContext) {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, ExternalPaths, FileDropEvent};
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        let local_file = std::path::PathBuf::from("/tmp/My Local File.txt");
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![local_file].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("My Local File"),
+            "relay Finder drop must not send local host paths over the relay: {sent:?}"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "relay Finder drop must show a short notice explaining why it was skipped"
+        );
+    }
+
+    /// Finder drops (`ExternalPaths`) on a WSL backend pane translate host
+    /// paths through `backend::there` before escaping them for the shell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_finder_drop_on_a_wsl_backend_pane_translates_the_path(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        view.update(&mut cx, |view, _| {
+            view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        let host_file = std::path::PathBuf::from(r"C:\Users\me\My Report.pdf");
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![host_file].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+
+        let typed = r"/mnt/c/Users/me/My\ Report.pdf";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Pos::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Pos::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(typed) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(typed),
+            "WSL backend path not translated: {screen:?}"
+        );
+    }
+
+    /// A pasted image saved for a WSL backend pane translates its path for
+    /// the shell and hover card while keeping the host path for cleanup.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_pasted_image_on_a_wsl_backend_pane_translates_its_path_and_keeps_host_cleanup(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::time::{Duration, Instant};
+
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        let host_path = r"C:\Temp\gentle-shell-image-1.png";
+        let wsl_path = "/mnt/c/Temp/gentle-shell-image-1.png";
+        view.update(&mut cx, |view, cx| {
+            view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
+            view.images_saved(
+                vec![super::SavedImage {
+                    path: host_path.into(),
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 0, 0, 255],
+                }],
+                cx,
+            );
+        });
+        let (tracked, hovered) = view.read_with(&cx, |view, _| {
+            (
+                view.temp_images.0.clone(),
+                view.pasted
+                    .borrow()
+                    .iter()
+                    .map(|img| img.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(tracked, vec![std::path::PathBuf::from(host_path)]);
+        assert_eq!(hovered, vec![wsl_path.to_string()]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Pos::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Pos::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(wsl_path) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(wsl_path),
+            "WSL pasted image path not typed: {screen:?}"
+        );
+    }
+
+    // ── A row dragged from the Files panel onto a pane ───────────────────
+
+    /// A row a test drags from the Files panel, beside the pane it drops on.
+    struct DropHost {
+        terminal: gpui_kit::Entity<super::TerminalView>,
+        files: Vec<FileDrag>,
+    }
+
+    const ROW_0: &str = "gs-test-file-row-0";
+    const ROW_1: &str = "gs-test-file-row-1";
+
+    impl Render for DropHost {
+        fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .children(
+                    self.files.iter().enumerate().map(|(i, drag)| {
+                        drag_row(if i == 0 { ROW_0 } else { ROW_1 }, drag.clone())
+                    }),
+                )
+                .child(div().flex_1().h_full().child(self.terminal.clone()))
+        }
+    }
+
+    /// A row that drags `drag`, as the Files panel's rows do.
+    fn drag_row(selector: &'static str, drag: FileDrag) -> impl IntoElement {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .w(px(120.))
+            .h(px(24.))
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+    }
+
+    /// A window with Files-panel rows to drag and the pane they drop on,
+    /// built by `make`.
+    fn drop_window(
+        cx: &mut gpui::TestAppContext,
+        files: Vec<FileDrag>,
+        make: impl FnOnce(
+            &mut Window,
+            &mut gpui_kit::Context<super::TerminalView>,
+        ) -> super::TerminalView,
+    ) -> (gpui_kit::Entity<DropHost>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| make(&mut *window, cx));
+            let host = cx.new(|_| DropHost { terminal, files });
+            built = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        (built.expect("the drop host was built"), cx)
+    }
+
+    fn bounds(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        cx.run_until_parked();
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+    }
+
+    /// Drag the row drawn as `from` onto the middle of the pane, in steps,
+    /// as a hand would, and let go there.
+    fn drag_file_row(cx: &mut VisualTestContext, from: &'static str) {
+        let start = bounds(cx, from).center();
+        let to = bounds(cx, "terminal-input").center();
+        cx.simulate_mouse_down(
+            start,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        for step in 1..=6 {
+            let t = step as f32 / 6.;
+            let at = point(
+                start.x + (to.x - start.x) * t,
+                start.y + (to.y - start.y) * t,
+            );
+            cx.simulate_mouse_move(
+                at,
+                Some(gpui_kit::MouseButton::Left),
+                gpui_kit::Modifiers::none(),
+            );
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// A shell that only waits, so the pane's own shell neither writes nor
+    /// exits while the test reads the bytes the pane hands its PTY.
+    #[cfg(unix)]
+    fn waiting_shell() -> (String, Vec<String>) {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exec sleep 30".to_string()],
+        )
+    }
+
+    #[cfg(windows)]
+    fn waiting_shell() -> (String, Vec<String>) {
+        (
+            "cmd.exe".to_string(),
+            vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                "ping -n 31 127.0.0.1 >nul".to_string(),
+            ],
+        )
+    }
+
+    fn waiting_argv() -> Vec<String> {
+        let (program, args) = waiting_shell();
+        std::iter::once(program).chain(args).collect()
+    }
+
+    /// A pane beside a Files-panel row, its PTY replaced by a channel the
+    /// test reads: the exact bytes the pane types. `backend` is the pane's
+    /// backend argv (`None`: this computer's own shell, cmd on Windows).
+    fn captured_pane(
+        cx: &mut gpui::TestAppContext,
+        backend: Option<Vec<String>>,
+        files: Vec<FileDrag>,
+    ) -> (
+        gpui_kit::Entity<DropHost>,
+        &mut VisualTestContext,
+        channel::Receiver<rio_vt::event::Msg>,
+    ) {
+        let (tx, rx) = channel::channel::<rio_vt::event::Msg>();
+        let (host, cx) = drop_window(cx, files, move |window, cx| {
+            let mut view = super::TerminalView::build(
+                super::Launch::Pty(std::env::temp_dir(), backend, waiting_shell),
+                window,
+                cx,
+            );
+            // Stop the real shell the pane started; the test reads what the
+            // pane hands its PTY instead.
+            if let Some(real) = view.pty.take() {
+                let _ = real.send(rio_vt::event::Msg::Shutdown);
+            }
+            view.pty = Some(tx);
+            // No backend translation: the path is typed as this computer
+            // spells it, on every platform.
+            view.cwd = None;
+            view
+        });
+        (host, cx, rx)
+    }
+
+    /// Every byte the pane typed into its PTY.
+    fn typed_bytes(rx: &channel::Receiver<rio_vt::event::Msg>) -> Vec<u8> {
+        let mut typed = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let rio_vt::event::Msg::Input(bytes) = msg {
+                typed.extend_from_slice(&bytes);
+            }
+        }
+        typed
+    }
+
+    /// A row dragged from the Files panel onto a local pane types its path
+    /// at the prompt followed by one space, so the next dropped row does not
+    /// glue onto it: plain and with a space, on every shell.
+    #[gpui::test]
+    fn a_file_row_dropped_on_a_local_pane_types_its_path_and_a_space(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (plain, spaced, expected_plain, expected_spaced) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from(r"C:\notes.txt"),
+                std::path::PathBuf::from(r"C:\my report.pdf"),
+                r"C:\notes.txt ",
+                r#""C:\my report.pdf" "#,
+            )
+        } else {
+            (
+                std::path::PathBuf::from("/tmp/notes.txt"),
+                std::path::PathBuf::from("/tmp/my report.pdf"),
+                r"/tmp/notes.txt ",
+                r"/tmp/my\ report.pdf ",
+            )
+        };
+        let (_host, cx, rx) = captured_pane(
+            cx,
+            None,
+            vec![
+                FileDrag::new(plain, "notes.txt", false),
+                FileDrag::new(spaced, "my report.pdf", false),
+            ],
+        );
+
+        drag_file_row(cx, ROW_0);
+        assert_eq!(
+            String::from_utf8_lossy(&typed_bytes(&rx)),
+            expected_plain,
+            "a plain name must be typed with its trailing space"
+        );
+
+        drag_file_row(cx, ROW_1);
+        assert_eq!(
+            String::from_utf8_lossy(&typed_bytes(&rx)),
+            expected_spaced,
+            "a name with a space must be quoted and typed with its trailing space"
+        );
+    }
+
+    /// A name with a line end is typed as `$'...'` on a POSIX shell so the
+    /// line end never reaches it: the rest of the name cannot run as a
+    /// command. A WSL, SSH or remote pane gets this on Windows too.
+    #[gpui::test]
+    fn a_file_row_with_a_control_character_dropped_on_a_posix_pane_is_ansi_c_quoted(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (path, expected) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("C:\\tmp\\line\nbreak.txt"),
+                "$'C:\\\\tmp\\\\line\\nbreak.txt' ",
+            )
+        } else {
+            (
+                std::path::PathBuf::from("/tmp/line\nbreak.txt"),
+                "$'/tmp/line\\nbreak.txt' ",
+            )
+        };
+        let (_host, cx, rx) = captured_pane(
+            cx,
+            Some(waiting_argv()),
+            vec![FileDrag::new(path, "line\nbreak.txt", false)],
+        );
+
+        drag_file_row(cx, ROW_0);
+        let typed = typed_bytes(&rx);
+        assert_eq!(
+            String::from_utf8_lossy(&typed),
+            expected,
+            "a line end in the name must be ANSI-C quoted, not typed raw"
+        );
+        assert!(
+            typed.iter().all(|byte| !byte.is_ascii_control()),
+            "a raw control byte reached the PTY: {typed:?}"
+        );
+    }
+
+    /// A row dragged from the Files panel onto a remote (relay) pane is
+    /// skipped like Finder's files: no local path is typed into another
+    /// machine's shell, and a short notice explains why.
+    #[gpui::test]
+    fn a_file_row_dropped_on_a_remote_pane_is_skipped_with_a_notice(cx: &mut gpui::TestAppContext) {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::component::WindowExt as _;
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (_host, cx) = drop_window(
+            cx,
+            vec![FileDrag::new(
+                std::path::PathBuf::from("/tmp/My Local File.txt"),
+                "My Local File.txt",
+                false,
+            )],
+            move |window, cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            },
+        );
+
+        drag_file_row(cx, ROW_0);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("My Local File"),
+            "relay drop must not send local host paths over the relay: {sent:?}"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "relay drop must show a short notice explaining why it was skipped"
         );
     }
 
@@ -2335,10 +3206,18 @@ mod tests {
         let mut on_screen = false;
         while !(on_screen || Instant::now() > deadline) {
             std::thread::sleep(Duration::from_millis(20));
-            on_screen = build_frame(&mut term.lock(), point(px(0.), px(0.)), cell(true), true)
-                .batches
-                .iter()
-                .any(|batch| batch.text.contains("after"));
+            on_screen = build_frame(
+                &mut term.lock(),
+                &mut ImageStore::default(),
+                &[],
+                None,
+                point(px(0.), px(0.)),
+                cell(true),
+                true,
+            )
+            .batches
+            .iter()
+            .any(|batch| batch.text.contains("after"));
         }
         let _ = sender.send(Msg::Shutdown);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2399,6 +3278,9 @@ mod tests {
             on_screen = view.update(&mut cx, |view, _| {
                 build_frame(
                     &mut view.term.lock(),
+                    &mut ImageStore::default(),
+                    &[],
+                    None,
                     point(px(0.), px(0.)),
                     cell(true),
                     true,
@@ -2442,9 +3324,25 @@ mod tests {
     }
 
     fn term_with(bytes: &[u8]) -> Crosswords<Listener> {
-        let (tx, _rx) = async_channel::unbounded();
+        term_with_events(bytes).0
+    }
+
+    /// The terminal after `bytes` reached it, and the channel the events it
+    /// raised still arrive on.
+    fn term_with_events(bytes: &[u8]) -> (Crosswords<Listener>, async_channel::Receiver<RioEvent>) {
+        let (mut term, events) = events_term();
+        Processor::default().advance(&mut term, bytes);
+        (term, events)
+    }
+
+    /// A terminal as a pane builds it, and the channel the events it
+    /// raises arrive on.
+    fn events_term() -> (Crosswords<Listener>, async_channel::Receiver<RioEvent>) {
+        let (tx, rx) = async_channel::unbounded();
         let mut term = Crosswords::new(
-            CrosswordsSize::new(20, 4),
+            // Cells of 8 x 16 pixels, as `cell(true)` measures them: an
+            // image the shell prints needs the cell's pixels to be placed.
+            CrosswordsSize::new_with_dimensions(20, 4, 160, 64, 8, 16),
             DEFAULT_CURSOR,
             Listener {
                 events: tx,
@@ -2455,8 +3353,19 @@ mod tests {
             SCROLLBACK_LINES,
         );
         term.set_grapheme_clustering(false);
-        Processor::default().advance(&mut term, bytes);
-        term
+        (term, rx)
+    }
+
+    /// Hands the image store what the terminal reported, as the view's event
+    /// loop does.
+    fn receive(events: &async_channel::Receiver<RioEvent>, images: &mut ImageStore) {
+        loop {
+            match events.try_recv() {
+                Ok(RioEvent::UpdateGraphics { queues, .. }) => images.update(queues),
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
     }
 
     #[test]
@@ -2532,7 +3441,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let text: String = frame
             .batches
             .iter()
@@ -2648,7 +3565,15 @@ mod tests {
     #[test]
     fn frame_batches_keep_glyphs_on_the_grid() {
         let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2671,7 +3596,15 @@ mod tests {
     #[test]
     fn proportional_font_paints_each_glyph_on_its_cell() {
         let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(false), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(false),
+            true,
+        );
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2703,7 +3636,15 @@ mod tests {
     #[test]
     fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
         let mut term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
         assert_eq!(
             boxes,
@@ -2762,6 +3703,414 @@ mod tests {
         );
     }
 
+    /// A Kitty graphics command carrying a `width` x `height` red RGBA image
+    /// placed at the cursor (`a=T`), built without escape literals.
+    fn kitty_image(image_id: u32, width: usize, height: usize) -> Vec<u8> {
+        use base64::Engine as _;
+        let (escape, backslash) = (char::from(27), char::from(92));
+        let mut pixels = Vec::new();
+        for _ in 0..width * height {
+            pixels.extend([255, 0, 0, 255]);
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(pixels);
+        format!("{escape}_Gf=32,s={width},v={height},a=T,i={image_id};{data}{escape}{backslash}")
+            .into_bytes()
+    }
+
+    /// A transparent `size` x `size` PNG.
+    pub(super) fn png_bytes(size: usize) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(size as u32, size as u32, vec![0; 4 * size * size])
+            .unwrap()
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    }
+
+    /// An iTerm2 inline image (`OSC 1337 File=inline=1`) carrying a
+    /// `size` x `size` transparent PNG.
+    fn iterm_image(size: usize) -> Vec<u8> {
+        use base64::Engine as _;
+        let (escape, bell) = (char::from(27), char::from(7));
+        let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(size));
+        format!("{escape}]1337;File=inline=1:{data}{bell}").into_bytes()
+    }
+
+    /// A Kitty Unicode-placeholder image: the image transmitted with `a=t`,
+    /// placed with `a=p,U=1`, then two placeholder cells whose foreground
+    /// color encodes the image id.
+    fn kitty_placeholder_image(image_id: u32, width: usize, height: usize) -> Vec<u8> {
+        use base64::Engine as _;
+        let rgb = id_to_rgb(image_id);
+        let (escape, backslash) = (char::from(27), char::from(92));
+        let mut pixels = Vec::new();
+        for _ in 0..width * height {
+            pixels.extend([255, 0, 0, 255]);
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(pixels);
+        let transmit = format!(
+            "{escape}_Gf=32,s={width},v={height},a=t,i={image_id};{data}{escape}{backslash}"
+        );
+        let place = format!("{escape}_Ga=p,U=1,i={image_id}{escape}{backslash}");
+        let cells = format!(
+            "{escape}[38;2;{};{};{}m{}{}{escape}[0m",
+            rgb.r,
+            rgb.g,
+            rgb.b,
+            encode_placeholder(0, 0, None),
+            encode_placeholder(0, 1, None),
+        );
+        format!("{transmit}{place}{cells}").into_bytes()
+    }
+
+    #[test]
+    fn placeholder_cells_paint_their_image_and_no_glyph() {
+        let (mut term, events) = term_with_events(&kitty_placeholder_image(7, 2, 2));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].layer, ImageLayer::BelowText);
+        // A 2 x 2 image in a one-cell box (8 x 16): scaled to 8 x 8 and
+        // centered in the box.
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(4.)), size(px(8.), px(8.)))
+        );
+        assert!(
+            frame
+                .batches
+                .iter()
+                .all(|batch| !batch.text.contains(KITTY_PLACEHOLDER))
+        );
+    }
+
+    #[test]
+    fn decoded_images_reach_the_frame_by_their_keys() {
+        let (mut term, events) = term_with_events(&kitty_image(7, 2, 2));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(0.)), size(px(2.), px(2.)))
+        );
+        assert_eq!(frame.images[0].layer, ImageLayer::AboveText);
+        assert!(frame.freed.is_empty());
+        // A removed image isn't painted, and its texture is freed.
+        images.update(UpdateQueues {
+            pending: Vec::new(),
+            pending_images: Vec::new(),
+            remove_queue: vec![7],
+        });
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert!(frame.images.is_empty());
+        assert_eq!(frame.freed.len(), 1);
+    }
+
+    /// The APC filter sits before the parser on both of a pane's output
+    /// paths: an inline Kitty image still reaches the frame through it,
+    /// whatever size the output records have.
+    #[test]
+    fn an_inline_image_reaches_the_frame_through_the_apc_filter() {
+        // Where each image lands and in which layer, as a frame paints it.
+        let painted = |term: &mut Crosswords<Listener>, images: &mut ImageStore| {
+            build_frame(
+                term,
+                images,
+                &[],
+                None,
+                point(px(0.), px(0.)),
+                cell(true),
+                true,
+            )
+            .images
+            .iter()
+            .map(|image| (image.visible, image.layer))
+            .collect::<Vec<_>>()
+        };
+        let bytes = kitty_placeholder_image(7, 2, 2);
+        let (mut plain, plain_events) = term_with_events(&bytes);
+        let mut plain_images = ImageStore::default();
+        receive(&plain_events, &mut plain_images);
+        let expected = painted(&mut plain, &mut plain_images);
+        assert_eq!(expected.len(), 1);
+
+        // The same output in small records, through the filter.
+        let (mut term, events) = events_term();
+        let mut parser = Processor::default();
+        let mut filter = super::apc::ApcFilter::new();
+        for record in bytes.chunks(7) {
+            parser.advance(&mut term, &filter.feed(record));
+        }
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        assert_eq!(painted(&mut term, &mut images), expected);
+    }
+
+    /// The engine takes images up to 10000 x 10000, and the pane converts
+    /// them on the UI thread: one over the cap is left unconverted, from
+    /// the engine or from the clipboard.
+    #[test]
+    fn an_image_over_the_cap_is_not_converted() {
+        assert!(within_image_cap(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE));
+        assert!(!within_image_cap(MAX_IMAGE_SIDE + 1, 1));
+        assert!(!within_image_cap(1, MAX_IMAGE_SIDE + 1));
+
+        let (_term, events) = term_with_events(&kitty_image(9, MAX_IMAGE_SIDE + 1, 1));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        assert!(images.images.is_empty(), "converted from the engine");
+
+        let mut wide = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(
+            u32::try_from(MAX_IMAGE_SIDE + 1).unwrap(),
+            1,
+            vec![0; 4 * (MAX_IMAGE_SIDE + 1)],
+        )
+        .unwrap()
+        .write_to(&mut wide, image::ImageFormat::Png)
+        .unwrap();
+        assert!(as_png(wide.get_ref()).is_none(), "saved from the clipboard");
+    }
+
+    #[test]
+    fn iterm2_images_paint_under_the_text() {
+        let (mut term, events) = term_with_events(&iterm_image(2));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        assert_eq!(images.images.len(), 1);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].layer, ImageLayer::BelowText);
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(0.)), size(px(2.), px(2.)))
+        );
+    }
+
+    /// The replies the terminal sent for `bytes`, as the view writes them
+    /// to the shell.
+    fn replies_to(bytes: &[u8]) -> Vec<String> {
+        let (_term, events) = term_with_events(bytes);
+        let mut replies = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(RioEvent::PtyWrite(_, text)) => replies.push(text),
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        replies
+    }
+
+    /// Image tools ask before they send pictures (chafa, timg and img2sixel
+    /// need sixel; `kitten icat`, viu and yazi ask the Kitty protocol): the
+    /// engine answers them itself, which is why the pane keeps its usual
+    /// `TERM` and `TERM_PROGRAM`.
+    #[test]
+    fn image_tools_are_answered_as_a_graphics_terminal() {
+        let (escape, backslash) = (char::from(27), char::from(92));
+        // Primary device attributes: sixel is attribute 4.
+        assert_eq!(
+            replies_to(format!("{escape}[c").as_bytes()),
+            [format!("{escape}[?62;4;6;22;52c")]
+        );
+        // The Kitty graphics query, asked by `kitten icat` and viu.
+        assert_eq!(
+            replies_to(
+                format!("{escape}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA{escape}{backslash}").as_bytes()
+            ),
+            [format!("{escape}_Gi=31;OK{escape}{backslash}")]
+        );
+        // The terminal's capabilities, as timg asks for them: kitty's.
+        assert_eq!(
+            replies_to(format!("{escape}P+q544b{escape}{backslash}").as_bytes()),
+            [format!("{escape}P1+r544B=796573{escape}{backslash}")]
+        );
+        // The version names Rio, which yazi reads to pick its protocol; the
+        // number is the engine's, so only the shape is pinned.
+        let version = replies_to(format!("{escape}[>q").as_bytes());
+        assert_eq!(version.len(), 1, "{version:?}");
+        assert!(
+            version[0].starts_with(&format!("{escape}P>|Rio "))
+                && version[0].ends_with(&format!("{escape}{backslash}")),
+            "{}",
+            version[0]
+        );
+    }
+
+    /// A pasted image whose file is `path`, with a 2 x 2 picture.
+    fn pasted(path: &str) -> PastedImage {
+        PastedImage {
+            path: path.to_string(),
+            image: DecodedImage {
+                image: render_image(2, 2, &[0; 16]).unwrap(),
+                width: 2,
+                height: 2,
+            },
+        }
+    }
+
+    /// A pasted image's path as the visible rows show it: every place it
+    /// occurs, with the cells each run of it takes, across a soft wrap too.
+    #[test]
+    fn a_pasted_path_is_found_in_the_cells_it_runs_through() {
+        // 29 characters.
+        let path = "/tmp/gentle-shell-image-1.png";
+        let wide = term_with(format!("日{path}").as_bytes());
+        // After the two-cell glyph, 18 cells fit on the first row, 11 wrap.
+        assert_eq!(
+            path_spans(&wide.visible_rows(), &[pasted(path)]),
+            [PathSpan {
+                image: 0,
+                parts: vec![(0, 2, 18), (1, 0, 11)],
+            }]
+        );
+        // On the 20-wide terminal: 16 cells on the first row, then 13.
+        let wrapped = term_with(format!("abcd{path}").as_bytes());
+        assert_eq!(
+            path_spans(&wrapped.visible_rows(), &[pasted(path)]),
+            [PathSpan {
+                image: 0,
+                parts: vec![(0, 4, 16), (1, 0, 13)],
+            }]
+        );
+        // A longer name the path starts is still the path, as when the shell
+        // echoes it before more of the command; a path the rows only partly
+        // show is not a hit.
+        assert_eq!(
+            path_spans(
+                &term_with(b"cat /tmp/gentle-shell-image-1.png | x").visible_rows(),
+                &[pasted(path)]
+            )
+            .len(),
+            1
+        );
+        assert!(
+            path_spans(
+                &term_with(b"/tmp/gentle-shell-image-1.pn").visible_rows(),
+                &[pasted(path)]
+            )
+            .is_empty()
+        );
+    }
+
+    /// A pasted path stays plain text — the frame built with the pasted image
+    /// has the text, backgrounds and engine images of the frame built without
+    /// it — and is hovered over the run of its cells, from the pane's origin.
+    #[test]
+    fn a_pasted_path_stays_plain_text_and_is_hovered_over_its_cells() {
+        let path = "/tmp/gentle-shell-image-1.png";
+        let frame_of = |pasted: &[PastedImage]| {
+            build_frame(
+                &mut term_with(format!("cat {path} | x").as_bytes()),
+                &mut ImageStore::default(),
+                pasted,
+                None,
+                point(px(10.), px(20.)),
+                cell(true),
+                true,
+            )
+        };
+        let text = |frame: &Frame| {
+            frame
+                .batches
+                .iter()
+                .map(|batch| (batch.row, batch.col, batch.text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let plain = frame_of(&[]);
+        let frame = frame_of(&[pasted(path)]);
+        assert_eq!(text(&frame), text(&plain));
+        let rows: String = text(&plain)
+            .iter()
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(rows, format!("cat {path} | x"));
+        assert!(frame.backgrounds.is_empty() && frame.images.is_empty());
+        assert!(plain.paths.is_empty() && plain.path_bounds.is_empty());
+        assert_eq!(frame.paths.len(), 1);
+        assert_eq!(frame.paths[0].index, 0);
+        // The 20-wide test terminal: `cat ` then 16 cells of the path on row 0,
+        // the path's last 13 cells wrapped onto row 1.
+        assert_eq!(
+            frame.path_bounds,
+            vec![
+                (
+                    Bounds::new(point(px(42.), px(20.)), size(px(128.), px(16.))),
+                    0,
+                ),
+                (
+                    Bounds::new(point(px(10.), px(36.)), size(px(104.), px(16.))),
+                    0,
+                ),
+            ]
+        );
+    }
+
+    /// A path that soft-wraps is hovered on each of its rows: the pointer
+    /// rests on the second line of a path as on its first.
+    #[test]
+    fn the_wrapped_rest_of_a_pasted_path_is_hovered_too() {
+        let path = "/tmp/gentle-shell-image-1.png";
+        let frame = build_frame(
+            &mut term_with(format!("abcd{path}").as_bytes()),
+            &mut ImageStore::default(),
+            &[pasted(path)],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(
+            frame.path_bounds,
+            vec![
+                (
+                    Bounds::new(point(px(32.), px(0.)), size(px(128.), px(16.))),
+                    0,
+                ),
+                (
+                    Bounds::new(point(px(0.), px(16.)), size(px(104.), px(16.))),
+                    0,
+                ),
+            ]
+        );
+    }
+
     /// The wheel scrolls back through history and input returns to the
     /// prompt, as the pane always did with its 10 000 lines of scrollback.
     #[test]
@@ -2784,7 +4133,16 @@ mod tests {
         // the first row shows the line before the screen's.
         term.scroll_display(Scroll::Delta(3));
         assert_eq!(term.display_offset(), 3);
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let mut images = ImageStore::default();
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let first = frame
             .batches
             .iter()
@@ -2817,7 +4175,16 @@ mod tests {
     #[test]
     fn the_lines_left_to_the_font_and_block_elements_are_drawn_as_shapes() {
         let mut term = term_with("┄═╱▎x".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let mut images = ImageStore::default();
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         assert_eq!(frame.shapes.len(), 4);
         assert!(frame.boxes.is_empty(), "none of these is #680's");
         assert!(
@@ -2825,6 +4192,7 @@ mod tests {
             "only the letter is text"
         );
     }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn utf8_locale_fallback_only_when_no_locale_is_set() {
@@ -2861,5 +4229,349 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pane_tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::AppContext as _;
+    #[cfg(target_os = "macos")]
+    use gpui_kit::ClipboardItem;
+    use gpui_kit::{
+        Entity, Focusable as _, IntoElement, Modifiers, MouseButton, ParentElement as _, Render,
+        Styled as _, TestAppContext, VisualTestContext, Window, component::h_flex, div, point, px,
+    };
+
+    use super::TerminalView;
+    use crate::features::files::FileTreeView;
+
+    /// Where the shell says the helper is ready, and what the helper got.
+    const READY: &str = "dropped-ready";
+    const DROPPED: &str = "dropped-path";
+
+    /// A scratch folder holding `my report.pdf` and a `notes` folder: the
+    /// tree's root and the pane's, as in a workspace.
+    fn folder() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gs-terminal-drop-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("my report.pdf"), b"%PDF-1.7").unwrap();
+        dir
+    }
+
+    /// The pane beside the tree its rows are dragged from.
+    struct Host {
+        tree: Entity<FileTreeView>,
+        terminal: Entity<TerminalView>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .child(div().w(px(240.)).h_full().child(self.tree.clone()))
+                .child(div().flex_1().h_full().child(self.terminal.clone()))
+        }
+    }
+
+    fn host(cx: &mut TestAppContext, root: PathBuf) -> (Entity<Host>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::features::files::init(cx);
+        });
+        cx.add_window_view(|window, cx| {
+            let tree = cx.new(|cx| FileTreeView::new(root.clone(), window, cx));
+            let terminal = cx.new(|cx| TerminalView::new(root, window, cx));
+            Host { tree, terminal }
+        })
+    }
+
+    fn bounds(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        cx.run_until_parked();
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+    }
+
+    /// Drag the row drawn as `from` onto the pane, in steps, and let go there.
+    fn drag(cx: &mut VisualTestContext, from: &'static str) {
+        let start = bounds(cx, from).center();
+        let to = bounds(cx, "terminal-input").center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for step in 1..=6 {
+            let t = step as f32 / 6.;
+            let at = point(
+                start.x + (to.x - start.x) * t,
+                start.y + (to.y - start.y) * t,
+            );
+            cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Waits for the shell to write `expected` into the marker file of the
+    /// scratch folder, `$TMPDIR` for the shell too.
+    fn wait_for(marker: &str, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let actual = std::fs::read_to_string(std::env::temp_dir().join(marker));
+            if actual.as_deref().ok() == Some(expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{marker}: expected {expected:?}, got {actual:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A row dragged from the Files panel onto the pane types its path at
+    /// the prompt, quoted so the shell reads it as one word (the name has a
+    /// space), a folder's like a file's, and gives the pane the focus. In
+    /// its own process with a plain bash, since the pane spawns the login
+    /// shell.
+    #[gpui::test]
+    fn a_row_dropped_on_the_pane_types_its_path(cx: &mut TestAppContext) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::a_row_dropped_on_the_pane_types_its_path",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        // `record` writes how many words it got and the first one; it says
+        // when it is defined.
+        std::fs::write(
+            std::env::temp_dir().join("record.sh"),
+            r#"record() { printf '%s|%s' "$#" "$1" > "$TMPDIR/dropped-path"; }
+printf ok > "$TMPDIR/dropped-ready"
+"#,
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("source $TMPDIR/record.sh");
+        cx.simulate_keystrokes("enter");
+        wait_for(READY, "ok");
+
+        cx.simulate_input("record ");
+        drag(cx, "file-tree-row-my report.pdf");
+        let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle(cx));
+        assert!(
+            cx.update(|window, _| focus.is_focused(window)),
+            "the drop gives the pane the focus"
+        );
+        cx.simulate_keystrokes("enter");
+        wait_for(
+            DROPPED,
+            &format!("1|{}", dir.join("my report.pdf").display()),
+        );
+
+        cx.simulate_input("record ");
+        drag(cx, "file-tree-row-notes");
+        cx.simulate_keystrokes("enter");
+        wait_for(DROPPED, &format!("1|{}", dir.join("notes").display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⌘V is the program’s own Ctrl+V while a full-screen program runs (the
+    /// alternate screen) and didn’t ask to take pastes itself; one that
+    /// asked (bracketed paste), and a plain prompt, get the pane’s paste.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmd_v_is_ctrl_v_only_in_a_full_screen_program() {
+        use super::paste_sends_ctrl_v;
+
+        assert!(paste_sends_ctrl_v(true, false));
+        assert!(!paste_sends_ctrl_v(true, true));
+        assert!(!paste_sends_ctrl_v(false, false));
+    }
+
+    /// A program on the alternate screen gets ^V from ⌘V: the scratch shell
+    /// binds it to write a marker, so only a forwarded Ctrl+V reaches it.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_v_reaches_a_full_screen_program_as_ctrl_v(cx: &mut TestAppContext) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::cmd_v_reaches_a_full_screen_program_as_ctrl_v",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        std::fs::write(
+            std::env::temp_dir().join("cmd-v.sh"),
+            r#"handed() { printf ok > "$TMPDIR/cmd-v-handed"; }
+bind '"\C-v": "handed\n"'
+"#,
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        // A full-screen program: the alternate screen tells the pane so.
+        cx.simulate_input(
+            r#"source $TMPDIR/cmd-v.sh && printf '\033[?1049h' && printf ready > "$TMPDIR/cmd-v-ready""#,
+        );
+        cx.simulate_keystrokes("enter");
+        wait_for("cmd-v-ready", "ready");
+        // The pane reads the program's screen from the PTY, a loop turn later.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if host.read_with(cx, |host, cx| {
+                host.terminal
+                    .read(cx)
+                    .modes()
+                    .contains(super::Mode::ALT_SCREEN)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // ⌘V is the pane's Paste action; with an image (and no text) on the
+        // clipboard, a full-screen program without bracketed paste gets Ctrl+V.
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![gpui_kit::ClipboardEntry::Image(
+                    gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1, 2, 3]),
+                )],
+            });
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        wait_for("cmd-v-handed", "ok");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A full-screen program that asked for bracketed paste gets the paste
+    /// itself from ⌘V, not a Ctrl+V: the scratch shell reads what arrives
+    /// and writes it to a marker.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_v_pastes_into_a_full_screen_program_that_asked_for_paste(cx: &mut TestAppContext) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::cmd_v_pastes_into_a_full_screen_program_that_asked_for_paste",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        std::fs::write(
+            std::env::temp_dir().join("cmd-v-paste.sh"),
+            "printf '\\033[?1049h\\033[?2004h'\nprintf ready > \"$TMPDIR/cmd-v-paste-ready\"\nIFS= read -r line\nprintf '%s' \"$line\" > \"$TMPDIR/cmd-v-pasted\"\n",
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("source $TMPDIR/cmd-v-paste.sh");
+        cx.simulate_keystrokes("enter");
+        wait_for("cmd-v-paste-ready", "ready");
+        // The pane reads the program's screen from the PTY, a loop turn later.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if host.read_with(cx, |host, cx| {
+                host.terminal
+                    .read(cx)
+                    .modes()
+                    .contains(super::Mode::ALT_SCREEN)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("pasted words\n".to_string()));
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        // Between the brackets of a bracketed paste, as the program asked.
+        wait_for(
+            "cmd-v-pasted",
+            &format!("{}[200~pasted words", char::from(27)),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Plain text on the clipboard still pastes as text in a full-screen
+    /// program without bracketed paste (e.g. nano, less, htop) instead of
+    /// sending Ctrl+V.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_v_pastes_text_into_a_full_screen_program_without_bracketed_paste(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::cmd_v_pastes_text_into_a_full_screen_program_without_bracketed_paste",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        std::fs::write(
+            std::env::temp_dir().join("cmd-v-text.sh"),
+            "printf '\\033[?1049h'\nprintf ready > \"$TMPDIR/cmd-v-text-ready\"\nIFS= read -r line\nprintf '%s' \"$line\" > \"$TMPDIR/cmd-v-text-pasted\"\n",
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("source $TMPDIR/cmd-v-text.sh");
+        cx.simulate_keystrokes("enter");
+        wait_for("cmd-v-text-ready", "ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if host.read_with(cx, |host, cx| {
+                host.terminal
+                    .read(cx)
+                    .modes()
+                    .contains(super::Mode::ALT_SCREEN)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("plain words\n".to_string()));
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        wait_for("cmd-v-text-pasted", "plain words");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

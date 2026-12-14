@@ -30,7 +30,7 @@ sha2 = "0.11"
 # The terminal pane's engine: VT state machine, grid and PTY driver, and, with
 # the `graphics` feature, the Kitty, sixel and iTerm2 image protocols. The pane
 # paints the cells and the decoded images itself.
-rio-vt = { version = "0.5.32", default-features = false, features = ["pty"] }
+rio-vt = { version = "0.5.32", default-features = false, features = ["pty", "graphics"] }
 ignore = "0.4"
 ureq = { version = "3", features = ["platform-verifier"] }
 trash = "5"

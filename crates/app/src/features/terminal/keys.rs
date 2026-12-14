@@ -19,6 +19,10 @@ pub(crate) const CONTEXT: &str = "Terminal";
 
 actions!(terminal, [Complete, BackTab, Copy, Paste]);
 
+/// Ctrl+V, the paste key a program inside reads (pi, Gentle Shell): on macOS
+/// the pane hands ⌘V over as it while a full-screen program runs.
+pub(crate) const CTRL_V: &[u8] = b"\x16";
+
 /// A keystroke the terminal sends to the shell as if it were typed, through
 /// the same encoding as its other keys: the leader pressed twice delivers the
 /// leader itself (⌃Space twice is NUL).
