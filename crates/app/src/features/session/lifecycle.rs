@@ -454,6 +454,8 @@ impl SessionView {
         self.shutdown_backend();
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
+        self.awaiting_workspace_snapshot = false;
+        self.reconnecting = false;
         #[cfg(test)]
         if let Some(inert) = cx.try_global::<super::InertTestBackend>() {
             inert.0.set(inert.0.get() + 1);
@@ -701,19 +703,10 @@ impl SessionView {
                 this.backend.startup.spawned(resolved, spawned_at);
                 this.runs_on = Some(runs_on);
                 this.genui_mode = genui_mode;
-                this.sync_genui_mode(cx);
                 if let Some(path) = launched {
                     this.session_file = Some(path);
                 }
-                this.refresh_state(cx);
-                // Kept until the switch lands, so the window saves this
-                // path rather than the blank session it replaces.
-                if let Some(path) = this.backend.pending_session.clone() {
-                    this.open_session(path, cx);
-                }
-                if let Some(prompt) = this.backend.pending_prompt.take() {
-                    this.run_text(prompt, cx);
-                }
+                this.workspace_linked(cx);
                 cx.notify();
             });
             if ok.is_err() {
@@ -735,6 +728,31 @@ impl SessionView {
         });
         self.sync_chrome(cx);
         cx.notify();
+    }
+
+    pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
+        // The server already asked for state and messages. A loss before
+        // its snapshot would fail any requests we sent now, including a
+        // queued prompt or switch, even if the attachment later recovers.
+        if matches!(self.backend.status, BackendStatus::Ready(Link::Remote(_))) {
+            self.awaiting_workspace_snapshot = true;
+            self.remote_shown = None;
+            return;
+        }
+        self.sync_genui_mode(cx);
+        self.refresh_state(cx);
+        self.run_pending_actions(cx);
+    }
+
+    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+        // Kept until the switch lands, so the window saves this
+        // path rather than the blank session it replaces.
+        if let Some(path) = self.backend.pending_session.clone() {
+            self.open_session(path, cx);
+        }
+        if let Some(prompt) = self.backend.pending_prompt.take() {
+            self.run_text(prompt, cx);
+        }
     }
 
     /// Follow the other machine's session instead of starting a backend:
@@ -874,7 +892,7 @@ impl SessionView {
 
     /// Switch to `path` as soon as the backend is ready.
     pub fn resume_when_ready(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.link().is_some() {
+        if !self.awaiting_workspace_snapshot && self.link().is_some() {
             self.open_session(path, cx);
         } else {
             self.backend.pending_session = Some(path);

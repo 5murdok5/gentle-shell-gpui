@@ -219,6 +219,9 @@ pub struct SessionView {
     /// The tab asked this show to wake it: showing it again asks anew, and no
     /// frame of the same show asks twice.
     wake_asked: bool,
+    /// A Workspace agent on this machine's server starts with the state
+    /// and conversation in its first attachment snapshot.
+    awaiting_workspace_snapshot: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -571,6 +574,7 @@ impl SessionView {
             waking: None,
             wake_attempt: 0,
             wake_asked: false,
+            awaiting_workspace_snapshot: false,
             served: None,
             attach_served: false,
             served_file: None,

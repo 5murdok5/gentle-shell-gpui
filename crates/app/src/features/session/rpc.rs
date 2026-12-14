@@ -80,12 +80,13 @@ fn parse_commands(data: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A remote snapshot's conversation, as one hash: its session id and
+/// A remote snapshot's conversation, as one hash: its session id, offset and
 /// `messages`, so a later snapshot can tell whether it starts with them.
-fn conversation_key(session: &Value, messages: &[Value]) -> u64 {
+fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     let mut hasher = DefaultHasher::new();
     session.to_string().hash(&mut hasher);
+    omitted.hash(&mut hasher);
     for message in messages {
         message.to_string().hash(&mut hasher);
     }
@@ -1052,8 +1053,15 @@ impl SessionView {
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
-        self.request(json!({"type": "get_messages"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_messages"}), cx, |this, result, cx| {
+            let omitted = result.as_ref().ok().and_then(|data| {
+                let messages = data["messages"].as_array()?;
+                (data["omittedMessages"].as_u64()? > 0).then_some(messages.is_empty())
+            });
             this.messages_answered(result);
+            if let Some(empty) = omitted {
+                this.note_omitted_history(empty, cx);
+            }
         });
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
@@ -1070,7 +1078,8 @@ impl SessionView {
     /// A remote session's snapshot, on attaching or attaching again: its
     /// conversation and state replace the tab's (its open questions follow
     /// as UI requests), and the rest is asked through the session. Its
-    /// session file is its host's, so the tab keeps none. A snapshot that
+    /// session file belongs to the host: only a Workspace tab on this
+    /// computer's own server uses it. A snapshot that
     /// continues the conversation the tab shows (brought up to date after it
     /// fell behind, or reconnected: the same session, starting with the
     /// previous snapshot's messages) continues its view: the items are
@@ -1079,34 +1088,48 @@ impl SessionView {
     /// the view over. Whether a turn runs comes from the snapshot's state:
     /// the events that said so may never have reached the tab.
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
+        // The relay can lose the connection before the UI drains its queue.
+        // Leave startup actions for the attachment that can accept them.
+        if self.awaiting_workspace_snapshot
+            && let Some(Link::Remote(session)) = self.link()
+            && !session.current_snapshot(snapshot)
+        {
+            return;
+        }
         self.reconnecting = false;
         self.waking = None;
         // Image fetches sent before it may have been lost on the way.
         self.image_cache.retry_pending();
         let all = snapshot["messages"].as_array();
-        let messages = all.filter(|messages| !messages.is_empty());
+        let omitted = snapshot["omittedMessages"].as_u64().unwrap_or_default();
+        let messages = all.filter(|messages| !messages.is_empty() || omitted > 0);
         let session = &snapshot["state"]["sessionId"];
         // An empty conversation is the start of any one of the same session.
         // The previous snapshot's last message is left out: taken mid-turn,
         // it was still being written and comes back finished.
         let settled = |messages: &[Value]| messages.len().saturating_sub(1);
-        // The session file's conversation, shown while the agent woke, is
-        // the snapshot's own: kept, and left for `get_messages` to compare.
-        let preloaded = matches!(&self.backend.preload,
-            Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
+        // Startup compares the file in conversation_answered below. Otherwise
+        // keep a matching preload for an outstanding get_messages reply.
+        let starting = std::mem::take(&mut self.awaiting_workspace_snapshot);
+        let preloaded = !starting
+            && matches!(&self.backend.preload,
+                Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
         let continues = preloaded
             || !self.transcript.items.is_empty()
                 && all
                     .zip(self.remote_shown)
                     .is_some_and(|(messages, (count, key))| {
                         messages.len() >= count
-                            && conversation_key(session, &messages[..count]) == key
+                            && conversation_key(session, omitted, &messages[..count]) == key
                     });
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
-            (count, conversation_key(session, &messages[..count]))
+            (
+                count,
+                conversation_key(session, omitted, &messages[..count]),
+            )
         });
-        if !continues {
+        if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
             if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
@@ -1117,18 +1140,46 @@ impl SessionView {
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);
-        if let Some(messages) = messages {
+        if starting {
+            self.models.provisional = Provisional::Off;
+            self.backend.startup.state_answered(None);
+            self.session_file = snapshot["state"]["sessionFile"].as_str().map(PathBuf::from);
+            let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
+            if let Some(messages) = all {
+                self.conversation_answered(shown, messages);
+            }
+            self.backend.startup.messages_answered();
+            self.sync_genui_mode(cx);
+        } else if let Some(messages) = messages {
             self.apply_messages(messages);
             if continues {
                 self.transcript.take_dirty();
                 self.transcript.touch_all();
             }
         }
+        if omitted > 0 {
+            self.note_omitted_history(all.is_none_or(Vec::is_empty), cx);
+        }
         self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.refresh_stats(cx);
+        if starting {
+            self.refresh_model_default(cx);
+            self.run_pending_actions(cx);
+        }
+    }
+
+    fn note_omitted_history(&mut self, empty: bool, cx: &Context<Self>) {
+        // An ordinary empty reply leaves the previous view alone.
+        if empty {
+            self.transcript.load_messages(&[]);
+        }
+        self.transcript.notice(
+            NoticeLevel::Warning,
+            language::text(cx, "session.history.omitted"),
+        );
     }
 
     /// The backend's `get_messages` `result`. Its answer is the
@@ -1787,7 +1838,11 @@ impl SessionView {
     pub(super) fn sync_genui_mode(&mut self, cx: &mut Context<Self>) {
         let mode = crate::features::genui::mode::mode(cx);
         // A remote session keeps its host's mode.
-        if mode == self.genui_mode || self.link().is_none() || self.remote.is_some() {
+        if mode == self.genui_mode
+            || self.awaiting_workspace_snapshot
+            || self.link().is_none()
+            || self.remote.is_some()
+        {
             return;
         }
         self.genui_mode = mode;

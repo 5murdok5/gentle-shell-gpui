@@ -65,12 +65,27 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*)
       command=get_messages
+      if [ -f oversized ]; then
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"' "$id"
+        cat oversized
+        printf '"},{"role":"user","content":"recent"}]}}\n'
+        continue
+      fi
       if [ -f big-image ]; then
         big=$(head -c 300000 /dev/zero | tr '\0' A)
         data="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big\"}]}]}"
       else
         data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}"
       fi ;;
+    *'"type":"large-event"'*)
+      printf '{"type":"message_update","content":"'
+      cat oversized
+      printf '"}\n' ;;
+    *'"type":"large-reply"'*)
+      printf '{"type":"response","id":"%s","command":"large-reply","success":true,"data":"' "$id"
+      cat oversized
+      printf '"}\n'
+      continue ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -2318,6 +2333,134 @@ fn a_large_image_travels_by_reference_and_is_fetched_without_the_agent() {
         .unwrap();
     let missing = next(&client, "response");
     assert_eq!(missing["record"]["success"], false);
+}
+
+fn oversized_fixture(name: &str) -> (Scratch, Connection, String, String) {
+    let scratch = Scratch::new(name);
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let sibling = open_for_sweep(&client, &cwd);
+    let normal = attach_for_sweep(&client, &sibling);
+    assert_eq!(
+        normal["messages"],
+        json!([{"role":"user","content":"hello"}])
+    );
+    assert!(normal.get("omittedMessages").is_none());
+    let session = open_for_sweep(&client, &cwd);
+    (scratch, client, session, sibling)
+}
+
+fn oversized_payload(scratch: &Scratch) {
+    std::fs::write(
+        scratch.project().join("project/oversized"),
+        vec![b'x'; 32 * 1024 * 1024],
+    )
+    .unwrap();
+}
+
+fn assert_sibling_rpc(client: &Connection, sibling: &str) {
+    let reply = run_request(
+        client,
+        &relay::request(sibling, "still-live", json!({"type":"get_state"})),
+    );
+    assert_eq!(reply["session"], sibling);
+    assert_eq!(reply["record"]["id"], "still-live");
+    assert_eq!(reply["record"]["data"]["isStreaming"], false);
+}
+
+#[test]
+fn oversized_snapshot_preserves_recent_history_state_and_questions() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-snap");
+    let other = scratch.client();
+    attach_for_sweep(&other, &session);
+    run_request(
+        &other,
+        &relay::request(&session, "ask", json!({"type":"ask","tag":"q1"})),
+    );
+    oversized_payload(&scratch);
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["omittedMessages"], 1);
+    assert_eq!(
+        snapshot["messages"],
+        json!([{"role":"user","content":"recent"}])
+    );
+    assert_eq!(snapshot["state"]["isStreaming"], false);
+    assert_eq!(snapshot["questions"][0]["id"], "q1");
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_history_reply_keeps_both_ids_and_recent_messages() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-rpc");
+    attach_for_sweep(&client, &session);
+    let request = relay::request(&session, "history", json!({"type":"get_messages"}));
+    let normal = run_request(&client, &request);
+    assert_eq!(
+        normal["record"]["data"],
+        json!({"messages":[{"role":"user","content":"hello"}]})
+    );
+    let switch = json!({"type":"switch_session","sessionPath":"saved.jsonl"});
+    let switched = run_request(&client, &relay::request(&session, "switch", switch));
+    assert_eq!(switched["record"]["success"], true);
+    // A real suffix still spans many MiB. Keep complete messages in order,
+    // not just the final small entry or part of the oldest one.
+    let n = 11 * 1024 * 1024;
+    let payload =
+        ["a".repeat(n), "b".repeat(n), "c".repeat(n)].join(r#""},{"role":"user","content":""#);
+    let file = scratch.project().join("project/oversized");
+    std::fs::write(&file, &payload).unwrap();
+    let reply = run_request(&client, &request);
+    assert_eq!(reply["session"], session);
+    assert_eq!(reply["record"]["id"], "history");
+    assert_eq!(reply["record"]["success"], true);
+    let data = &reply["record"]["data"];
+    assert_eq!(data["omittedMessages"], 1);
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, byte) in messages.iter().zip(*b"bc") {
+        let content = message["content"].as_str().unwrap();
+        assert_eq!(content.len(), n);
+        assert!(content.bytes().all(|b| b == byte));
+    }
+    assert_eq!(messages[2]["content"], "recent");
+    assert!(std::fs::read(file).unwrap() == payload.as_bytes());
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_non_history_reply_returns_correlated_error() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-reply");
+    attach_for_sweep(&client, &session);
+    oversized_payload(&scratch);
+    let reply = run_request(
+        &client,
+        &relay::request(&session, "large", json!({"type":"large-reply"})),
+    );
+    assert_eq!(
+        reply,
+        json!({"type":"error","session":session,"id":"large","message":"session record exceeds the relay line limit"})
+    );
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_event_reports_only_its_session() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-event");
+    attach_for_sweep(&client, &session);
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "event",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type":"error","session":session,"message":"session record exceeds the relay line limit"})
+    );
+    assert_eq!(next(&client, "response")["id"], "event");
+    assert_sibling_rpc(&client, &sibling);
 }
 
 #[test]

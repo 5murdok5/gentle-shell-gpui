@@ -206,7 +206,12 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records).
+//!   questions (`extension_ui_request` records). If the full history would
+//!   exceed the line limit, the server sends a suffix of whole messages
+//!   and the count `omittedMessages` alongside `messages`. The same applies
+//!   inside `record.data` for a successful `get_messages` response. Other
+//!   oversized session records yield a session error with the request id
+//!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
@@ -3037,6 +3042,74 @@ pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
         })
         .collect();
     Some((path, entries))
+}
+
+/// Measure the exact compact JSON encoding without allocating a line or
+/// continuing past the transport limit. The newline is not part of it.
+struct Budget(usize);
+
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let used = bytes.len().min(self.0);
+        self.0 -= used;
+        Ok(used)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bound a server attachment's output before it reaches the shared socket.
+/// Only snapshots and successful history requests may lose older messages.
+pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
+    if serde_json::to_writer(Budget(super::LINE_LIMIT), &message).is_ok() {
+        return message;
+    }
+    if history && retain_recent_messages(&mut message) {
+        return message;
+    }
+    error(&message, "session record exceeds the relay line limit")
+}
+
+fn retain_recent_messages(message: &mut Value) -> bool {
+    let path = if message["type"] == "snapshot" {
+        ""
+    } else {
+        "/record/data"
+    };
+    let Some(data) = message.pointer_mut(path) else {
+        return false;
+    };
+    let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut messages = std::mem::take(messages);
+    // Reserve the entire envelope (including state, questions and both
+    // ids) and the widest possible omission count, then fill from newest.
+    let mut omitted = messages.len();
+    data["omittedMessages"] = json!(omitted);
+    let mut budget = Budget(super::LINE_LIMIT);
+    if serde_json::to_writer(&mut budget, &message).is_err() {
+        return false;
+    }
+    for item in messages.iter().rev() {
+        if omitted != messages.len() {
+            if budget.0 == 0 {
+                break;
+            }
+            budget.0 -= 1; // comma
+        }
+        if serde_json::to_writer(&mut budget, item).is_err() {
+            break;
+        }
+        omitted -= 1;
+    }
+    messages.drain(..omitted);
+    let data = message.pointer_mut(path).unwrap();
+    data["messages"] = Value::Array(messages);
+    data["omittedMessages"] = json!(omitted);
+    true
 }
 
 pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {

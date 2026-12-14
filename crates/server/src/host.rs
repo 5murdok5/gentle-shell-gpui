@@ -939,7 +939,12 @@ impl Drop for Forwarding {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<String, String>>>;
+struct PendingRequest {
+    id: String,
+    history: bool,
+}
+
+type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
 
 /// Whether an attachment's forwarder may still send. A send holds it, and
 /// it is closed before the client is told it was detached, so nothing the
@@ -2788,6 +2793,7 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
+        let history = command["type"] == "get_messages";
         self.wake_locked(session)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
@@ -2812,7 +2818,10 @@ impl Server {
             found.note_activity();
             ours
         };
-        pending.lock().unwrap().insert(ours, id);
+        pending
+            .lock()
+            .unwrap()
+            .insert(ours, PendingRequest { id, history });
         Ok(None)
     }
 
@@ -4097,7 +4106,7 @@ impl Forwarder {
                         record["data"].clone(),
                         questions,
                     );
-                    self.send(&snapshot)?;
+                    self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
                     }
@@ -4159,6 +4168,7 @@ impl Forwarder {
     /// this client's requests with its id back, an answer as `resolved`,
     /// anything else as an event. Other clients' responses are not sent.
     fn forward(&self, mut record: Value) -> Result<(), End> {
+        let mut history = false;
         let message = match record["type"].as_str() {
             Some("response") => {
                 if record["command"] == "get_messages" {
@@ -4169,7 +4179,7 @@ impl Forwarder {
                     return Err(End::Stopped);
                 };
                 let mut state = server.state.lock().unwrap();
-                let Some(id) = self.pending.lock().unwrap().remove(ours) else {
+                let Some(request) = self.pending.lock().unwrap().remove(ours) else {
                     return Ok(());
                 };
                 if let Some(session) = state.session(&self.session)
@@ -4178,7 +4188,9 @@ impl Forwarder {
                 {
                     session.sync_work();
                 }
-                wire::response(&self.session, &id, record)
+                drop(state);
+                history = request.history && record["success"] == true;
+                wire::response(&self.session, &request.id, record)
             }
             Some("extension_ui_response") => {
                 wire::resolved(&self.session, record["id"].as_str().unwrap_or_default())
@@ -4193,13 +4205,14 @@ impl Forwarder {
             },
             _ => wire::event(&self.session, record),
         };
-        self.send(&message)
+        self.send(message, history)
     }
 
     /// Send `message` once the client has caught up to [`WINDOW`], unless
     /// its backlog overflows, its connection closes, or its agent hibernated
     /// first.
-    fn send(&self, message: &Value) -> Result<(), End> {
+    fn send(&self, message: Value, history: bool) -> Result<(), End> {
+        let message = wire::bounded_session_message(message, history);
         while self.connection.unsent() > WINDOW {
             if self.gate.parked() {
                 return Err(End::Parked);
@@ -4211,7 +4224,7 @@ impl Forwarder {
             }
             std::thread::sleep(WAIT_STEP);
         }
-        self.gate.send(&self.connection, message)
+        self.gate.send(&self.connection, &message)
     }
 }
 

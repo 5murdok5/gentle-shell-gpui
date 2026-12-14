@@ -66,14 +66,19 @@ struct Played {
 }
 
 impl Played {
-    /// Follow session "7" through a loopback connection, attached.
-    fn attach(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
+    fn pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let tab = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (host, _) = listener.accept().unwrap();
         let tab = Connection::plain(Stream::Tcp(tab), MACHINE.into()).unwrap();
         let host = Connection::plain(Stream::Tcp(host), "tab".into()).unwrap();
+        (tab, host)
+    }
+
+    /// Follow session "7" through a loopback connection, attached.
+    fn attach(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
+        let (tab, host) = Self::pair();
         let (session, items) = RemoteSession::new("7");
         session.attach(Arc::new(tab));
         view.update(cx, |view, _| {
@@ -142,6 +147,120 @@ impl Played {
             .map(|document| document["params"].clone())
             .collect()
     }
+}
+
+/// Losing the link after the relay queues its snapshot but before the UI
+/// drains it must leave the startup action for the live attachment.
+#[gpui::test]
+fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
+    use super::super::state::{Preload, Provisional};
+
+    let (tab, cx) = super::tab(cx);
+    let mut played = Played::attach(&tab, cx);
+    tab.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.models.provisional = Provisional::Reading;
+        view.backend.pending_prompt = Some("!echo queued".into());
+        view.workspace_linked(cx);
+    });
+    let session = played.session.clone();
+    let stale = |message: &Value| {
+        assert_eq!(message["type"], "attach");
+        session.deliver(&relay::snapshot(
+            "7",
+            json!([]),
+            json!({"sessionFile": "stale.jsonl"}),
+            vec![],
+        ));
+        session.lost();
+        Vec::new()
+    };
+    played.play(&tab, cx, &stale, |cx| {
+        tab.read_with(cx, |view, _| view.reconnecting)
+    });
+    tab.read_with(cx, |view, _| {
+        assert_eq!(view.backend.pending_prompt.as_deref(), Some("!echo queued"));
+        assert!(view.transcript.items.is_empty());
+        assert!(view.backend_booting());
+    });
+
+    // A replacement may already be ready by the time the UI drains the
+    // previous attachment. Its readiness must not validate the stale path.
+    let (old, _old_host) = Played::pair();
+    played.session.attach(Arc::new(old));
+    played.session.deliver(&relay::snapshot(
+        "7",
+        json!([]),
+        json!({"sessionFile": "older.jsonl"}),
+        vec![],
+    ));
+    played.session.lost();
+    let (connection, host) = Played::pair();
+    played.host = host.incoming();
+    played._host = host;
+    played.session.attach(Arc::new(connection));
+    let snapshot = relay::snapshot(
+        "7",
+        json!([{"role": "user", "content": "saved"}]),
+        json!({"sessionFile": "saved.jsonl", "thinkingLevel": "high"}),
+        vec![],
+    );
+    played.session.deliver(&snapshot);
+    tab.update_in(cx, |view, window, cx| {
+        view.handle_batch([played.items.try_recv().unwrap()], window, cx);
+        assert_eq!(view.backend.pending_prompt.as_deref(), Some("!echo queued"));
+        assert!(view.session_file().is_none());
+    });
+    let answer = |message: &Value| {
+        if message["type"] == "attach" {
+            Vec::new()
+        } else {
+            studio(message)
+        }
+    };
+    played.play(&tab, cx, &answer, |cx| {
+        tab.read_with(cx, |view, _| {
+            !view.reconnecting && view.active_shell.is_none()
+        })
+    });
+    tab.read_with(cx, |view, _| {
+        assert_eq!(view.session_file(), Some("saved.jsonl".into()));
+        assert_eq!(view.models.thinking, "high");
+        assert_eq!(view.models.provisional, Provisional::Off);
+        assert_eq!(view.backend.preload, Preload::Off);
+        assert!(view.backend.pending_prompt.is_none());
+        assert_eq!(view.transcript.items.len(), 2);
+    });
+
+    // A request sent after processing another snapshot fences the wire:
+    // any duplicate startup command would reach the host before it.
+    played.session.deliver(&snapshot);
+    tab.update_in(cx, |view, window, cx| {
+        view.handle_batch([played.items.try_recv().unwrap()], window, cx);
+    });
+    let barrier = std::cell::Cell::new(false);
+    let _response = played.session.request(json!({"type": "get_state"}));
+    played.play(
+        &tab,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_state" {
+                barrier.set(true);
+            }
+            studio(message)
+        },
+        |_| barrier.get(),
+    );
+    let commands: Vec<_> = played
+        .sent
+        .iter()
+        .filter(|message| message["command"]["type"] == "bash")
+        .map(|message| &message["command"])
+        .collect();
+    assert_eq!(
+        commands,
+        [&json!({"type": "bash", "command": "echo queued", "excludeFromContext": false})]
+    );
 }
 
 /// One of [`MACHINE`]'s saved sessions, as its Gentle Shell lists it.
@@ -337,6 +456,128 @@ fn resume_on_a_remote_tab_lists_and_switches_on_its_machine(cx: &mut TestAppCont
         [json!({"id": "b", "scope": "project"})]
     );
     assert_eq!(*asked.borrow(), ["close"]);
+}
+
+#[gpui::test]
+fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+
+    let (view, cx) = super::tab_in(cx, PathBuf::from(FOLDER));
+    view.update(cx, |view, cx| {
+        view.follow_served(Some("7".into()));
+        crate::shared::language::use_for_test("es", cx);
+    });
+    let mut played = Played::attach(&view, cx);
+    view.update(cx, |view, cx| view.workspace_linked(cx));
+    let initial = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!([{"role":"user", "content":"anterior"}]);
+            replies[0]["omittedMessages"] = json!(2);
+        }
+        replies
+    };
+    played.play(&view, cx, &initial, |cx| probed(&view, cx));
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.transcript.items.as_slice(),
+            [Item::User { text, .. }, Item::Notice { level: NoticeLevel::Warning, .. }]
+            if text == "anterior"));
+    });
+    let (screen, asked) = resume(&view, cx);
+    played.play(&view, cx, &studio, |cx| lists(&screen, 2, cx));
+    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    let selected = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({
+                "messages": [{"role":"user", "content":"elegida"}], "omittedMessages": 1
+            });
+        }
+        replies
+    };
+    played.play(&view, cx, &selected, |cx| {
+        !asked.borrow().is_empty() && view.read_with(cx, |view, _| view.transcript.items.len() == 2)
+    });
+    assert_eq!(*asked.borrow(), ["close"]);
+    assert_eq!(played.asked("switch_session"), [json!({"id":"b"})]);
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.transcript.items.as_slice(),
+            [Item::User { text, .. }, Item::Notice { level: NoticeLevel::Warning, text: warning }]
+            if text == "elegida" && warning == "Se omitieron mensajes porque la conversación era demasiado grande para cargarla completa. La conversación completa sigue guardada en el disco."));
+    });
+}
+
+#[gpui::test]
+fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    const WARNING: &str = "Some messages were left out because the conversation was too large to load in full. The full conversation is still saved on disk.";
+    let suffix = json!([{"role":"user", "content":"latest"}]);
+    let history = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = suffix.clone();
+            replies[0]["omittedMessages"] = json!(2);
+        } else if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({"messages": suffix, "omittedMessages": 2});
+        }
+        replies
+    };
+    let check_suffix = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.transcript.items.as_slice(),
+                [Item::User { text, .. }, Item::Notice { level: NoticeLevel::Warning, text: warning }]
+                if text == "latest" && warning == WARNING));
+        });
+    };
+    played.play(&view, cx, &history, |cx| probed(&view, cx));
+    check_suffix(cx);
+    // Workspace startup requests the same history after the snapshot.
+    view.update(cx, |view, cx| {
+        view.transcript.notice(NoticeLevel::Info, "stale".into());
+        view.refresh_state(cx);
+    });
+    played.play(&view, cx, &history, |cx| {
+        view.read_with(cx, |view, _| view.transcript.items.len() == 2)
+    });
+    check_suffix(cx);
+
+    let (screen, asked) = resume(&view, cx);
+    played.play(&view, cx, &studio, |cx| lists(&screen, 2, cx));
+    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    let empty = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({"messages": [], "omittedMessages": 1});
+        }
+        replies
+    };
+    played.play(&view, cx, &empty, |cx| {
+        !asked.borrow().is_empty()
+            && view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+    });
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.transcript.items.as_slice(),
+            [Item::Notice { level: NoticeLevel::Warning, text }]
+            if text == WARNING));
+    });
+
+    // A complete reply from an older host carries no omission metadata.
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    let full = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({"messages": suffix});
+        }
+        replies
+    };
+    played.play(&view, cx, &full, |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.transcript.items.as_slice(), [Item::User { text, .. }] if text == "latest")
+        })
+    });
 }
 
 /// `/resume` on `view` says why it lists nothing, naming [`MACHINE`], and

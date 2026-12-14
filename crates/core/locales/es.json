@@ -1074,6 +1074,7 @@
   "session.dialogs.yes": "Sí",
   "session.history.blocked": "Envía o quita el texto pegado y las imágenes antes de recuperar un prompt.",
   "session.history.empty": "Ningún prompt coincide.",
+  "session.history.omitted": "Se omitieron mensajes porque la conversación era demasiado grande para cargarla completa. La conversación completa sigue guardada en el disco.",
   "session.history.section": "Historial de prompts · este agente",
   "session.permissions.applies_now": "Se aplica ahora a esta conversación y a las nuevas.",
   "session.permissions.mode_auto": "Auto",
