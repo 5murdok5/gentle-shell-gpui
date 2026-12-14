@@ -254,6 +254,105 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn custom_leader_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let (workspace, mut cx) = drawn_workspaces(
+            cx,
+            vec![space_with("A", &[]), space_with("B", &[])],
+            0,
+            1000.,
+            1.,
+        );
+        tracked_panes(&mut cx);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(Default::default()));
+            crate::shared::vim_keys::set_for_test(true, cx);
+            let keys = gentle_core::keymap::parse(
+                r#"{"leader":"ctrl-a","bindings":[{"keys":"ctrl-a","action":null,"context":"Input"}]}"#,
+            );
+            crate::app::bind_keys_from(keys, cx);
+            workspace.update(cx, |ws, cx| {
+                leader::watch_leader_keys(cx.weak_entity(), cx).detach();
+                ws.focus_active(window, cx);
+            });
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    fn choose_tab(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        key: &str,
+        expected: PaneKind,
+    ) {
+        assert_eq!(tabs_shown(workspace, cx), 0);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(workspace.read(cx).which_key_hint(cx).is_some());
+        });
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let ws = workspace.read(cx);
+            assert!(ws.leader.is_none());
+            assert_eq!(ws.space().unwrap().tabs.len(), 1, "ctrl-a {key}");
+            assert_eq!(ws.panes[&ws.focused_pane().unwrap()].item.kind, expected);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn custom_leader_opens_tabs_in_an_empty_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = custom_leader_workspace(cx);
+        choose_tab(&workspace, &mut cx, "t", PaneKind::Terminal);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx));
+        });
+        choose_tab(&workspace, &mut cx, "c", PaneKind::Agent);
+    }
+
+    fn focus_name_field(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        use super::super::menu::WorkspaceMenuSource;
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.start_workspace_rename(0, WorkspaceMenuSource::Chip, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.context_stack().iter().any(|c| c.contains("Input")));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn custom_leader_from_an_empty_workspace_name_field(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = custom_leader_workspace(cx);
+        focus_name_field(&workspace, &mut cx);
+        choose_tab(&workspace, &mut cx, "t", PaneKind::Terminal);
+    }
+
+    #[gpui_kit::test]
+    fn custom_leader_from_an_empty_workspace_name_after_last_close(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = custom_leader_workspace(cx);
+        choose_tab(&workspace, &mut cx, "t", PaneKind::Terminal);
+        cx.update(|window, cx| {
+            cx.set_global(Choice(LastTabClose::KeepOpen));
+            workspace.update(cx, |ws, cx| {
+                ws.close_tab_by_id(ws.tab().unwrap().id, window, cx);
+            });
+        });
+        focus_name_field(&workspace, &mut cx);
+        choose_tab(&workspace, &mut cx, "c", PaneKind::Agent);
+    }
+
     fn tabs_shown(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> usize {
         workspace.read_with(cx, |ws: &Workspace, _: &gpui_kit::App| {
             ws.space().map_or(0, |space| space.tabs.len())

@@ -138,6 +138,15 @@ impl Workspace {
                     // Restore the original focus/scope before dispatch; an
                     // action may move focus elsewhere.
                     self.cancel_leader(window, cx);
+                    // Parking focus can dismiss the workspace rename field.
+                    // Its handle survives, but the action can no longer reach
+                    // the empty workspace through it.
+                    if self.tab().is_none()
+                        && !window.is_action_available(action.as_ref(), cx)
+                        && window.is_action_available_in(action.as_ref(), &self.focus)
+                    {
+                        self.focus.focus(window, cx);
+                    }
                     window.dispatch_action(action, cx);
                 }
             }
