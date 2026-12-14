@@ -1236,20 +1236,6 @@ impl TerminalView {
         }
     }
 
-    /// A row dragged from the Files panel onto the pane: its path typed at
-    /// the prompt like a paste (bracketed when the shell asked), quoted so
-    /// the shell reads it as one word, and the pane takes the focus for
-    /// what the user types next. The tree took it when the drag began.
-    fn drop_file(&mut self, drag: &FileDrag, window: &mut Window, cx: &mut Context<Self>) {
-        self.drop_first_interrupt(cx);
-        window.focus(&self.focus_handle, cx);
-        let path = self.shell_side_path(&drag.path);
-        // A backend's shell is a POSIX one, wherever it runs.
-        let windows = self.local_shell && cfg!(windows);
-        let text = gentle_core::paths::shell_path(&path, windows);
-        self.paste_text(&text, cx);
-    }
-
     /// Plain Tab is the shell's completion. The window's Root binds Tab to
     /// focus traversal, but the terminal's own binding outranks it (a deeper
     /// key context), so the key arrives here with the focus still in the pane.
@@ -2209,7 +2195,9 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::on_scroll_event))
             .on_hover(cx.listener(Self::on_hover))
             .drag_over::<FileDrag>(|style, _, _, _| style.bg(ui::surface_hover()))
-            .on_drop(cx.listener(Self::drop_file))
+            .on_drop(cx.listener(|this, drag: &FileDrag, window, cx| {
+                this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
+            }))
             .child(grid)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
@@ -2291,10 +2279,17 @@ mod tests {
         ImageStore, Listener, PastedImage, SCROLLBACK_LINES, build_frame, path_spans, render_image,
         same_advance, windows_argv,
     };
-    use gpui_kit::{Bounds, point, px, size};
+    use crate::features::files::FileDrag;
+    use gpui_kit::component::h_flex;
+    use gpui_kit::{
+        AppContext as _, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        StatefulInteractiveElement as _, Styled as _, VisualTestContext, Window, div, point, px,
+        size,
+    };
     use rio_vt::ansi::CursorShape;
     use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, UpdateQueues};
     use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
+    use rio_vt::corcovado::channel;
     use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
@@ -2700,6 +2695,313 @@ mod tests {
         assert!(
             screen.contains(wsl_path),
             "WSL pasted image path not typed: {screen:?}"
+        );
+    }
+
+    // ── A row dragged from the Files panel onto a pane ───────────────────
+
+    /// A row a test drags from the Files panel, beside the pane it drops on.
+    struct DropHost {
+        terminal: gpui_kit::Entity<super::TerminalView>,
+        files: Vec<FileDrag>,
+    }
+
+    const ROW_0: &str = "gs-test-file-row-0";
+    const ROW_1: &str = "gs-test-file-row-1";
+
+    impl Render for DropHost {
+        fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .children(
+                    self.files.iter().enumerate().map(|(i, drag)| {
+                        drag_row(if i == 0 { ROW_0 } else { ROW_1 }, drag.clone())
+                    }),
+                )
+                .child(div().flex_1().h_full().child(self.terminal.clone()))
+        }
+    }
+
+    /// A row that drags `drag`, as the Files panel's rows do.
+    fn drag_row(selector: &'static str, drag: FileDrag) -> impl IntoElement {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .w(px(120.))
+            .h(px(24.))
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+    }
+
+    /// A window with Files-panel rows to drag and the pane they drop on,
+    /// built by `make`.
+    fn drop_window(
+        cx: &mut gpui::TestAppContext,
+        files: Vec<FileDrag>,
+        make: impl FnOnce(
+            &mut Window,
+            &mut gpui_kit::Context<super::TerminalView>,
+        ) -> super::TerminalView,
+    ) -> (gpui_kit::Entity<DropHost>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| make(&mut *window, cx));
+            let host = cx.new(|_| DropHost { terminal, files });
+            built = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        (built.expect("the drop host was built"), cx)
+    }
+
+    fn bounds(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        cx.run_until_parked();
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+    }
+
+    /// Drag the row drawn as `from` onto the middle of the pane, in steps,
+    /// as a hand would, and let go there.
+    fn drag_file_row(cx: &mut VisualTestContext, from: &'static str) {
+        let start = bounds(cx, from).center();
+        let to = bounds(cx, "terminal-input").center();
+        cx.simulate_mouse_down(
+            start,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        for step in 1..=6 {
+            let t = step as f32 / 6.;
+            let at = point(
+                start.x + (to.x - start.x) * t,
+                start.y + (to.y - start.y) * t,
+            );
+            cx.simulate_mouse_move(
+                at,
+                Some(gpui_kit::MouseButton::Left),
+                gpui_kit::Modifiers::none(),
+            );
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// A shell that only waits, so the pane's own shell neither writes nor
+    /// exits while the test reads the bytes the pane hands its PTY.
+    #[cfg(unix)]
+    fn waiting_shell() -> (String, Vec<String>) {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exec sleep 30".to_string()],
+        )
+    }
+
+    #[cfg(windows)]
+    fn waiting_shell() -> (String, Vec<String>) {
+        (
+            "cmd.exe".to_string(),
+            vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                "ping -n 31 127.0.0.1 >nul".to_string(),
+            ],
+        )
+    }
+
+    fn waiting_argv() -> Vec<String> {
+        let (program, args) = waiting_shell();
+        std::iter::once(program).chain(args).collect()
+    }
+
+    /// A pane beside a Files-panel row, its PTY replaced by a channel the
+    /// test reads: the exact bytes the pane types. `backend` is the pane's
+    /// backend argv (`None`: this computer's own shell, cmd on Windows).
+    fn captured_pane(
+        cx: &mut gpui::TestAppContext,
+        backend: Option<Vec<String>>,
+        files: Vec<FileDrag>,
+    ) -> (
+        gpui_kit::Entity<DropHost>,
+        &mut VisualTestContext,
+        channel::Receiver<rio_vt::event::Msg>,
+    ) {
+        let (tx, rx) = channel::channel::<rio_vt::event::Msg>();
+        let (host, cx) = drop_window(cx, files, move |window, cx| {
+            let mut view = super::TerminalView::build(
+                super::Launch::Pty(std::env::temp_dir(), backend, waiting_shell),
+                window,
+                cx,
+            );
+            // Stop the real shell the pane started; the test reads what the
+            // pane hands its PTY instead.
+            if let Some(real) = view.pty.take() {
+                let _ = real.send(rio_vt::event::Msg::Shutdown);
+            }
+            view.pty = Some(tx);
+            // No backend translation: the path is typed as this computer
+            // spells it, on every platform.
+            view.cwd = None;
+            view
+        });
+        (host, cx, rx)
+    }
+
+    /// Every byte the pane typed into its PTY.
+    fn typed_bytes(rx: &channel::Receiver<rio_vt::event::Msg>) -> Vec<u8> {
+        let mut typed = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let rio_vt::event::Msg::Input(bytes) = msg {
+                typed.extend_from_slice(&bytes);
+            }
+        }
+        typed
+    }
+
+    /// A row dragged from the Files panel onto a local pane types its path
+    /// at the prompt followed by one space, so the next dropped row does not
+    /// glue onto it: plain and with a space, on every shell.
+    #[gpui::test]
+    fn a_file_row_dropped_on_a_local_pane_types_its_path_and_a_space(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (plain, spaced, expected_plain, expected_spaced) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from(r"C:\notes.txt"),
+                std::path::PathBuf::from(r"C:\my report.pdf"),
+                r"C:\notes.txt ",
+                r#""C:\my report.pdf" "#,
+            )
+        } else {
+            (
+                std::path::PathBuf::from("/tmp/notes.txt"),
+                std::path::PathBuf::from("/tmp/my report.pdf"),
+                r"/tmp/notes.txt ",
+                r"/tmp/my\ report.pdf ",
+            )
+        };
+        let (_host, cx, rx) = captured_pane(
+            cx,
+            None,
+            vec![
+                FileDrag::new(plain, "notes.txt", false),
+                FileDrag::new(spaced, "my report.pdf", false),
+            ],
+        );
+
+        drag_file_row(cx, ROW_0);
+        assert_eq!(
+            String::from_utf8_lossy(&typed_bytes(&rx)),
+            expected_plain,
+            "a plain name must be typed with its trailing space"
+        );
+
+        drag_file_row(cx, ROW_1);
+        assert_eq!(
+            String::from_utf8_lossy(&typed_bytes(&rx)),
+            expected_spaced,
+            "a name with a space must be quoted and typed with its trailing space"
+        );
+    }
+
+    /// A name with a line end is typed as `$'...'` on a POSIX shell so the
+    /// line end never reaches it: the rest of the name cannot run as a
+    /// command. A WSL, SSH or remote pane gets this on Windows too.
+    #[gpui::test]
+    fn a_file_row_with_a_control_character_dropped_on_a_posix_pane_is_ansi_c_quoted(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (path, expected) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("C:\\tmp\\line\nbreak.txt"),
+                "$'C:\\\\tmp\\\\line\\nbreak.txt' ",
+            )
+        } else {
+            (
+                std::path::PathBuf::from("/tmp/line\nbreak.txt"),
+                "$'/tmp/line\\nbreak.txt' ",
+            )
+        };
+        let (_host, cx, rx) = captured_pane(
+            cx,
+            Some(waiting_argv()),
+            vec![FileDrag::new(path, "line\nbreak.txt", false)],
+        );
+
+        drag_file_row(cx, ROW_0);
+        let typed = typed_bytes(&rx);
+        assert_eq!(
+            String::from_utf8_lossy(&typed),
+            expected,
+            "a line end in the name must be ANSI-C quoted, not typed raw"
+        );
+        assert!(
+            typed.iter().all(|byte| !byte.is_ascii_control()),
+            "a raw control byte reached the PTY: {typed:?}"
+        );
+    }
+
+    /// A row dragged from the Files panel onto a remote (relay) pane is
+    /// skipped like Finder's files: no local path is typed into another
+    /// machine's shell, and a short notice explains why.
+    #[gpui::test]
+    fn a_file_row_dropped_on_a_remote_pane_is_skipped_with_a_notice(cx: &mut gpui::TestAppContext) {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::component::WindowExt as _;
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (_host, cx) = drop_window(
+            cx,
+            vec![FileDrag::new(
+                std::path::PathBuf::from("/tmp/My Local File.txt"),
+                "My Local File.txt",
+                false,
+            )],
+            move |window, cx| {
+                let terminal =
+                    crate::features::remote::RelayTerminal::for_test(connection, "shell");
+                super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+            },
+        );
+
+        drag_file_row(cx, ROW_0);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("My Local File"),
+            "relay drop must not send local host paths over the relay: {sent:?}"
+        );
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(
+            notices, 1,
+            "relay drop must show a short notice explaining why it was skipped"
         );
     }
 
