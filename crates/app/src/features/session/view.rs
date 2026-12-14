@@ -884,6 +884,7 @@ impl SessionView {
         };
         let command = serde_json::json!({"type": "get_image", "ref": &*reference});
         self.request(command, cx, move |this, result, cx| {
+            let result_error = result.as_ref().err().map(|error| format!("{error:#}"));
             let fetched = result.ok().and_then(|data| {
                 let bytes = data["data"].as_str()?;
                 let mime_type = data["mimeType"].as_str().unwrap_or(&image.mime_type);
@@ -893,9 +894,15 @@ impl SessionView {
                     ..image.clone()
                 })
             });
-            match fetched {
-                Some(fetched) => this.decode_images(vec![fetched], cx),
-                None => this.image_cache.finish(vec![(image.key, None)]),
+            match (fetched, result_error) {
+                (Some(fetched), _) => this.decode_images(vec![fetched], cx),
+                // The server no longer has it: shown as missing.
+                (None, Some(error)) if error.contains(pi_rpc::remote::relay::IMAGE_GONE) => {
+                    this.image_cache.finish(vec![(image.key, None)]);
+                }
+                // Lost on the way (a reconnect): asked again once the session
+                // is followed again (`retry_pending`).
+                (None, _) => {}
             }
         });
     }

@@ -1089,6 +1089,8 @@ impl SessionView {
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         self.reconnecting = false;
         self.waking = None;
+        // Image fetches sent before it may have been lost on the way.
+        self.image_cache.retry_pending();
         let all = snapshot["messages"].as_array();
         let messages = all.filter(|messages| !messages.is_empty());
         let session = &snapshot["state"]["sessionId"];
