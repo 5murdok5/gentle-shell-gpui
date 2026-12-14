@@ -1,7 +1,7 @@
 //! Terminal graphics decoded by rio-vt (Kitty, sixel, iTerm2) and painted
 //! into GPUI layers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gpui_kit::{Bounds, Corners, Pixels, RenderImage, Window, point, px, size};
@@ -19,9 +19,13 @@ use rio_vt::crosswords::style::Style;
 
 use super::Listener;
 /// The most an image may be on a side, in pixels, for the pane to convert
-/// it: conversion runs on the UI thread, and the engine takes images of up
-/// to 10000 x 10000.
+/// it: the engine takes images of up to 10000 x 10000.
 pub(super) const MAX_IMAGE_SIDE: usize = 4096;
+
+/// The pixels of all the images a pane keeps at once, as GPUI uploads them:
+/// over it, the ones that arrived first go. The engine keeps up to 320 MB of
+/// its own; this is the pane's copy.
+pub(super) const PANE_IMAGE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// Whether the pane converts an image this big.
 pub(super) fn within_image_cap(width: usize, height: usize) -> bool {
@@ -31,10 +35,21 @@ pub(super) fn within_image_cap(width: usize, height: usize) -> bool {
 /// The images the engine decoded, by the keys it addresses them with (a
 /// Kitty image id, or a sixel/iTerm2 graphic id above `1 << 32`), and the
 /// ones it dropped since the last repaint: their textures are freed then.
-#[derive(Default)]
+/// Their pixels are converted off the UI thread: `update` hands the ones to
+/// convert over, `converted` takes the results back.
 pub(super) struct ImageStore {
     pub(super) images: HashMap<u64, DecodedImage>,
     pub(super) dropped: Vec<Arc<RenderImage>>,
+    /// The keys by when their pixels arrived: the first is the first to go
+    /// over the budget.
+    arrival_order: VecDeque<u64>,
+    /// The pixels the kept images hold.
+    bytes: usize,
+    budget: usize,
+    /// The conversion asked last for each key: the result of an older one is
+    /// stale, since the key was uploaded again meanwhile.
+    conversions: HashMap<u64, u64>,
+    next_conversion: u64,
 }
 
 pub(super) struct DecodedImage {
@@ -43,44 +58,151 @@ pub(super) struct DecodedImage {
     pub(super) height: usize,
 }
 
+/// An image the engine decoded, on its way to its conversion off the UI
+/// thread; `conversion` tells its result apart from an older one of its key.
+pub(super) struct RawImage {
+    key: u64,
+    conversion: u64,
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+/// What the conversion of a `RawImage` came to: `None` when its pixels
+/// don't make an image.
+pub(super) struct ConvertedImage {
+    key: u64,
+    conversion: u64,
+    image: Option<DecodedImage>,
+}
+
+impl Default for ImageStore {
+    fn default() -> Self {
+        Self {
+            images: HashMap::new(),
+            dropped: Vec::new(),
+            arrival_order: VecDeque::new(),
+            bytes: 0,
+            budget: PANE_IMAGE_BUDGET_BYTES,
+            conversions: HashMap::new(),
+            next_conversion: 0,
+        }
+    }
+}
+
 impl ImageStore {
-    /// Keeps what an update from the engine carries and forgets what it
-    /// removed; the same key uploaded again replaces its pixels.
-    pub(super) fn update(&mut self, queues: UpdateQueues) {
+    /// Forgets what an update from the engine removed, and hands over its
+    /// images for their conversion off the UI thread; their results come
+    /// back through `converted`.
+    pub(super) fn update(&mut self, queues: UpdateQueues) -> Vec<RawImage> {
+        let mut raw = Vec::new();
         for key in queues.remove_queue {
-            if let Some(old) = self.images.remove(&key) {
-                self.dropped.push(old.image);
-            }
+            self.remove(key);
         }
         for (image_id, data) in queues.pending_images {
-            self.keep(u64::from(image_id), data.width, data.height, &data.pixels);
+            raw.extend(self.enqueue(u64::from(image_id), data.width, data.height, data.pixels));
         }
         for data in queues.pending {
-            self.keep(
+            raw.extend(self.enqueue(
                 (1 << 32) + data.id.get(),
                 data.width,
                 data.height,
-                &data.pixels,
-            );
+                data.pixels,
+            ));
+        }
+        raw
+    }
+
+    /// `pixels` are the next pixels of `key`. One the pane can't show takes
+    /// the old image with it, rather than leaving it to keep painting.
+    fn enqueue(
+        &mut self,
+        key: u64,
+        width: usize,
+        height: usize,
+        pixels: Vec<u8>,
+    ) -> Option<RawImage> {
+        self.next_conversion += 1;
+        self.conversions.insert(key, self.next_conversion);
+        if !within_image_cap(width, height) {
+            self.remove(key);
+            return None;
+        }
+        Some(RawImage {
+            key,
+            conversion: self.next_conversion,
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Takes the conversions as they come back. A key uploaded again since
+    /// its conversion was asked keeps its newest pixels: the older result is
+    /// passed over. A replacement that didn't convert takes the old image
+    /// with it.
+    pub(super) fn converted(&mut self, images: Vec<ConvertedImage>) {
+        for image in images {
+            if self.conversions.get(&image.key) != Some(&image.conversion) {
+                continue;
+            }
+            // The conversion is settled: its key holds no in-flight count.
+            self.conversions.remove(&image.key);
+            self.remove(image.key);
+            if let Some(decoded) = image.image {
+                self.keep(image.key, decoded);
+            }
         }
     }
 
-    fn keep(&mut self, key: u64, width: usize, height: usize, pixels: &[u8]) {
-        if !within_image_cap(width, height) {
-            return;
-        }
-        let Some(image) = render_image(width, height, pixels) else {
-            return;
-        };
-        let decoded = DecodedImage {
-            image,
-            width,
-            height,
-        };
-        if let Some(old) = self.images.insert(key, decoded) {
-            self.dropped.push(old.image);
+    fn keep(&mut self, key: u64, decoded: DecodedImage) {
+        self.bytes += decoded.width * decoded.height * 4;
+        self.arrival_order.push_back(key);
+        self.images.insert(key, decoded);
+        while self.bytes > self.budget {
+            let Some(oldest) = self.arrival_order.pop_front() else {
+                break;
+            };
+            self.remove(oldest);
         }
     }
+
+    /// The image of `key` goes, its texture to be freed at the next repaint.
+    fn remove(&mut self, key: u64) {
+        let Some(old) = self.images.remove(&key) else {
+            return;
+        };
+        self.arrival_order.retain(|kept| *kept != key);
+        self.bytes -= old.width * old.height * 4;
+        self.dropped.push(old.image);
+    }
+}
+
+/// `images` as GPUI paints them: a run for the background executor, since
+/// a big one takes a moment.
+pub(super) fn convert(images: Vec<RawImage>) -> Vec<ConvertedImage> {
+    images
+        .into_iter()
+        .map(|raw| {
+            let RawImage {
+                key,
+                conversion,
+                width,
+                height,
+                pixels,
+            } = raw;
+            let image = render_image(width, height, &pixels).map(|image| DecodedImage {
+                image,
+                width,
+                height,
+            });
+            ConvertedImage {
+                key,
+                conversion,
+                image,
+            }
+        })
+        .collect()
 }
 
 /// The engine's pixels (RGBA8, or RGB8; the top row first) as GPUI paints
@@ -356,6 +478,90 @@ mod tests {
         );
         assert_eq!(bgra_pixels(2, 1, &[1, 2, 3]), None);
         assert_eq!(bgra_pixels(0, 1, &[]), None);
+    }
+
+    /// Hands the store the conversion of what `enqueue` handed over, as the
+    /// background executor's result comes back.
+    fn converted(images: &mut ImageStore, raw: Option<RawImage>) {
+        if let Some(raw) = raw {
+            images.converted(convert(vec![raw]));
+        }
+    }
+
+    /// A replacement the pane can't show takes the old one with it: uploaded
+    /// again over the cap, or with pixels that don't make an image, the key
+    /// has no image and the old texture is freed.
+    #[test]
+    fn a_rejected_replacement_removes_the_old_image() {
+        let mut images = ImageStore::default();
+        let raw = images.enqueue(7, 2, 2, vec![0; 16]);
+        converted(&mut images, raw);
+        assert_eq!(images.images.len(), 1);
+        assert!(
+            images
+                .enqueue(7, MAX_IMAGE_SIDE + 1, 1, Vec::new())
+                .is_none()
+        );
+        assert!(
+            images.images.is_empty(),
+            "the over-the-cap replacement left the old image"
+        );
+        assert_eq!(images.dropped.len(), 1, "the old texture is freed");
+
+        let raw = images.enqueue(7, 2, 2, vec![0; 16]);
+        converted(&mut images, raw);
+        // Pixels that fit neither RGBA nor RGB.
+        let raw = images.enqueue(7, 2, 2, vec![0; 15]);
+        converted(&mut images, raw);
+        assert!(
+            images.images.is_empty(),
+            "the replacement that didn't convert left the old image"
+        );
+        assert_eq!(images.dropped.len(), 2, "the old texture is freed");
+    }
+
+    /// A key uploaded again while its first conversion was running keeps
+    /// its newest pixels: the older result, back later, is passed over.
+    #[test]
+    fn a_key_uploaded_again_keeps_its_newest_pixels() {
+        let mut images = ImageStore::default();
+        let older = images.enqueue(7, 2, 2, vec![0; 16]);
+        let newer = images.enqueue(7, 2, 2, vec![255; 16]);
+        converted(&mut images, newer);
+        converted(&mut images, older);
+        assert_eq!(
+            images.images[&7].image.as_bytes(0),
+            Some(&[255u8; 16][..]),
+            "the newest pixels stay"
+        );
+        assert!(
+            images.dropped.is_empty(),
+            "the older result is passed over, not kept then freed"
+        );
+    }
+
+    /// Over the pane's budget the images that arrived first go: the newest
+    /// stay, and the oldest's texture is freed.
+    #[test]
+    fn the_panes_image_budget_evicts_the_oldest_images() {
+        // Room for two 2 x 2 images, 16 bytes each.
+        let mut images = ImageStore {
+            budget: 32,
+            ..ImageStore::default()
+        };
+        for (key, shade) in [(1, 10), (2, 20), (3, 30)] {
+            let raw = images.enqueue(key, 2, 2, vec![shade; 16]);
+            converted(&mut images, raw);
+        }
+        let mut kept: Vec<u64> = images.images.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [2, 3], "the newest stay");
+        assert_eq!(images.dropped.len(), 1);
+        assert_eq!(
+            images.dropped[0].as_bytes(0).unwrap()[0],
+            10,
+            "the image that arrived first is the one that went"
+        );
     }
 
     #[test]

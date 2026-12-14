@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{ClipboardEntry, ClipboardItem};
 
-use super::images::{DecodedImage, within_image_cap};
+use super::images::{DecodedImage, render_image, within_image_cap};
 use gentle_core::paths::ShellKind;
 /// What a paste of the clipboard carries: its text, or else its images.
 #[derive(Debug, PartialEq)]
@@ -46,13 +46,11 @@ pub(super) fn paste_sends_ctrl_v(full_screen: bool, bracketed_paste: bool) -> bo
 }
 
 /// A pasted image saved for the shell: where, as the native path the write
-/// returned, and its pixels for the card.
+/// returned, and its picture for the card, converted here since this runs
+/// off the UI thread.
 pub(super) struct SavedImage {
     pub(super) path: TempPng,
-    pub(super) width: usize,
-    pub(super) height: usize,
-    /// RGBA8, as the engine's images come.
-    pub(super) pixels: Vec<u8>,
+    pub(super) image: DecodedImage,
 }
 
 /// What a save of pasted images came to: the PNGs it wrote, and how many
@@ -63,6 +61,10 @@ pub(super) struct SavedImages {
     pub(super) saved: Vec<SavedImage>,
     pub(super) failed: usize,
 }
+
+/// The pasted pictures the pane keeps for their cards: of a longer list,
+/// the first go (their PNGs stay, for the shell that may still open them).
+pub(super) const MAX_PASTED_IMAGES: usize = 20;
 
 /// An image pasted in this pane: the file its picture was saved as, and
 /// the picture for the card while the pointer rests on the path.
@@ -88,7 +90,7 @@ pub(super) fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> SavedImages {
         .map_or(0, |elapsed| elapsed.as_nanos() as u64);
     let mut result = SavedImages::default();
     for bytes in images {
-        let (png, width, height, pixels) = match as_png(&bytes) {
+        let (png, decoded) = match as_png(&bytes) {
             Some(converted) => converted,
             None => {
                 result.failed += 1;
@@ -99,9 +101,7 @@ pub(super) fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> SavedImages {
         match write_image(dir, &png, pid, stamp.wrapping_add(seq)) {
             Some(path) => result.saved.push(SavedImage {
                 path,
-                width,
-                height,
-                pixels,
+                image: decoded,
             }),
             None => result.failed += 1,
         }
@@ -121,16 +121,16 @@ fn image_dimensions_within_cap(bytes: &[u8]) -> Option<(usize, usize)> {
     within_image_cap(width, height).then_some((width, height))
 }
 
-/// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
-/// they aren't an image, or are over the cap.
-pub(super) fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
+/// `bytes` as the PNG file to save and as the picture for its card; `None`
+/// when they aren't an image, or are over the cap.
+pub(super) fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, DecodedImage)> {
     as_png_with_decoder(bytes, image::load_from_memory)
 }
 
 fn as_png_with_decoder(
     bytes: &[u8],
     decode: impl FnOnce(&[u8]) -> image::ImageResult<image::DynamicImage>,
-) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
+) -> Option<(Vec<u8>, DecodedImage)> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     // Reject oversized dimensions from the header before allocating pixel buffers.
     image_dimensions_within_cap(bytes)?;
@@ -141,12 +141,18 @@ fn as_png_with_decoder(
         return None;
     }
     let pixels = rgba.into_raw();
+    let decoded = render_image(width, height, &pixels)?;
+    let decoded = DecodedImage {
+        image: decoded,
+        width,
+        height,
+    };
     if bytes.starts_with(&PNG_SIGNATURE) {
-        return Some((bytes.to_vec(), width, height, pixels));
+        return Some((bytes.to_vec(), decoded));
     }
     let mut png = std::io::Cursor::new(Vec::new());
     picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some((png.into_inner(), width, height, pixels))
+    Some((png.into_inner(), decoded))
 }
 
 /// Writes `bytes` to a new `gentle-shell-image-<pid>-<serial>.png` in `dir`

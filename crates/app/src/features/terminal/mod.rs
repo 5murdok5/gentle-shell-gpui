@@ -12,17 +12,15 @@ mod paste;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
-use card::{Hovered, PathBounds, PathPaint, hovered_path, paint_card, path_spans};
-use images::{
-    DecodedImage, ImageLayer, ImagePaint, ImageStore, image_paints, paint_images, render_image,
-};
+use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
+use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
 use paste::{
-    ClipboardPaste, PastedImage, SavedImages, TempImages, clipboard_paste, paste_sends_ctrl_v,
-    pasted_paths_text, save_images,
+    ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
+    paste_sends_ctrl_v, pasted_paths_text, save_images,
 };
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -235,6 +233,12 @@ pub struct TerminalView {
     hovered: Rc<RefCell<Option<Hovered>>>,
     /// Where the last frame painted each pasted path, for the pointer.
     path_bounds: Rc<RefCell<PathBounds>>,
+    /// The pasted paths the last frame found in the rows: looked for again
+    /// only when the rows or the pasted images change.
+    spans: Rc<RefCell<PathSpans>>,
+    /// Where the pointer is, while it is over the pane: the hover follows
+    /// a path that moves under it.
+    pointer: Rc<Cell<Option<Point<Pixels>>>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
@@ -662,6 +666,8 @@ impl TerminalView {
             temp_images: TempImages::default(),
             hovered: Rc::new(RefCell::new(None)),
             path_bounds: Rc::new(RefCell::new(Vec::new())),
+            spans: Rc::new(RefCell::new(PathSpans::default())),
+            pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             scroll_accum: 0.,
@@ -1073,7 +1079,24 @@ impl TerminalView {
                 let size = self.geometry.borrow().window_size();
                 self.write(format(size).into_bytes());
             }
-            RioEvent::UpdateGraphics { queues, .. } => self.images.borrow_mut().update(queues),
+            RioEvent::UpdateGraphics { queues, .. } => {
+                // Off the UI thread: a big image takes a moment to convert.
+                let raw = self.images.borrow_mut().update(queues);
+                if raw.is_empty() {
+                    return;
+                }
+                cx.spawn(async move |this, cx| {
+                    let converted = cx
+                        .background_executor()
+                        .spawn(async move { convert(raw) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.images.borrow_mut().converted(converted);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             RioEvent::ChildExited(..) | RioEvent::CloseTerminal(_) => self.shell_exited(cx),
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
@@ -1219,9 +1242,10 @@ impl TerminalView {
     }
 
     /// Types the saved images' paths as a text paste, each as one word, and
-    /// keeps each picture for the card while the pointer rests on its path.
-    /// The PNGs are the pane's from here on: they go with it. An image that
-    /// couldn't be saved tells the user with a short notice.
+    /// keeps each picture for the card while the pointer rests on its path;
+    /// only the newest are kept. The PNGs are the pane's from here on: they
+    /// go with it. An image that couldn't be saved tells the user with a
+    /// short notice.
     fn images_saved(&mut self, saved: SavedImages, window: &mut Window, cx: &mut Context<Self>) {
         let SavedImages { saved, failed } = saved;
         if failed > 0 {
@@ -1239,17 +1263,14 @@ impl TerminalView {
             let shown = pasted_paths_text(std::slice::from_ref(&typed), self.shell_kind);
             self.temp_images.keep(image.path);
             typed_paths.push(typed);
-            if let Some(rendered) = render_image(image.width, image.height, &image.pixels) {
-                pasted.push(PastedImage {
-                    path: shown,
-                    image: DecodedImage {
-                        image: rendered,
-                        width: image.width,
-                        height: image.height,
-                    },
-                });
-            }
+            pasted.push(PastedImage {
+                path: shown,
+                image: image.image,
+            });
         }
+        // The pictures that go keep their PNG, which the shell may still open.
+        let over = pasted.len().saturating_sub(MAX_PASTED_IMAGES);
+        pasted.drain(..over);
         drop(pasted);
         if !typed_paths.is_empty() {
             self.paste_text(&pasted_paths_text(&typed_paths, self.shell_kind), cx);
@@ -1389,6 +1410,7 @@ impl TerminalView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selecting {
+            self.pointer.set(Some(event.position));
             // A pasted path under the pointer shows its picture.
             let hovered = hovered_path(&self.path_bounds.borrow(), event.position);
             if hovered != *self.hovered.borrow() {
@@ -1419,6 +1441,7 @@ impl TerminalView {
     /// The pointer left the pane: no pasted path is hovered any more.
     fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
         if !*hovered && self.hovered.borrow().is_some() {
+            self.pointer.set(None);
             *self.hovered.borrow_mut() = None;
             cx.notify();
         }
@@ -1728,7 +1751,7 @@ struct ShapePaint {
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
-    pasted: &[PastedImage],
+    pasted: &mut PastedPaths,
     hovered: Option<Hovered>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
@@ -1787,8 +1810,8 @@ fn build_frame(
         undercurl: false,
         strike: false,
     };
-    for span in path_spans(&rows, pasted) {
-        let Some(picture) = pasted.get(span.image) else {
+    for span in pasted.spans.get(&rows, pasted.images) {
+        let Some(picture) = pasted.images.get(span.image) else {
             continue;
         };
         frame.paths.push(PathPaint {
@@ -2150,6 +2173,8 @@ impl Render for TerminalView {
         let pasted = self.pasted.clone();
         let hovered = self.hovered.clone();
         let path_bounds = self.path_bounds.clone();
+        let spans = self.spans.clone();
+        let pointer = self.pointer.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
@@ -2175,15 +2200,22 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut images = images.borrow_mut();
-                let frame = build_frame(
+                let mut frame = build_frame(
                     &mut term,
                     &mut images,
-                    &pasted.borrow(),
+                    &mut PastedPaths::new(&pasted.borrow(), &mut spans.borrow_mut()),
                     *hovered.borrow(),
                     bounds.origin,
                     metrics,
                     focused,
                 );
+                // A path that moved under a pointer that didn't is hovered
+                // where it is now.
+                let moved = *path_bounds.borrow() != frame.path_bounds;
+                if moved && let Some(position) = pointer.get() {
+                    frame.hovered = hovered_path(&frame.path_bounds, position);
+                    *hovered.borrow_mut() = frame.hovered;
+                }
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
                 frame
             },
@@ -2298,13 +2330,12 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::card::PathSpan;
-    use super::images::{MAX_IMAGE_SIDE, within_image_cap};
+    use super::card::{PastedPaths, PathSpan, PathSpans, path_spans};
+    use super::images::{DecodedImage, MAX_IMAGE_SIDE, convert, render_image, within_image_cap};
     use super::paste::as_png;
     use super::{
-        BACKSLASH, CellMetrics, DEFAULT_CURSOR, DecodedImage, Frame, Geometry, ImageLayer,
-        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, build_frame, path_spans, render_image,
-        same_advance, windows_argv,
+        BACKSLASH, CellMetrics, DEFAULT_CURSOR, Frame, Geometry, ImageLayer, ImageStore, Listener,
+        PastedImage, SCROLLBACK_LINES, build_frame, same_advance, windows_argv,
     };
     use crate::features::files::FileDrag;
     use gpui_kit::component::h_flex;
@@ -2784,17 +2815,7 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.images_saved(
-                    super::SavedImages {
-                        saved: vec![super::paste::SavedImage {
-                            path: super::paste::TempPng(
-                                "/tmp/with space/gentle-shell-image-1.png".into(),
-                            ),
-                            width: 2,
-                            height: 2,
-                            pixels: vec![0; 16],
-                        }],
-                        failed: 0,
-                    },
+                    saved_image("/tmp/with space/gentle-shell-image-1.png"),
                     window,
                     cx,
                 )
@@ -2828,7 +2849,7 @@ mod tests {
                 build_frame(
                     &mut view.term.lock(),
                     &mut ImageStore::default(),
-                    pasted,
+                    &mut PastedPaths::new(pasted, &mut PathSpans::default()),
                     None,
                     point(px(0.), px(0.)),
                     cell(true),
@@ -2918,6 +2939,177 @@ mod tests {
         );
     }
 
+    /// A paste's save that kept one image, a 2 x 2 picture at `path`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn saved_image(path: &str) -> super::SavedImages {
+        super::SavedImages {
+            saved: vec![super::paste::SavedImage {
+                path: super::paste::TempPng(path.into()),
+                image: DecodedImage {
+                    image: render_image(2, 2, &[0; 16]).unwrap(),
+                    width: 2,
+                    height: 2,
+                },
+            }],
+            failed: 0,
+        }
+    }
+
+    /// The pasted pictures are bounded to the newest: a pane pasted more
+    /// images than it keeps drops the first from its list.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_pasted_pictures_are_bounded_to_the_newest(cx: &mut gpui::TestAppContext) {
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
+        });
+        cx.run_until_parked();
+        let total = super::paste::MAX_PASTED_IMAGES + 5;
+        for n in 0..total {
+            let saved = saved_image(&format!("/tmp/gentle-shell-image-{n}.png"));
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.images_saved(saved, window, cx))
+            });
+        }
+        let paths: Vec<String> = view.read_with(&cx, |view, _| {
+            view.pasted
+                .borrow()
+                .iter()
+                .map(|image| image.path.clone())
+                .collect()
+        });
+        let newest: Vec<String> = (total - super::paste::MAX_PASTED_IMAGES..total)
+            .map(|n| format!("/tmp/gentle-shell-image-{n}.png"))
+            .collect();
+        assert_eq!(paths, newest, "only the newest pictures stay");
+    }
+
+    /// A pasted picture is converted off the UI thread, with its save: the
+    /// pane keeps nothing of it until the background task ran.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_pasted_picture_is_kept_once_the_background_save_ran(cx: &mut gpui::TestAppContext) {
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.paste_images(vec![png_bytes(2)], window, cx)
+            })
+        });
+        let kept = view.read_with(&cx, |view, _| {
+            (view.pasted.borrow().len(), view.temp_images.0.len())
+        });
+        assert_eq!(kept, (0, 0), "saved and converted on the UI thread");
+        cx.run_until_parked();
+        let kept = view.read_with(&cx, |view, _| {
+            (view.pasted.borrow().len(), view.temp_images.0.len())
+        });
+        assert_eq!(kept, (1, 1), "kept once the background task ran");
+    }
+
+    /// The hover follows the paths when they move under a pointer that
+    /// didn't: the shell's output scrolls the path off the pane, and none is
+    /// hovered any more.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_hover_follows_a_path_that_moved_under_a_still_pointer(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
+        });
+        cx.run_until_parked();
+        let saved = saved_image("/tmp/gentle-shell-image-1.png");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.images_saved(saved, window, cx)));
+        let on_screen = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| !view.path_bounds.borrow().is_empty())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !on_screen(&cx) && Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(on_screen(&cx), "the path never reached the pane");
+        let over = view.read_with(&cx, |view, _| view.path_bounds.borrow()[0].0.center());
+        cx.simulate_mouse_move(over, None, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(&cx, |view, _| view.hovered.borrow().is_some()),
+            "the pointer rests on the path"
+        );
+        // A line for each of the pane's rows, and two more: `cat` writes
+        // each back, and the path's line scrolls off the top.
+        let lines = view.read_with(&cx, |view, _| view.term.lock().screen_lines());
+        for _ in 0..lines + 2 {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.shell_key(b"\n", cx)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while on_screen(&cx) && Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!on_screen(&cx), "the path never scrolled off");
+        assert!(
+            view.read_with(&cx, |view, _| view.hovered.borrow().is_none()),
+            "a path that moved out from under the pointer is still hovered"
+        );
+    }
+
+    /// An image the engine decoded is converted off the UI thread: the
+    /// store takes it only once the background task ran, never while the
+    /// pane handled the engine's update.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn an_image_the_engine_decoded_is_converted_off_the_ui_thread(cx: &mut gpui::TestAppContext) {
+        let (_term, events) = term_with_events(&kitty_image(7, 2, 2));
+        let queues = loop {
+            match events.try_recv() {
+                Ok(RioEvent::UpdateGraphics { queues, .. }) => break queues,
+                Ok(_) => continue,
+                Err(_) => panic!("the engine reported no image"),
+            }
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), silent_shell, window, cx)
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.on_term_event(
+                    RioEvent::UpdateGraphics {
+                        route_id: 0,
+                        queues,
+                    },
+                    cx,
+                )
+            })
+        });
+        let before = view.read_with(&cx, |view, _| view.images.borrow().images.len());
+        assert_eq!(before, 0, "converted on the UI thread");
+        cx.run_until_parked();
+        let after = view.read_with(&cx, |view, _| view.images.borrow().images.len());
+        assert_eq!(after, 1, "converted once the background task ran");
+    }
+
     /// A pasted image saved for a WSL backend pane translates its path for
     /// the shell and hover card while keeping the host path for cleanup.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2939,19 +3131,7 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
-                view.images_saved(
-                    super::SavedImages {
-                        saved: vec![super::paste::SavedImage {
-                            path: super::paste::TempPng(host_path.into()),
-                            width: 1,
-                            height: 1,
-                            pixels: vec![255, 0, 0, 255],
-                        }],
-                        failed: 0,
-                    },
-                    window,
-                    cx,
-                )
+                view.images_saved(saved_image(host_path), window, cx)
             })
         });
         let (tracked, hovered) = view.read_with(&cx, |view, _| {
@@ -3505,7 +3685,7 @@ mod tests {
             on_screen = build_frame(
                 &mut term.lock(),
                 &mut ImageStore::default(),
-                &[],
+                &mut PastedPaths::new(&[], &mut PathSpans::default()),
                 None,
                 point(px(0.), px(0.)),
                 cell(true),
@@ -3575,7 +3755,7 @@ mod tests {
                 build_frame(
                     &mut view.term.lock(),
                     &mut ImageStore::default(),
-                    &[],
+                    &mut PastedPaths::new(&[], &mut PathSpans::default()),
                     None,
                     point(px(0.), px(0.)),
                     cell(true),
@@ -3657,7 +3837,11 @@ mod tests {
     fn receive(events: &async_channel::Receiver<RioEvent>, images: &mut ImageStore) {
         loop {
             match events.try_recv() {
-                Ok(RioEvent::UpdateGraphics { queues, .. }) => images.update(queues),
+                Ok(RioEvent::UpdateGraphics { queues, .. }) => {
+                    // As the view's event loop does, once the conversion ran.
+                    let raw = images.update(queues);
+                    images.converted(convert(raw))
+                }
                 Ok(_) => continue,
                 Err(_) => break,
             }
@@ -3740,7 +3924,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -3864,7 +4048,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -3895,7 +4079,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(false),
@@ -3935,7 +4119,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4067,7 +4251,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4097,7 +4281,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4119,7 +4303,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4139,7 +4323,7 @@ mod tests {
             build_frame(
                 term,
                 images,
-                &[],
+                &mut PastedPaths::new(&[], &mut PathSpans::default()),
                 None,
                 point(px(0.), px(0.)),
                 cell(true),
@@ -4170,8 +4354,8 @@ mod tests {
     }
 
     /// The engine takes images up to 10000 x 10000, and the pane converts
-    /// them on the UI thread: one over the cap is left unconverted, from
-    /// the engine or from the clipboard.
+    /// only those under the cap: one over it is left unconverted, from the
+    /// engine or from the clipboard.
     #[test]
     fn an_image_over_the_cap_is_not_converted() {
         assert!(within_image_cap(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE));
@@ -4204,7 +4388,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4335,7 +4519,7 @@ mod tests {
             build_frame(
                 &mut term_with(format!("cat {path} | x").as_bytes()),
                 &mut ImageStore::default(),
-                pasted,
+                &mut PastedPaths::new(pasted, &mut PathSpans::default()),
                 None,
                 point(px(10.), px(20.)),
                 cell(true),
@@ -4386,7 +4570,7 @@ mod tests {
         let frame = build_frame(
             &mut term_with(format!("abcd{path}").as_bytes()),
             &mut ImageStore::default(),
-            &[pasted(path)],
+            &mut PastedPaths::new(&[pasted(path)], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4404,6 +4588,58 @@ mod tests {
                     0,
                 ),
             ]
+        );
+    }
+
+    /// A wide character in a pasted path takes both its cells: the hitbox
+    /// runs over the second one too.
+    #[test]
+    fn a_wide_character_in_a_pasted_path_takes_both_its_cells() {
+        let path = "/tmp/日.png";
+        // 10 characters in 11 cells.
+        assert_eq!(
+            path_spans(&term_with(path.as_bytes()).visible_rows(), &[pasted(path)]),
+            [PathSpan {
+                image: 0,
+                parts: vec![(0, 0, 11)],
+            }]
+        );
+    }
+
+    /// The pasted paths are looked for in the rows once per change of the
+    /// rows or of the paths, not on every frame: the spans found are the
+    /// same until then.
+    #[test]
+    fn the_spans_of_the_pasted_paths_are_looked_for_again_only_when_the_rows_change() {
+        let mut spans = PathSpans::default();
+        let path = "/tmp/a.png";
+        let images = [pasted(path)];
+        let rows = term_with(b"cat /tmp/a.png").visible_rows();
+        let first = spans.get(&rows, &images);
+        assert_eq!(
+            first,
+            [PathSpan {
+                image: 0,
+                parts: vec![(0, 4, 10)],
+            }]
+        );
+        let same_rows = term_with(b"cat /tmp/a.png").visible_rows();
+        assert!(
+            std::ptr::eq(first, spans.get(&same_rows, &images)),
+            "the same rows and paths are not looked for again"
+        );
+        let scrolled = term_with(b"\n\ncat /tmp/a.png").visible_rows();
+        assert_eq!(
+            spans.get(&scrolled, &images),
+            [PathSpan {
+                image: 0,
+                parts: vec![(2, 4, 10)],
+            }],
+            "the path moved down two rows"
+        );
+        assert!(
+            spans.get(&scrolled, &[pasted("/tmp/b.png")]).is_empty(),
+            "another pasted path is looked for"
         );
     }
 
@@ -4433,7 +4669,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
@@ -4475,7 +4711,7 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &[],
+            &mut PastedPaths::new(&[], &mut PathSpans::default()),
             None,
             point(px(0.), px(0.)),
             cell(true),
