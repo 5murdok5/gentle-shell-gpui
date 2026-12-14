@@ -107,7 +107,17 @@ impl SessionView {
             UiMethod::Editor { title, .. } => (IconName::FilePen, title.as_str()),
             _ => (IconName::Info, request.as_str()),
         };
-        let (title, current) = split_current(raw_title);
+        // Only the visible text changes. Mouse, keyboard and hint actions all
+        // answer with the original RPC option, even after a language switch.
+        let review = match &dialog.method {
+            UiMethod::Select { options, .. } => review_labels(raw_title, options, cx),
+            _ => None,
+        };
+        let (title, current) = split_current(
+            review
+                .as_ref()
+                .map_or(raw_title, |(title, _)| title.as_str()),
+        );
         let title = if title.is_empty() {
             language::text(cx, "session.dialogs.choose")
         } else {
@@ -195,9 +205,12 @@ impl SessionView {
                         );
                         continue;
                     }
-                    let label = checkbox
-                        .map_or(option.as_str(), |(_, rest)| rest)
-                        .to_string();
+                    let label = match &review {
+                        Some((_, labels)) => labels[i].clone(),
+                        None => checkbox
+                            .map_or(option.as_str(), |(_, rest)| rest)
+                            .to_string(),
+                    };
                     let is_current = current.is_some_and(|c| option_matches(option, c));
                     rows = rows.child(
                         ui::option_row(("option", i), selected)
@@ -549,9 +562,99 @@ fn option_matches(option: &str, current: &str) -> bool {
             && option[current.len()..].starts_with([' ', '—', '-', '('])
 }
 
+/// Pi selects carry plain strings, not action IDs. Recognize only the known
+/// host copy, never a position alone. Unknown versions display verbatim.
+fn review_labels(title: &str, options: &[String], cx: &App) -> Option<(String, Vec<String>)> {
+    let catalog = language::catalog();
+    let wire = |key| catalog.text("en", key);
+    let allow = "session.review.permission_allow";
+    match options {
+        [ask_value, allow_value]
+            if ask_value == wire("session.review.permission_ask") && allow_value == wire(allow) =>
+        {
+            let (heading, rest) = title.split_once('\n')?;
+            let root = heading.strip_prefix(wire("session.review.permission_title").strip_suffix("{}")?)?;
+            let (current, detail) = rest.split_once('\n')?;
+            if detail != wire("session.review.permission_scope") {
+                return None;
+            }
+            let index = options.iter().position(|value| {
+                current == wire("session.review.permission_current").replace("{}", value)
+            })?;
+            let labels = vec![
+                language::text(cx, "session.review.permission_ask"),
+                language::text(cx, "session.review.permission_allow"),
+            ];
+            let heading = [
+                language::text(cx, "session.review.permission_title").replace("{}", root),
+                language::text(cx, "session.review.permission_current").replace("{}", &labels[index]),
+                language::text(cx, "session.review.permission_scope"),
+            ].join("\n");
+            Some((heading, labels))
+        }
+        [_, _, session] if title.contains("\nOwnership: The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host.") => {
+            let effect = "session.review.permission_effect";
+            if session != &format!("3. {}\n{}", wire(allow), wire(effect)) {
+                return None;
+            }
+            let mut labels = options.to_vec();
+            labels[2] = format!("3. {}\n{}", language::text(cx, allow), language::text(cx, effect));
+            Some((title.to_owned(), labels))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{checkbox_option, option_matches, split_current};
+    use super::{checkbox_option, language, option_matches, review_labels, split_current};
+    use gpui_kit::TestAppContext;
+
+    #[gpui::test]
+    fn rdd_picker_uses_the_live_language_for_both_states(cx: &mut TestAppContext) {
+        let options = [
+            "Ask every time",
+            "Always allow (this session and repository)",
+        ]
+        .map(String::from);
+        let spanish = [
+            "Preguntar siempre",
+            "Autorizar siempre (esta sesión y este repositorio)",
+        ];
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (index, current) in options.iter().enumerate() {
+                let title = format!("RDD review permission — C:\\repo\\prueba\nCurrent: {current}\nAllow eligible reviews without asking in this session, including sibling worktrees of this clone. Does not authorize delivery.");
+                language::use_for_test("en", cx);
+                let (heading, labels) = review_labels(&title, &options, cx).unwrap();
+                assert_eq!(heading, title);
+                assert_eq!(labels, options);
+                language::use_for_test("es", cx);
+                let (heading, labels) = review_labels(&title, &options, cx).unwrap();
+                assert_eq!(labels, spanish);
+                assert_eq!(heading, format!("Permiso de revisión de RDD — C:\\repo\\prueba\nActual: {}\nPermite las revisiones sin volver a preguntar en esta sesión, incluidos los demás árboles de trabajo de este clon. No autoriza la publicación de cambios.", spanish[index]));
+                assert!(review_labels("Unrelated", &options, cx).is_none());
+                assert!(review_labels(&title, &[options[1].clone(), options[0].clone()], cx).is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn rdd_consent_localizes_only_the_host_action(cx: &mut TestAppContext) {
+        let title = "Review?\n\nOwnership: The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host.";
+        let options = ["1. Review this change", "2. Skip this time", "3. Always allow (this session and repository)\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime."].map(String::from);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            language::use_for_test("es", cx);
+            let (heading, labels) = review_labels(title, &options, cx).unwrap();
+            assert_eq!(heading, title);
+            assert_eq!(labels[..2], options[..2]);
+            assert_eq!(labels[2], "3. Autorizar siempre (esta sesión y este repositorio)\nEfecto: Revisa este cambio y permite futuras revisiones en esta sesión y este repositorio. Puedes revocar el permiso en cualquier momento.");
+            assert!(review_labels("Unrelated", &options, cx).is_none());
+            language::use_for_test("en", cx);
+            assert_eq!(review_labels(title, &options, cx).unwrap().1, options);
+        });
+    }
 
     #[test]
     fn dialog_titles_expose_the_current_value() {
