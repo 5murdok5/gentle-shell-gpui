@@ -6,11 +6,41 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ARGS: [&str; 3] = ["serve", "status", "--json"];
+const NODE_ARGS: [&str; 3] = ["status", "--json", "--peers=false"];
 const LIMIT: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Probe and verify synchronously. Call from a background executor, not a UI thread.
-pub fn probe(verify: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProbeError<E> {
+    Unavailable,
+    Changed,
+    Verification(E),
+}
+
+pub fn probe_diagnosed_with<E: PartialEq>(
+    mut run: impl FnMut(&[&str]) -> Option<String>,
+    mut verify: impl FnMut(&str, &str) -> Result<String, E>,
+) -> Result<String, ProbeError<E>> {
+    let before = run(&NODE_ARGS).ok_or(ProbeError::Unavailable)?;
+    let status = run(&ARGS).ok_or(ProbeError::Unavailable)?;
+    let after = run(&NODE_ARGS).ok_or(ProbeError::Unavailable)?;
+    if [before.len(), status.len(), after.len()]
+        .into_iter()
+        .any(|len| len > LIMIT)
+    {
+        return Err(ProbeError::Unavailable);
+    }
+    let first = verify(&status, &before);
+    let second = verify(&status, &after);
+    if first != second {
+        return Err(ProbeError::Changed);
+    }
+    first.map_err(ProbeError::Verification)
+}
+
+pub fn probe_diagnosed<E: PartialEq>(
+    verify: impl FnMut(&str, &str) -> Result<String, E>,
+) -> Result<String, ProbeError<E>> {
     let program = std::env::var_os("GENTLE_SHELL_TAILSCALE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -18,31 +48,44 @@ pub fn probe(verify: impl FnOnce(&str) -> Option<String>) -> Option<String> {
         .or_else(|| {
             let app = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
             app.is_file().then_some(app)
-        })?;
-    // The Windows launcher changes the child's working directory. Resolve an
-    // explicit relative path against our own directory before passing it on.
+        })
+        .ok_or(ProbeError::Unavailable)?;
     #[cfg(windows)]
     let program = if program
         .parent()
         .is_some_and(|dir| !dir.as_os_str().is_empty())
     {
-        std::path::absolute(program).ok()?
+        std::path::absolute(program).map_err(|_| ProbeError::Unavailable)?
     } else {
         program
     };
-    probe_with(
-        |args| read_status(crate::command(program).args(args)),
+    probe_diagnosed_with(
+        |args| read_status(crate::command(&program).args(args)),
         verify,
     )
 }
 
+/// Probe and verify synchronously. Call from a background executor, not a UI thread.
+pub fn probe(mut verify: impl FnMut(&str, &str) -> Option<String>) -> Option<String> {
+    probe_diagnosed(|status, node| verify(status, node).ok_or(())).ok()
+}
+
 /// Execute the status query through a caller-supplied runner and verify the response.
 pub fn probe_with(
-    run: impl FnOnce(&[&str]) -> Option<String>,
-    verify: impl FnOnce(&str) -> Option<String>,
+    mut run: impl FnMut(&[&str]) -> Option<String>,
+    mut verify: impl FnMut(&str, &str) -> Option<String>,
 ) -> Option<String> {
+    let node_before = run(&NODE_ARGS)?;
     let status = run(&ARGS)?;
-    (status.len() <= LIMIT).then(|| verify(&status)).flatten()
+    let node_after = run(&NODE_ARGS)?;
+    if [node_before.len(), status.len(), node_after.len()]
+        .into_iter()
+        .any(|len| len > LIMIT)
+    {
+        return None;
+    }
+    let before = verify(&status, &node_before)?;
+    (verify(&status, &node_after).as_deref() == Some(before.as_str())).then_some(before)
 }
 
 fn read_status(command: &mut Command) -> Option<String> {

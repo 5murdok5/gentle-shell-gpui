@@ -46,6 +46,7 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
+pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
@@ -481,8 +482,16 @@ impl Remote {
     }
 
     /// Why the last machine could not be added.
+    #[cfg(test)]
     pub fn add_machine_error(&self) -> Option<&str> {
-        self.machines.add_error.as_deref()
+        self.machines
+            .add_error
+            .as_ref()
+            .map(machines::AddMachineError::message)
+    }
+
+    pub(crate) fn add_machine_error_detail(&self) -> Option<&machines::AddMachineError> {
+        self.machines.add_error.as_ref()
     }
 
     /// What the last add that worked did.

@@ -174,7 +174,7 @@ pub(super) struct Machines {
     /// Why the list could not be read or saved.
     pub(super) error: Option<String>,
     pub(super) adding: bool,
-    pub(super) add_error: Option<String>,
+    pub(super) add_error: Option<AddMachineError>,
     /// What the last add that worked did, said in words.
     pub(super) added: Option<String>,
     /// Counts adds that worked, so the form can clear its field once.
@@ -3390,6 +3390,32 @@ pub(super) fn failure(error: &anyhow::Error, target: &Saved, pairing: bool) -> S
     ))
 }
 
+/// Retains validation origin separately from arbitrary external detail.
+#[derive(Debug, Clone)]
+pub(crate) enum AddMachineError {
+    Validation {
+        message: &'static str,
+        key: &'static str,
+    },
+    Other(String),
+}
+
+impl AddMachineError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Validation { message, .. } => message,
+            Self::Other(message) => message,
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<&'static str> {
+        match self {
+            Self::Validation { key, .. } => Some(key),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// Add the machine `text` names, as Add a machine's field holds it: pair
 /// with it when it is a pairing link, this computer named `device` there;
 /// reach its server when it is an SSH or tailnet address. Why not, when it
@@ -3407,7 +3433,13 @@ pub fn add(text: &str, device: &str, cx: &mut App) {
                 return;
             }
             machines.added = None;
-            machines.add_error = Some(why.to_string());
+            let key = if text.trim().starts_with("tailscale://") || text.trim().starts_with("ts://")
+            {
+                "settings.remote.validation.machine_tailnet"
+            } else {
+                "settings.remote.validation.machine_address"
+            };
+            machines.add_error = Some(AddMachineError::Validation { message: why, key });
             cx.refresh_windows();
         }
     }
@@ -3422,11 +3454,21 @@ fn pair(link: &str, device: &str, cx: &mut App) {
     }
     machines.added = None;
     let checked = PairingLink::parse(link.trim())
-        .map_err(|_| BAD_LINK.to_string())
+        .map_err(|_| AddMachineError::Validation {
+            message: BAD_LINK,
+            key: "settings.remote.validation.machine_link",
+        })
         .and_then(|link| {
-            let device = remote_machines::parse_name(device)
-                .map_err(|_| "Enter a name for this computer.".to_string())?;
-            Ok((link, device, machines.identity()?))
+            let device =
+                remote_machines::parse_name(device).map_err(|_| AddMachineError::Validation {
+                    message: "Enter a name for this computer.",
+                    key: "settings.remote.validation.machine_device",
+                })?;
+            Ok((
+                link,
+                device,
+                machines.identity().map_err(AddMachineError::Other)?,
+            ))
         });
     let (link, device, identity) = match checked {
         Ok(checked) => checked,
@@ -3479,7 +3521,7 @@ fn pair(link: &str, device: &str, cx: &mut App) {
 fn add_server(address: &ServerAddress, cx: &mut App) {
     if cx.global::<Remote>().machines.first_host.is_some() {
         let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
-        cx.global_mut::<Remote>().machines.add_error = Some(error);
+        cx.global_mut::<Remote>().machines.add_error = Some(AddMachineError::Other(error));
         cx.refresh_windows();
         return;
     }
@@ -3494,7 +3536,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
     let (new, identity) = match checked {
         Ok(checked) => checked,
         Err(error) => {
-            machines.add_error = Some(error);
+            machines.add_error = Some(AddMachineError::Other(error));
             cx.refresh_windows();
             return;
         }
@@ -3539,10 +3581,10 @@ fn added(
     let connection = match reached {
         Ok(connection) => connection,
         Err(error) => {
-            machines.add_error = Some(match failure(&error, &new, true) {
+            machines.add_error = Some(AddMachineError::Other(match failure(&error, &new, true) {
                 State::Unreachable(words) | State::Refused(words) => words,
                 State::Connecting | State::Connected => format!("{error:#}"),
-            });
+            }));
             cx.refresh_windows();
             return;
         }
@@ -3558,9 +3600,9 @@ fn added(
             (saved, list)
         }
         Err(error) => {
-            machines.add_error = Some(format!(
+            machines.add_error = Some(AddMachineError::Other(format!(
                 "Added, but the machine list couldn't be saved: {error}"
-            ));
+            )));
             cx.refresh_windows();
             return;
         }
