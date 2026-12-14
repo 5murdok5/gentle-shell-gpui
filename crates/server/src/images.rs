@@ -140,6 +140,14 @@ impl FileIndex {
     }
 }
 
+/// Whether `image`, as `get_image` answers it, fits in one line of a
+/// connection with room to spare: one that doesn't would close it for
+/// every session it carries.
+pub fn sendable(image: &Value) -> bool {
+    let len = image["data"].as_str().map_or(0, str::len);
+    len < pi_rpc::remote::LINE_LIMIT - 64 * 1024
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -268,6 +276,15 @@ mod tests {
         assert!(index.find(dir.join("gone").to_str().unwrap(), "x").is_err());
         drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_too_long_for_one_line_is_not_sent() {
+        let fits = json!({"mimeType": "image/png", "data": "A".repeat(1024)});
+        assert!(sendable(&fits));
+        let line = pi_rpc::remote::LINE_LIMIT;
+        let too_long = json!({"mimeType": "image/png", "data": "A".repeat(line)});
+        assert!(!sendable(&too_long));
     }
 
     #[test]

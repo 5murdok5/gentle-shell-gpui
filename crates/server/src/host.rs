@@ -2673,6 +2673,10 @@ impl Server {
                     let found = server.find_image(&ask.session, &ask.reference);
                     drop(server);
                     let record = match found {
+                        Ok(Some(data)) if !crate::images::sendable(&data) => {
+                            json!({"type": "response", "command": "get_image", "success": false,
+                                "error": format!("{}: it is too large to send", wire::IMAGE_GONE)})
+                        }
                         Ok(Some(data)) => json!({"type": "response", "command": "get_image",
                             "success": true, "data": data}),
                         Ok(None) => json!({"type": "response", "command": "get_image",
