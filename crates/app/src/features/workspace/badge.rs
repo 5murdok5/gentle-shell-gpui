@@ -98,7 +98,7 @@ impl GroupLogos {
 /// and nothing is written.
 pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
     use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
 
     let source = std::fs::File::open(path)?;
     anyhow::ensure!(source.metadata()?.is_file(), "not a regular file");
@@ -114,6 +114,30 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         resvg::usvg::Tree::from_data(&bytes, &options)?;
     } else {
+        // Bound the dimensions before decoding any pixel data: the header
+        // alone gives the size, so an oversized image is rejected without an
+        // allocation of its own.
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()?
+            .into_dimensions()?;
+        anyhow::ensure!(
+            width <= gentle_core::workspaces::LOGO_MAX_SIDE
+                && height <= gentle_core::workspaces::LOGO_MAX_SIDE,
+            "logo is too large"
+        );
+        // An animated GIF renders one decoded frame per frame, so its total
+        // decoded size is width × height × frames. Count the frames from the
+        // block structure (no frame is decoded here) and reject an animation
+        // that would exceed the budget; static GIFs stay.
+        if extension == "gif" {
+            let frames = gentle_core::workspaces::gif_frames(&bytes)
+                .ok_or_else(|| anyhow::anyhow!("not a valid gif"))?;
+            anyhow::ensure!(
+                u64::from(width) * u64::from(height) * u64::from(frames)
+                    <= gentle_core::workspaces::LOGO_MAX_PIXELS,
+                "animated logo is too large"
+            );
+        }
         image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()?
             .decode()?;
@@ -126,8 +150,30 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
     let dir = group_logo_dir().ok_or_else(|| anyhow::anyhow!("no app data folder"))?;
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(&file);
-    if !target.exists() {
-        std::fs::write(&target, &bytes)?;
+    // Write to a unique temporary in the same directory, then publish with an
+    // atomic rename. create_new refuses to truncate a name that already
+    // exists, so the only file this removes on failure is the temporary it
+    // just created. A re-import rewrites (repairs) a copy an earlier failure
+    // left truncated.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{file}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    if let Err(err) = created.write_all(&bytes) {
+        drop(created);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(created);
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
     }
     Ok(file)
 }
@@ -764,5 +810,119 @@ mod tests {
         cx.run_until_parked();
         assert!(workspaces::load().project_groups.is_empty());
         assert!(!copy.exists());
+    }
+
+    /// The isolated app data folder the fixtures below write to (never the
+    /// OS temp directory).
+    fn fixture_dir() -> std::path::PathBuf {
+        let dir = crate::shared::data_dir::app().expect("isolated app data dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A decodable animated GIF: `frames` full-canvas frames of `width` ×
+    /// `height` (the logical screen), each with real pixel data.
+    fn animated_gif(frames: usize, width: u32, height: u32) -> Vec<u8> {
+        let mut data = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut data);
+            for _ in 0..frames {
+                let buffer =
+                    image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
+                encoder.encode_frame(image::Frame::new(buffer)).unwrap();
+            }
+        }
+        data.into_inner()
+    }
+
+    #[test]
+    fn a_truncated_logo_copy_is_repaired_on_reimport() {
+        if isolated(
+            "features::workspace::badge::tests::a_truncated_logo_copy_is_repaired_on_reimport",
+        ) {
+            return;
+        }
+        let source = fixture_dir().join("logo.png");
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = data.into_inner();
+        fs::write(&source, &bytes).unwrap();
+
+        let file = save_group_logo(&source).unwrap();
+        let copy = group_logo_path(&file).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+
+        // A partial copy — what a failed write used to leave behind — is
+        // repaired by a re-import instead of being treated as already saved.
+        fs::write(&copy, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(save_group_logo(&source).unwrap(), file);
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_failed_publish_cleans_up_its_own_temporary() {
+        if isolated(
+            "features::workspace::badge::tests::a_failed_publish_cleans_up_its_own_temporary",
+        ) {
+            return;
+        }
+        let source = fixture_dir().join("logo.png");
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(&source, data.into_inner()).unwrap();
+
+        let file = save_group_logo(&source).unwrap();
+        let target = group_logo_path(&file).unwrap();
+        // Make the rename fail by putting a directory where the copy goes.
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+
+        assert!(save_group_logo(&source).is_err());
+        // The temporary it created is gone, and the directory it could not
+        // replace is untouched.
+        let temps: Vec<_> = fs::read_dir(group_logo_dir().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "temporary files left: {temps:?}");
+        assert!(target.is_dir());
+        fs::remove_dir(&target).unwrap();
+    }
+
+    #[test]
+    fn logos_are_bounded_before_decoding() {
+        if isolated("features::workspace::badge::tests::logos_are_bounded_before_decoding") {
+            return;
+        }
+        let source = fixture_dir().join("logo");
+
+        // A static (single-frame) GIF still imports.
+        fs::write(&source, animated_gif(1, 8, 8)).unwrap();
+        assert!(save_group_logo(&source).is_ok());
+
+        // An animated GIF within the decoded-pixel budget still imports.
+        fs::write(&source, animated_gif(2, 64, 64)).unwrap();
+        assert!(save_group_logo(&source).is_ok());
+
+        // A side beyond the cap is rejected before its pixels are decoded.
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, gentle_core::workspaces::LOGO_MAX_SIDE + 1)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(&source, data.into_inner()).unwrap();
+        assert!(save_group_logo(&source).is_err());
+
+        // An animation whose total decoded pixels exceed the budget is
+        // rejected with the budget error, not a decode failure.
+        fs::write(&source, animated_gif(257, 256, 256)).unwrap();
+        assert_eq!(
+            save_group_logo(&source).unwrap_err().to_string(),
+            "animated logo is too large"
+        );
     }
 }

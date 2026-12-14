@@ -569,6 +569,14 @@ pub fn released_logos(before: &[String], now: &[String]) -> Vec<String> {
 /// The largest image a project group logo may be.
 pub const LOGO_MAX_BYTES: usize = 1024 * 1024;
 
+/// The largest side a project group logo may have before it is decoded.
+pub const LOGO_MAX_SIDE: u32 = 4096;
+
+/// The largest number of pixels a project group logo may decode across its
+/// animated frames (width × height × frames). A static logo may be up to
+/// [`LOGO_MAX_SIDE`]²; an animation shares that same budget among its frames.
+pub const LOGO_MAX_PIXELS: u64 = LOGO_MAX_SIDE as u64 * LOGO_MAX_SIDE as u64;
+
 /// The extension a project group logo is saved with, read from its bytes:
 /// PNG, JPEG, GIF, WebP, ICO or SVG. Anything else, or an image larger than
 /// [`LOGO_MAX_BYTES`], is not a logo.
@@ -591,11 +599,89 @@ pub fn logo_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0, 0, 1, 0]) {
         return Some("ico");
     }
-    let head = &bytes[..bytes.len().min(1024)];
-    let head = String::from_utf8_lossy(head);
+    // Examine the whole payload (already bounded to [`LOGO_MAX_BYTES`]): an
+    // SVG may open with a long comment before its root, so the `<svg` tag can
+    // sit beyond the old 1024-byte prefix. The SVG parser still validates it.
+    let head = String::from_utf8_lossy(bytes);
     let head = head.trim_start_matches('\u{feff}').trim_start();
     if head.starts_with('<') && head.contains("<svg") {
         return Some("svg");
+    }
+    None
+}
+
+/// The number of image frames a GIF declares, counted from its block
+/// structure without decoding any pixel data: an import bounds an
+/// animation's total decoded size this way before it is ever rendered.
+/// Every frame's rectangle must stay inside the logical canvas, or the
+/// decoder would allocate the frame's own (larger) rectangle instead. `None`
+/// when the bytes are not such a GIF.
+pub fn gif_frames(bytes: &[u8]) -> Option<u32> {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    if bytes.len() < 13 {
+        return None;
+    }
+    let canvas_width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let canvas_height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let mut at = 13usize;
+    // The logical screen descriptor's packed byte; a global color table
+    // follows the header when its flag is set.
+    let packed = bytes[10];
+    if packed & 0x80 != 0 {
+        at = at.checked_add(3usize << ((packed & 0x07) as usize + 1))?;
+    }
+    let mut frames = 0u32;
+    while at < bytes.len() {
+        match bytes[at] {
+            // Trailer: the end.
+            0x3B => return Some(frames),
+            // Extension: its label, then sub-blocks up to a zero length.
+            0x21 => at = skip_gif_sub_blocks(bytes, at + 2)?,
+            // Image descriptor: another frame, then its optional local color
+            // table, the LZW code size and the compressed sub-blocks.
+            0x2C => {
+                frames = frames.checked_add(1)?;
+                if at + 10 > bytes.len() {
+                    return None;
+                }
+                // The frame's rectangle (left, top, width, height) must fit
+                // the canvas, or canvas × frames would under-count it.
+                let left = u32::from(u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]));
+                let top = u32::from(u16::from_le_bytes([bytes[at + 3], bytes[at + 4]]));
+                let width = u32::from(u16::from_le_bytes([bytes[at + 5], bytes[at + 6]]));
+                let height = u32::from(u16::from_le_bytes([bytes[at + 7], bytes[at + 8]]));
+                if left + width > canvas_width || top + height > canvas_height {
+                    return None;
+                }
+                let lct = bytes[at + 9];
+                at += 10;
+                if lct & 0x80 != 0 {
+                    at = at.checked_add(3usize << ((lct & 0x07) as usize + 1))?;
+                }
+                at = at.checked_add(1)?; // LZW minimum code size
+                at = skip_gif_sub_blocks(bytes, at)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Skip one run of GIF data sub-blocks — each a length byte then that many
+/// bytes, ended by a zero length byte — returning the index just past them.
+fn skip_gif_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
+    while at < bytes.len() {
+        let len = bytes[at] as usize;
+        at = at.checked_add(1)?;
+        if len == 0 {
+            return Some(at);
+        }
+        at = at.checked_add(len)?;
+        if at > bytes.len() {
+            return None;
+        }
     }
     None
 }
@@ -760,6 +846,108 @@ mod tests {
         let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
         big.resize(LOGO_MAX_BYTES + 1, 0);
         assert_eq!(logo_extension(&big), None);
+    }
+
+    #[test]
+    fn a_long_leading_comment_does_not_hide_the_svg_root() {
+        let mut svg = b"<!--".to_vec();
+        svg.extend(vec![b'x'; 4096]);
+        svg.extend_from_slice(
+            b"--><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>",
+        );
+        assert_eq!(logo_extension(&svg), Some("svg"));
+    }
+
+    /// A structurally valid GIF with `frames` image descriptors, a `width` ×
+    /// `height` logical screen and no color tables or pixel data: enough for
+    /// [`gif_frames`] to walk its blocks without decoding anything.
+    fn synthetic_gif(frames: usize, width: u16, height: u16) -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        gif.extend_from_slice(&[0x00, 0x00, 0x00]); // no GCT, background, aspect
+        for _ in 0..frames {
+            gif.push(0x2C); // image separator
+            gif.extend_from_slice(&0u16.to_le_bytes()); // left
+            gif.extend_from_slice(&0u16.to_le_bytes()); // top
+            gif.extend_from_slice(&1u16.to_le_bytes()); // width
+            gif.extend_from_slice(&1u16.to_le_bytes()); // height
+            gif.extend_from_slice(&[0x00, 0x02, 0x00]); // no LCT, LZW size, empty sub-blocks
+        }
+        gif.push(0x3B); // trailer
+        gif
+    }
+
+    #[test]
+    fn gif_frames_counts_blocks_without_decoding_them() {
+        assert_eq!(gif_frames(&synthetic_gif(0, 1, 1)), Some(0));
+        assert_eq!(gif_frames(&synthetic_gif(1, 1, 1)), Some(1));
+        assert_eq!(gif_frames(&synthetic_gif(3, 256, 256)), Some(3));
+        assert_eq!(gif_frames(b"not a gif"), None);
+        assert_eq!(gif_frames(b"GIF89a"), None);
+        // A truncated walk (no trailer) is not a GIF we can bound.
+        let mut no_trailer = synthetic_gif(1, 1, 1);
+        no_trailer.pop();
+        assert_eq!(gif_frames(&no_trailer), None);
+    }
+
+    #[test]
+    fn gif_frames_walks_a_color_table_and_control_extensions() {
+        // The shape the `image` encoder writes: a global color table and a
+        // graphic control extension ahead of every frame.
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag (size 0), bg, aspect
+        gif.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // 2-entry global color table
+        for _ in 0..2 {
+            gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00]);
+            gif.push(0x2C);
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&1u16.to_le_bytes());
+            gif.extend_from_slice(&1u16.to_le_bytes());
+            gif.extend_from_slice(&[0x00, 0x02, 0x00]);
+        }
+        gif.push(0x3B);
+        assert_eq!(gif_frames(&gif), Some(2));
+    }
+
+    /// A single-frame GIF with an explicit rectangle on a `canvas` logical
+    /// screen (no color tables, no pixel data).
+    fn gif_with_frame(
+        canvas_width: u16,
+        canvas_height: u16,
+        left: u16,
+        top: u16,
+        width: u16,
+        height: u16,
+    ) -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&canvas_width.to_le_bytes());
+        gif.extend_from_slice(&canvas_height.to_le_bytes());
+        gif.extend_from_slice(&[0x00, 0x00, 0x00]);
+        gif.push(0x2C);
+        gif.extend_from_slice(&left.to_le_bytes());
+        gif.extend_from_slice(&top.to_le_bytes());
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        gif.extend_from_slice(&[0x00, 0x02, 0x00]);
+        gif.push(0x3B);
+        gif
+    }
+
+    #[test]
+    fn gif_frames_rejects_a_frame_that_sticks_out_of_the_canvas() {
+        assert_eq!(gif_frames(&gif_with_frame(1, 1, 0, 0, 1, 1)), Some(1));
+        // Wider or taller than the canvas, or offset past its edge, would let
+        // the decoder allocate the frame's rectangle rather than the canvas.
+        assert_eq!(gif_frames(&gif_with_frame(1, 1, 0, 0, 2, 2)), None);
+        assert_eq!(gif_frames(&gif_with_frame(1, 1, 1, 0, 1, 1)), None);
+        assert_eq!(gif_frames(&gif_with_frame(1, 1, 0, 1, 1, 1)), None);
     }
 
     #[test]
