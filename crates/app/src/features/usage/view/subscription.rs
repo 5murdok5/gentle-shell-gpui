@@ -339,7 +339,14 @@ impl UsageView {
                             .font_family(ui::mono())
                             .text_color(color)
                             .text_right()
-                            .child(format!("{}%", percent.round() as i64)),
+                            // An unlimited window has no ceiling to report
+                            // against, so it shows no figure rather than a
+                            // misleading 0%.
+                            .child(if window.unlimited {
+                                String::new()
+                            } else {
+                                format!("{}%", percent.round() as i64)
+                            }),
                     )
                     .child(
                         div()

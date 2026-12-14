@@ -161,6 +161,7 @@ fn rpc_window_to_core(window: &RpcUsageWindow) -> UsageWindow {
     UsageWindow {
         label: window.label.clone(),
         used_percent: window.used_percent,
+        unlimited: window.unlimited,
         window_seconds: window.window_seconds,
         reset_at: match window.reset_at {
             UsageResetAt::At(ms) => Some(ms as i64),

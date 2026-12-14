@@ -2433,6 +2433,7 @@ fn full_provider() -> ProviderUsage {
                 UsageWindow {
                     label: "5h/week".into(),
                     used_percent: 42.5,
+                    unlimited: false,
                     window_seconds: 18000.0,
                     reset_at: UsageResetAt::At(1789200000000.0),
                     used: Some(76.5),
@@ -2441,6 +2442,7 @@ fn full_provider() -> ProviderUsage {
                 UsageWindow {
                     label: "48h/month".into(),
                     used_percent: 0.0,
+                    unlimited: false,
                     window_seconds: 172800.0,
                     reset_at: UsageResetAt::Null,
                     used: None,
@@ -2618,6 +2620,58 @@ fn subscription_usage_and_rate_limit_allow_empty_window_label() {
     .rate_limit()
     .unwrap();
     assert_eq!(event.snapshots, vec![provider]);
+}
+
+#[test]
+fn subscription_usage_accepts_an_unlimited_window_without_a_percentage() {
+    // `gentle-pi:usage-source/v1` projects an unlimited window as
+    // `{ unlimited: true }` and drops any numeric percentage for it, so a
+    // window without `usedPercent` is well formed exactly when it is
+    // unlimited. Refusing it rejected the whole record and blanked every
+    // provider in the panel.
+    let provider = single_usage_provider(json!({
+        "provider": "opencode-go",
+        "status": "ok",
+        "limits": [{
+            "name": "plan",
+            "limitReached": false,
+            "windows": [{
+                "label": "month",
+                "unlimited": true,
+                "windowSeconds": 2_592_000,
+                "resetAt": 1789200000000u64,
+            }],
+        }],
+    }));
+    assert_eq!(provider.limits.len(), 1);
+    let window = &provider.limits[0].windows[0];
+    assert_eq!(window.label, "month");
+    assert!(window.unlimited);
+    // The absent percentage reads as zero and the reset point is kept, so the
+    // row still renders its timing.
+    assert_eq!(window.used_percent, 0.0);
+    assert_eq!(window.reset_at, UsageResetAt::At(1789200000000.0));
+
+    // The exemption is the flag, not the missing percentage: a window that
+    // does not claim to be unlimited still has to carry one, and the flag
+    // stays a boolean.
+    for data in [
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": false, "windowSeconds": 60, "resetAt": null }] }] }),
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": "yes", "windowSeconds": 60, "resetAt": null }] }] }),
+    ] {
+        let response = record_response(
+            decode_widget(&widget(&response_line(
+                "desktop-1",
+                json!({ "providers": [data.clone()] }),
+            )))
+            .unwrap()
+            .unwrap(),
+        );
+        assert!(
+            response.subscription_usage().is_err(),
+            "{data} should not decode as subscription usage"
+        );
+    }
 }
 
 #[test]

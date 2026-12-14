@@ -2490,6 +2490,9 @@ impl UsageLimit {
 pub struct UsageWindow {
     pub label: String,
     pub used_percent: f64,
+    /// The window has no ceiling. A usage source projects it as
+    /// `{ unlimited: true }` and omits `usedPercent` entirely.
+    pub unlimited: bool,
     pub window_seconds: f64,
     pub reset_at: UsageResetAt,
     pub used: Option<f64>,
@@ -2501,9 +2504,23 @@ impl UsageWindow {
         // An empty label is valid: NaN Cloud sends `""` for its billing-period
         // allowance, which the UI renders as "period". Missing or non-string
         // labels are still rejected by `string_field`.
+        let unlimited = optional_bool_field(data, "unlimited")?.unwrap_or(false);
+        // The percentage is required unless the window is unlimited: a source
+        // has nothing to report against no ceiling, so the exempt case reads
+        // as zero rather than rejecting the whole record.
+        let used_percent = match optional_finite_number_field(data, "usedPercent")? {
+            Some(percent) => percent,
+            None if unlimited => 0.0,
+            None => {
+                return Err(DesktopRpcError::MalformedPayload(
+                    "usedPercent must be a number".into(),
+                ));
+            }
+        };
         Ok(Self {
             label: string_field(data, "label")?,
-            used_percent: finite_number_field(data, "usedPercent")?,
+            used_percent,
+            unlimited,
             window_seconds: finite_number_field(data, "windowSeconds")?,
             reset_at: usage_reset_at_field(data, "resetAt")?,
             used: optional_finite_number_field(data, "used")?,

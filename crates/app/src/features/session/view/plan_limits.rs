@@ -483,6 +483,7 @@ mod tests {
         RpcUsageWindow {
             label: label.into(),
             used_percent: percent,
+            unlimited: false,
             window_seconds,
             reset_at,
             used: None,

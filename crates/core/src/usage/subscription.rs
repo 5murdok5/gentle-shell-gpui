@@ -21,6 +21,9 @@ pub struct UsageWindow {
     /// "5h", "week", … Empty for NaN's billing-period allowance.
     pub label: String,
     pub used_percent: f64,
+    /// The window has no ceiling, so it carries no percentage: a usage source
+    /// projects it as `unlimited` and the row shows no figure instead of 0%.
+    pub unlimited: bool,
     pub window_seconds: f64,
     /// Unix milliseconds.
     pub reset_at: Option<i64>,
@@ -346,6 +349,7 @@ fn parse_codex_window(raw: Option<&Value>, now: i64) -> Option<UsageWindow> {
     Some(UsageWindow {
         label: window_label(seconds.round() as i64),
         used_percent: used,
+        unlimited: false,
         window_seconds: seconds,
         reset_at,
         used: None,
@@ -430,6 +434,7 @@ fn nan_rolling_window(raw: &Map<String, Value>) -> Option<UsageWindow> {
     Some(UsageWindow {
         label: window_label(seconds.round() as i64),
         used_percent: used / budget * 100.0,
+        unlimited: false,
         window_seconds: seconds,
         reset_at: quota_timestamp(raw.get("windowResetsAt")),
         used: None,
@@ -477,6 +482,7 @@ pub fn parse_nan_quota(payload: &Value, now: i64) -> ProviderUsage {
         let mut windows = vec![UsageWindow {
             label: String::new(),
             used_percent: tokens_used / allowance * 100.0,
+            unlimited: false,
             window_seconds: reset_at
                 .map_or(0.0, |at| ((at - now) as f64 / 1000.0).round().max(0.0)),
             reset_at,
@@ -611,6 +617,7 @@ mod tests {
         UsageWindow {
             label: label.into(),
             used_percent: percent,
+            unlimited: false,
             window_seconds: 0.0,
             reset_at: None,
             used: None,
