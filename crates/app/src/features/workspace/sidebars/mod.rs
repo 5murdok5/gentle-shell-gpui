@@ -293,7 +293,9 @@ impl Workspace {
         let holds_current = !expanded && members.iter().any(|&i| spaces[i].current);
         let mark = Mark::group(name, self.project_group_style(name));
         let renaming = self.renaming_group(name);
-        let action = |id: &'static str, icon: IconName| {
+        let add_tooltip: SharedString = language::text(cx, "workspace.group.new_workspace").into();
+        let menu_tooltip: SharedString = language::text(cx, "workspace.group.menu").into();
+        let action = |id: &'static str, icon: IconName, tooltip: SharedString| {
             h_flex()
                 .id(SharedString::from(format!("{id}-{title}")))
                 .flex_none()
@@ -305,6 +307,7 @@ impl Workspace {
                 .group_hover(hover.clone(), |s| s.visible())
                 .hover(|d| d.bg(ui::surface_hover()))
                 .child(Icon::new(icon).xsmall().text_color(ui::muted()))
+                .tooltip(move |window, cx| ui::tooltip(tooltip.clone()).build(window, cx))
         };
         let (menu_name, add_name, drop_name, toggle_name, right_name) = (
             title.clone(),
@@ -384,20 +387,27 @@ impl Workspace {
             )
             .when(!compact, |d| {
                 d.child(
-                    action("project-add", IconName::Plus)
+                    action("project-add", IconName::Plus, add_tooltip.clone())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.add_workspace_to_group(add_name.to_string(), window, cx);
                         })),
                 )
-                .child(action("project-menu", IconName::Ellipsis).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.open_project_menu(menu_name.to_string(), event.position, window, cx);
-                    }),
-                ))
+                .child(
+                    action("project-menu", IconName::Ellipsis, menu_tooltip.clone()).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_menu(
+                                menu_name.to_string(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
+                )
             })
             // The rail has no room for the field: it floats beside the tile.
             .when(compact && renaming, |d| {

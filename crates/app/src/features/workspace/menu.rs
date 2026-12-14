@@ -879,7 +879,8 @@ impl Workspace {
     }
 
     /// A workspace dropped on a group's header joins it as its last member,
-    /// so the header stays where it was.
+    /// so the header stays where it was. A member dropped on its own header
+    /// moves to the end of the group; the member already last stays put.
     pub(super) fn drop_workspace_on_group(
         &mut self,
         from: usize,
@@ -890,14 +891,26 @@ impl Workspace {
         let Some(space) = self.spaces.get(from) else {
             return;
         };
-        if space.project_group.as_deref() == Some(name) {
-            return;
-        }
+        let already_member = space.project_group.as_deref() == Some(name);
         let drawn = self.workspace_sidebar_order();
         let last = drawn
             .iter()
             .rposition(|&index| self.spaces[index].project_group.as_deref() == Some(name));
         let from_at = drawn.iter().position(|&index| index == from);
+        if already_member {
+            // A member dropped on its own header reorders to the end; the last
+            // member is already there, so it stays put (a no-op keeps it from
+            // moving past the group boundary).
+            let (Some(last), Some(from_at)) = (last, from_at) else {
+                return;
+            };
+            if from_at == last {
+                return;
+            }
+            let order = gentle_core::workspaces::reorder_drawn(&drawn, from_at, last);
+            self.apply_workspace_order(&order, window, cx);
+            return;
+        }
         self.assign_workspace_to_group(from, name, cx);
         if let (Some(last), Some(from_at)) = (last, from_at) {
             let to = if from_at < last { last } else { last + 1 };
@@ -1225,6 +1238,51 @@ mod tests {
                     entry("w1", Some("P")),
                     entry("w3", Some("P")),
                     entry("w2", Some("P")),
+                    entry("w4", None)
+                ]
+            );
+        });
+    }
+
+    /// Dropping a member on its own group header moves it to the end of the
+    /// group; the member already last stays put.
+    #[::gpui::test]
+    fn dropping_a_member_on_its_group_moves_it_to_the_end(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        // Non-last member w1 (index 0) moves behind w3, the current last member.
+        ws.update(&mut cx, |ws, _| grouped_four(ws));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_workspace_on_group(0, "P", window, cx))
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w3", Some("P")),
+                    entry("w1", Some("P")),
+                    entry("w2", None),
+                    entry("w4", None)
+                ]
+            );
+        });
+        // The last member w3 (index 2) already ends the group: a no-op, so
+        // the stored order keeps its original, non-contiguous shape.
+        ws.update(&mut cx, |ws, _| grouped_four(ws));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_workspace_on_group(2, "P", window, cx))
+        });
+        ws.read_with(&cx, |ws, _| {
+            let order: Vec<_> = ws
+                .spaces
+                .iter()
+                .map(|s| (s.name.clone(), s.project_group.clone()))
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    entry("w1", Some("P")),
+                    entry("w2", None),
+                    entry("w3", Some("P")),
                     entry("w4", None)
                 ]
             );

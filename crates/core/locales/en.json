@@ -2002,6 +2002,7 @@
   "workspace.group.choose_logo": "Choose image…",
   "workspace.group.logo_rejected": "That image can’t be used as a logo. Choose a PNG, JPEG, GIF, WebP, ICO or SVG file of up to 1 MB.",
   "workspace.group.logo_label": "Logo image",
+  "workspace.group.menu": "Group options",
   "workspace.group.new_workspace": "Open folder in group…",
   "workspace.group.rename": "Rename group",
   "workspace.group.ungroup": "Ungroup all",
