@@ -206,7 +206,17 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records).
+//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   attach, large histories carry the newest page and `historyPage`
+//!   (generation, start, total, before/after cursors). Use host-only
+//!   `get_history_page` with a cursor, or `get_history_chunk` with a
+//!   placeholder's historyRef as ref and byte offset (initially 0).
+//!   A fresh history invalidates both. Without negotiation, if history would
+//!   exceed the line limit, the server sends a suffix of whole messages
+//!   and the count `omittedMessages` alongside `messages`. The same applies
+//!   inside `record.data` for a successful `get_messages` response. Other
+//!   oversized session records yield a session error with the request id
+//!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
@@ -271,6 +281,10 @@ const PATH_LIMIT: usize = 4096;
 
 /// The most entries a `folder` or an `fs_list_result` lists.
 pub const FOLDER_LIMIT: usize = 5_000;
+
+/// A `get_image` answer's error when the session has no such image: unlike
+/// a lost connection, asking again won't find it.
+pub const IMAGE_GONE: &str = "that image is no longer here";
 
 /// The most bytes of a file an `fs_read` reads: the file pane's soft size
 /// limit, so what it opens at once comes whole, in one relay line.
@@ -494,6 +508,7 @@ pub enum DeviceMessage {
     },
     Attach {
         session: String,
+        history_paging: bool,
     },
     Detach {
         session: String,
@@ -2035,6 +2050,7 @@ impl DeviceMessage {
             }
             "attach" => Self::Attach {
                 session: id(message, "session")?,
+                history_paging: message["historyPaging"] == true,
             },
             "detach" => Self::Detach {
                 session: id(message, "session")?,
@@ -2442,6 +2458,9 @@ pub fn desktop_record(mut record: Value, tag: u64) -> Option<Value> {
 /// Anything else goes as it is; an event that isn't a JSON object is
 /// refused.
 pub fn tagged_command(mut command: Value, tag: u64) -> Result<Value, String> {
+    if history_read(&command) {
+        return Err("history paging is unavailable".into());
+    }
     let Some(message) = command["message"].as_str() else {
         return Ok(command);
     };
@@ -2564,8 +2583,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since` and `error` are
-/// optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
+/// `sessionFile` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2585,6 +2604,9 @@ pub struct SessionInfo {
     /// It is asleep: it stays listed, its conversation with it, and no agent
     /// of its own runs until a client attaches to it or writes to it.
     pub hibernated: bool,
+    /// Its conversation file on the server's machine: what a tab on that
+    /// machine shows at once while the agent wakes.
+    pub session_file: Option<String>,
 }
 
 impl SessionInfo {
@@ -2600,6 +2622,7 @@ impl SessionInfo {
             restored: false,
             closed: false,
             hibernated: false,
+            session_file: None,
         }
     }
 
@@ -2625,6 +2648,9 @@ impl SessionInfo {
         }
         if self.hibernated {
             entry["hibernated"] = json!(true);
+        }
+        if let Some(file) = &self.session_file {
+            entry["sessionFile"] = json!(file);
         }
         entry
     }
@@ -2655,6 +2681,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 restored: entry["restored"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
+                session_file: text(entry, "sessionFile"),
             })
         })
         .collect()
@@ -3027,6 +3054,81 @@ pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
     Some((path, entries))
 }
 
+/// Measure the exact compact JSON encoding without allocating a line or
+/// continuing past the transport limit. The newline is not part of it.
+struct Budget(usize);
+
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let used = bytes.len().min(self.0);
+        self.0 -= used;
+        Ok(used)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact JSON bytes when they fit; stop encoding as soon as the limit is exceeded.
+pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Option<usize> {
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
+}
+
+/// Bound a server attachment's output before it reaches the shared socket.
+/// Only snapshots and successful history requests may lose older messages.
+pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
+    if serde_json::to_writer(Budget(super::LINE_LIMIT), &message).is_ok() {
+        return message;
+    }
+    if history && retain_recent_messages(&mut message) {
+        return message;
+    }
+    error(&message, "session record exceeds the relay line limit")
+}
+
+fn retain_recent_messages(message: &mut Value) -> bool {
+    let path = if message["type"] == "snapshot" {
+        ""
+    } else {
+        "/record/data"
+    };
+    let Some(data) = message.pointer_mut(path) else {
+        return false;
+    };
+    let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut messages = std::mem::take(messages);
+    // Reserve the entire envelope (including state, questions and both
+    // ids) and the widest possible omission count, then fill from newest.
+    let mut omitted = messages.len();
+    data["omittedMessages"] = json!(omitted);
+    let mut budget = Budget(super::LINE_LIMIT);
+    if serde_json::to_writer(&mut budget, &message).is_err() {
+        return false;
+    }
+    for item in messages.iter().rev() {
+        if omitted != messages.len() {
+            if budget.0 == 0 {
+                break;
+            }
+            budget.0 -= 1; // comma
+        }
+        if serde_json::to_writer(&mut budget, item).is_err() {
+            break;
+        }
+        omitted -= 1;
+    }
+    messages.drain(..omitted);
+    let data = message.pointer_mut(path).unwrap();
+    data["messages"] = Value::Array(messages);
+    data["omittedMessages"] = json!(omitted);
+    true
+}
+
 pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {
     json!({"type": "snapshot", "session": session, "messages": messages, "state": state,
         "questions": questions})
@@ -3058,6 +3160,21 @@ pub fn refused(reason: &str) -> Value {
 /// `attach`, from a device.
 pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
+}
+
+/// Desktop attachments opt in. Older hosts ignore the extra field.
+pub fn paged_attach(session: &str) -> Value {
+    let mut message = attach(session);
+    message["historyPaging"] = Value::Bool(true);
+    message
+}
+
+/// These are host reads, never commands for the agent.
+pub fn history_read(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some("get_history_page" | "get_history_chunk")
+    )
 }
 
 /// `detach`, from a device.
@@ -4112,6 +4229,26 @@ mod tests {
     }
 
     #[test]
+    fn a_session_names_its_conversation_file_and_an_older_list_names_none() {
+        let list = [SessionInfo {
+            session_file: Some("/home/me/.gs/sessions/a.jsonl".into()),
+            ..SessionInfo::named("s", "web")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(
+            sent["sessions"][0]["sessionFile"],
+            "/home/me/.gs/sessions/a.jsonl"
+        );
+        assert_eq!(parse_sessions(&sent), list);
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].session_file, None);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("sessionFile"),
+            None
+        );
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -4125,6 +4262,7 @@ mod tests {
                 restored: true,
                 closed: true,
                 hibernated: false,
+                session_file: None,
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);

@@ -19,6 +19,10 @@ pub(crate) const CONTEXT: &str = "Terminal";
 
 actions!(terminal, [Complete, BackTab, Copy, Paste]);
 
+/// Ctrl+V, the paste key a program inside reads (pi, Gentle Shell): on macOS
+/// the pane hands ⌘V over as it while a full-screen program runs.
+pub(crate) const CTRL_V: &[u8] = b"\x16";
+
 /// A keystroke the terminal sends to the shell as if it were typed, through
 /// the same encoding as its other keys: the leader pressed twice delivers the
 /// leader itself (⌃Space twice is NUL).
@@ -60,27 +64,46 @@ pub(crate) fn is_text_input(ks: &Keystroke) -> bool {
     if m.control || m.platform || m.function {
         return false;
     }
+    if m.alt {
+        return alt_composes(ks);
+    }
     let Some(text) = ks.key_char.as_deref() else {
         return false;
     };
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return false;
-    }
-    !m.alt || alt_composes(ks)
+    !text.is_empty() && !text.chars().any(char::is_control)
 }
 
-/// On macOS, Option is also the layout's compose key: Option+2 types `@` on
-/// Spanish/German layouts. Treat Option as Meta only when it does not produce
-/// a distinct ASCII character (Option+B → `∫` becomes Meta-b).
+/// On macOS, Option is also the layout's compose key: Option+2 types `@` and
+/// Option+Ñ composes `~` on Spanish layouts. Treat Option as Meta only when
+/// the base key is ASCII and does not compose an ASCII character (Option+B →
+/// `∫` stays Meta-b).
 fn alt_composes(ks: &Keystroke) -> bool {
     if !cfg!(target_os = "macos") || !ks.modifiers.alt {
         return false;
+    }
+    if ks
+        .key_char
+        .as_deref()
+        .is_some_and(|text| text.chars().any(char::is_control))
+    {
+        return false;
+    }
+    // Non-ASCII base keys (e.g. Spanish Option+Ñ) are never ASCII Meta
+    // chords: let macOS text input deliver or compose them instead of
+    // sending ESC + multi-byte UTF-8.
+    if single_char(&ks.key).is_some_and(|c| !c.is_ascii()) {
+        return true;
     }
     match ks.key_char.as_deref() {
         Some(text) => {
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => c.is_ascii_graphic() && !ks.key.eq_ignore_ascii_case(text),
+                // gpui-pre-macos flushes Option dead keys with Option+Space
+                // (NBSP), yielding "<ascii-dead-key>\u{00a0}".
+                (Some(c), Some('\u{00a0}')) if chars.next().is_none() => {
+                    c.is_ascii_graphic() && !ks.key.eq_ignore_ascii_case(&c.to_string())
+                }
                 _ => false,
             }
         }
@@ -228,11 +251,23 @@ pub(crate) fn key_to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> 
     }
 
     if alt_composes(ks) {
-        return ks.key_char.as_ref().map(|text| text.as_bytes().to_vec());
+        return ks
+            .key_char
+            .as_deref()
+            .filter(|text| {
+                let mut chars = text.chars();
+                matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_control())
+            })
+            .map(|text| text.as_bytes().to_vec());
     }
 
     if m.alt {
         let c = single_char(&ks.key)?;
+        // Meta prefixes (ESC + byte) only exist for ASCII; prepending ESC to
+        // multi-byte UTF-8 splits the character in shells like Zsh.
+        if !c.is_ascii() {
+            return None;
+        }
         let c = if m.shift { c.to_ascii_uppercase() } else { c };
         let mut bytes = vec![ESC];
         bytes.extend_from_slice(c.to_string().as_bytes());
@@ -547,5 +582,75 @@ mod tests {
         let at = ks("2", Some("@"), alt());
         assert!(is_text_input(&at));
         assert_eq!(bytes(&at), b"@");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn option_non_ascii_and_dead_keys_compose_on_macos() {
+        // Spanish layout: Option+Ñ produces `~` directly or as a dead key
+        // (small tilde, empty key_char, or dead key + Option+Space NBSP from
+        // gpui-pre-macos). Every form must yield to NSInputContext instead of
+        // sending ESC + UTF-8 `ñ` (`[0x1B, 0xC3, 0xB1]`).
+        let direct = ks("ñ", Some("~"), alt());
+        assert!(is_text_input(&direct));
+        assert_eq!(bytes(&direct), b"~");
+
+        for dead in [
+            ks("ñ", Some("˜"), alt()),
+            ks("ñ", Some("~\u{00a0}"), alt()),
+            ks("ñ", Some("˜\u{00a0}"), alt()),
+            ks("ñ", Some(""), alt()),
+            ks("ñ", None, alt()),
+        ] {
+            assert!(is_text_input(&dead), "{dead:?}");
+        }
+        assert_eq!(
+            key_to_bytes(&ks("ñ", Some("~\u{00a0}"), alt()), false),
+            None
+        );
+        assert_eq!(
+            key_to_bytes(&ks("ñ", Some("˜\u{00a0}"), alt()), false),
+            None
+        );
+        assert_eq!(key_to_bytes(&ks("ñ", Some(""), alt()), false), None);
+        assert_eq!(key_to_bytes(&ks("ñ", None, alt()), false), None);
+
+        // An ASCII key whose Option dead key is flushed with Option+Space NBSP.
+        let ascii_dead = ks("4", Some("~\u{00a0}"), alt());
+        assert!(is_text_input(&ascii_dead));
+        assert_eq!(key_to_bytes(&ascii_dead, false), None);
+
+        // ASCII Meta chords stay Meta.
+        let meta_b = ks("b", Some("∫"), alt());
+        assert!(!is_text_input(&meta_b));
+        assert_eq!(bytes(&meta_b), b"\x1bb");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn option_non_ascii_base_keys_compose_across_layouts_on_macos() {
+        // Non-ASCII base keys on non-Spanish layouts (e.g. German Option+ä,
+        // French Option+é) follow the same rule as Spanish Option+Ñ: macOS
+        // text input composes or delivers them instead of emitting ESC + UTF-8,
+        // and an empty/missing key_char yields no raw bytes from key_to_bytes.
+        for (base, composed) in [("ä", "æ"), ("é", "ë")] {
+            let direct = ks(base, Some(composed), alt());
+            assert!(is_text_input(&direct), "{direct:?}");
+            assert_eq!(bytes(&direct), composed.as_bytes());
+
+            for empty in [ks(base, Some(""), alt()), ks(base, None, alt())] {
+                assert!(is_text_input(&empty), "{empty:?}");
+                assert_eq!(key_to_bytes(&empty, false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn alt_never_emits_esc_plus_non_ascii_utf8() {
+        for base in ["ñ", "ä", "é"] {
+            assert_eq!(key_to_bytes(&ks(base, None, alt()), false), None);
+            assert_eq!(key_to_bytes(&ks(base, Some(""), alt()), false), None);
+        }
+        assert_eq!(bytes(&ks("b", None, alt())), b"\x1bb");
     }
 }

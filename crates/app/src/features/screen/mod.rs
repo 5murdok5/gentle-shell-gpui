@@ -42,3 +42,8 @@ mod native;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
+
+/// Whether process `pid` is still running on this machine.
+pub(crate) fn process_alive(pid: u32) -> bool {
+    native::alive(pid)
+}

@@ -4,6 +4,41 @@
 //! `ignore_case` is for file systems that do not tell `Repo` from `repo`
 //! apart (ASCII letters only).
 
+use std::borrow::Cow;
+
+/// `path` as it is typed at a shell's prompt for the shell to read it as
+/// one word: as it is while it holds nothing a shell reads (letters,
+/// digits and `/ . _ - + :`, plus `, @` for a POSIX shell and `\` on
+/// Windows), else quoted: `'…'` for a POSIX shell, each `'` inside closed,
+/// escaped and reopened (`'\''`); `"…"` for cmd and PowerShell. `windows`
+/// says which shell reads it, not which system runs it: a WSL pane's bash
+/// reads POSIX quotes on Windows.
+pub fn shell_path(path: &str, windows: bool) -> Cow<'_, str> {
+    if path.chars().all(|c| plain(c, windows)) {
+        return path.into();
+    }
+    let quote = if windows { '"' } else { '\'' };
+    let mut word = String::with_capacity(path.len() + 2);
+    word.push(quote);
+    for c in path.chars() {
+        match c {
+            '\'' if !windows => word.push_str("'\\''"),
+            _ => word.push(c),
+        }
+    }
+    word.push(quote);
+    word.into()
+}
+
+/// Whether both shells read `c` as part of a word: letters, digits and
+/// `/ . _ - + :`, plus `,` and `@` for a POSIX shell and `\` on Windows.
+fn plain(c: char, windows: bool) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '/' | '.' | '_' | '-' | '+' | ':')
+        || (windows && c == '\\')
+        || (!windows && matches!(c, ',' | '@'))
+}
+
 /// `path` is `folder` or lies inside it, whole names only (`C:\installer` is
 /// not inside `C:\install`).
 pub fn within(path: &str, folder: &str, ignore_case: bool) -> bool {
@@ -46,7 +81,48 @@ pub(crate) fn strip_dir<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::within;
+    use super::{shell_path, within};
+
+    /// A path a shell reads as one word is typed as it is, by either shell.
+    #[test]
+    fn a_plain_path_is_typed_as_it_is() {
+        assert_eq!(
+            shell_path("/tmp/install/home-x_1.2+:@,a", false),
+            "/tmp/install/home-x_1.2+:@,a"
+        );
+        assert_eq!(
+            shell_path(r"C:\Users\devel\x-1_2.3+a.txt", true),
+            r"C:\Users\devel\x-1_2.3+a.txt"
+        );
+        // A backslash is part of a name on Unix, and `\x` reads as `x` there.
+        assert_eq!(shell_path(r"/tmp/install\x", false), r"'/tmp/install\x'");
+    }
+
+    /// A path with a space, or anything else the shell would read, comes
+    /// quoted: single quotes for a POSIX shell, double quotes for cmd and
+    /// PowerShell (which splits on a comma).
+    #[test]
+    fn a_path_the_shell_would_read_is_quoted() {
+        assert_eq!(
+            shell_path("/tmp/My Project/notes.txt", false),
+            "'/tmp/My Project/notes.txt'"
+        );
+        assert_eq!(
+            shell_path("/tmp/$HOME#a~b.txt", false),
+            "'/tmp/$HOME#a~b.txt'"
+        );
+        assert_eq!(
+            shell_path(r"C:\My Project\notes.txt", true),
+            r#""C:\My Project\notes.txt""#
+        );
+        assert_eq!(shell_path(r"C:\a,b.txt", true), r#""C:\a,b.txt""#);
+    }
+
+    /// A quote inside is closed, escaped and reopened, so the word stays one.
+    #[test]
+    fn a_quote_inside_a_posix_path_is_escaped() {
+        assert_eq!(shell_path("/tmp/it's.md", false), r"'/tmp/it'\''s.md'");
+    }
 
     const INSTALL: &str = r"C:\Users\devel\AppData\Local\gentle-shell\install";
 

@@ -123,9 +123,9 @@ The explorer starts at the focused pane's folder and lists one folder at a time,
 
 ### Terminal panes — Your login shell, in a real PTY
 
-Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab.
+Your login shell in a real PTY (rio-vt) with the Gentleman colors; ⌘⇧T opens a terminal tab. The cursor is a thin line by default; a program that asks for a block or an underline gets it. Box-drawing lines are drawn to join across rows and columns (the dashed and double ones too), and Block Elements such as `▎` as fills, so a program's borders and bars come out continuous. Images a program prints (Kitty graphics, sixel, iTerm2) are shown in the pane, and image tools (chafa, timg, yazi, viu, `kitten icat`, img2sixel) send them: the pane answers their queries as a graphics terminal.
 
-⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). Dropping files or folders on a terminal, from Finder (Explorer, the file manager) or the Files panel, types their paths at the prompt the same way, escaped for the shell (`My\ Folder`; a name with a line end or another control character as `$'...'`, so it is never run (zsh, bash and ksh read it back as the same name; fish and dash don't understand it, but still run nothing); double-quoted in a Windows terminal running cmd; a WSL, SSH or remote terminal gets the shell escaping) and followed by a space, and focuses the terminal. On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell.
+⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). Dropping files or folders on a terminal, from Finder (Explorer, the file manager) or the Files panel, types their paths at the prompt the same way, escaped for the shell (`My\ Folder`; a name with a line end or another control character as `$'...'`, so it is never run (zsh, bash and ksh read it back as the same name; fish and dash don't understand it, but still run nothing); double-quoted in a Windows terminal running cmd; a WSL, SSH or remote terminal gets the shell escaping) and followed by a space, and focuses the terminal. On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. On macOS, while a full-screen program runs in the pane (pi, Gentle Shell), ⌘V is that program's own Ctrl+V instead, so it pastes with the key it expects. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell. With an image on the clipboard and no text, a paste saves it as a PNG in the temp folder, types its path into the shell as one word, quoted when the shell would read more than one (bracketed when the program asks) and draws nothing over it: the path is plain text in the pane, as any other, and resting the pointer on it shows the whole picture in a card until the pointer moves. The PNG goes away when the pane closes.
 
 Ctrl+C still interrupts, and pressed twice within 700 ms at an idle prompt it also closes the pane, as ⌘W does: the first press shows "Press ⌃C again to close" in the pane's corner while the second would close it. Nothing running is ever closed on: a press that stops a command (`sleep 30`) never arms the close, any other key in between starts over, and holding the key doesn't count. The idle check asks the system: on macOS and Linux the shell must own the terminal's foreground and still be the shell (not `exec`'d into `tmux` or an editor; background jobs `&` don't count, as for ⌘W); on Windows it must have no child processes. A terminal on another backend (WSL, a command) can't be checked from here, so there Ctrl+C only interrupts.
 
@@ -228,6 +228,8 @@ Extension notices go to a notification center instead of piling up as toasts; on
 <a id="the-conversation"></a>
 
 ## The conversation
+
+**Reading a long conversation.** In Workspace and Machines, scroll up to load older messages and down to return to newer ones, including after `/resume`. Desktop keeps a few pages at a time. A large message can span several fragments. If a page fails, click the retry notice. With an older server or unavailable temporary storage, a very long conversation may show only its latest messages. This affects the view, not the saved conversation or the agent's context.
 
 ### Start screen — The rose, written in
 
@@ -515,6 +517,10 @@ With a Gentle Shell newer than 4.8.0, a mode changed in the terminal (`/gentle:m
 ### Review mode — Receipt-driven development, one click away
 
 Beside the permission chip, with a Gentle Shell newer than 4.8.0: "Review on / off" for receipt-driven development, what decides it (the default, this repository, or machine-wide), and Turn on / Turn off for this repository or for all of them. Gentle Shell's own confirmation is shown as sent and nothing changes until you approve it. Hidden on 4.8.0 or without `gentle-ai`.
+
+To keep reviews enabled without a prompt on each run, use `/gentle:review-session-permission` with a compatible Shell. Choose **Always allow (this session and repository)** before the first review or in the review prompt. The picker and session action follow the interface language, even while open. This applies to the current session and Git clone, including its worktrees. Choose **Ask every time** to restore prompts. Super YOLO does not change this setting.
+
+![RDD session permission choices in Spanish](images/rdd-session-permission.png)
 
 ---
 
