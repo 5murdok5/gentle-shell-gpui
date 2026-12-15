@@ -1221,30 +1221,55 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
         })
 }
 
-/// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper, in
-/// order, so the last assignment of a name wins, as the shell runs it. A
-/// value counts when it is absolute, with no space, `$` or parenthesis in it.
+/// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper,
+/// the last one of a name winning, as the shell runs it. Only top-level lines
+/// count: a name assigned again after the first control-flow line (an `if`,
+/// `case`, loop or function) depends on a condition, so it resolves nothing.
+/// A value counts when it is absolute, with no space, `$` or parenthesis in it.
 fn shell_variables(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
-            let (name, value) = line.split_once('=')?;
-            let value = value
-                .strip_prefix('"')
-                .and_then(|value| value.strip_suffix('"'))
-                .unwrap_or(value);
-            let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-            let simple = ![' ', '$', '(', ')'].iter().any(|c| value.contains(*c));
-            let absolute = value.starts_with('/') && simple;
-            (name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(is_name)
-                && absolute)
-                .then(|| (name.to_string(), value.to_string()))
-        })
-        .collect()
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let first_branch = lines.iter().position(|line| opens_branch(line));
+    let mut variables: Vec<(String, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some((name, value)) = assignment(line) else {
+            continue;
+        };
+        variables.retain(|(seen, _)| seen != name);
+        if first_branch.is_some_and(|branch| index > branch) {
+            continue;
+        }
+        variables.push((name.to_string(), value.to_string()));
+    }
+    variables
+}
+
+/// `NAME="value"` (or `export NAME=value`) on its own line, for a name made of
+/// letters, digits and `_`, and an absolute value with no space, `$` or
+/// parenthesis in it.
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (name, value) = line.split_once('=')?;
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let plain = ![' ', '$', '(', ')'].iter().any(|c| value.contains(*c));
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(is_name)
+        && value.starts_with('/')
+        && plain)
+        .then_some((name, value))
+}
+
+/// A line that opens a conditional, a loop or a function body.
+fn opens_branch(line: &str) -> bool {
+    [
+        "if ", "elif", "else", "case ", "for ", "while ", "until ", "do", "{", "(",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line.contains("()")
 }
 
 /// `dir` joined with `relative`, a path with `\` or `/` separators.
@@ -3326,6 +3351,33 @@ mod managed_tests {
         assert_eq!(
             shim_script(&reassigned, dir).as_deref(),
             Some(Path::new("/opt/new/bin/gentle-shell.mjs"))
+        );
+        // A name assigned again inside a conditional depends on a condition, so
+        // it resolves nothing.
+        let conditional = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"if [ -d /opt/new ]; then"#,
+            r#"  ROOT="/opt/new""#,
+            r#"fi"#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&conditional, dir), None);
+        // Assignments before a loop stay top-level, like a real interceptor.
+        let looped = [
+            r#"#!/bin/sh"#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"REAL="$CHECKOUT/bin/gentle-shell.mjs""#,
+            r#"for a in "$@"; do"#,
+            r#"  case "$a" in --version) exit 0 ;; esac"#,
+            r#"done"#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&looped, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
         );
     }
 
