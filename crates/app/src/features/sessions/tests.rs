@@ -18,12 +18,12 @@ use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
 use super::discovery::{find_session, list_sessions};
-use super::last_unopened_session;
 use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
 use super::view::{Row, choose_source, current_rows, opens_elsewhere, switch_scope};
 use super::{Scope, SessionsEvent, SessionsView, Source};
+use super::{newest_unopened, project_sessions};
 use crate::features::session::{ReadFailure, ReadSupport};
 
 fn read_summary(path: &Path) -> Option<SessionSummary> {
@@ -299,20 +299,27 @@ fn continue_last_session_skips_sessions_open_by_another_spelling() {
             user("u", "newer", 2_000_000),
         ],
     );
+    let sessions = project_sessions(&agent, &cwd);
     assert_eq!(
-        last_unopened_session(&agent, &cwd, &[]).map(|s| s.id),
-        Some("new".to_string())
+        sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["new", "old"]
     );
+    let first = newest_unopened(&sessions, &[]).unwrap();
+    assert_eq!(first.id, "new");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let spelled = dir.join("sub").join("..").join(new.file_name().unwrap());
+    let old_path = dunce::canonicalize(&old).unwrap();
     assert_eq!(
-        last_unopened_session(&agent, &cwd, &[spelled]).map(|s| s.path),
-        Some(dunce::canonicalize(&old).unwrap())
+        newest_unopened(&sessions, &[spelled]).map(|s| s.path),
+        Some(old_path.clone())
     );
+    // Re-applying the rule to the same candidates after the first request
+    // finishes skips what it opened instead of selecting it again.
     assert_eq!(
-        last_unopened_session(&agent, &cwd, &[old.clone(), new]),
-        None
+        newest_unopened(&sessions, std::slice::from_ref(&first.path)).map(|s| s.id),
+        Some("old".to_string())
     );
+    assert_eq!(newest_unopened(&sessions, &[first.path, old_path]), None);
 }
 
 #[test]

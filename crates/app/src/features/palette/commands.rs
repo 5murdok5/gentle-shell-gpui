@@ -56,7 +56,11 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
         row(
             IconName::RotateCcwClock,
             t("palette.commands.continue_last_session"),
-            t("palette.commands.continue_last_session_why"),
+            keyed(
+                t("palette.commands.continue_last_session_why"),
+                &ws::ContinueLastSession,
+                None,
+            ),
             PaletteAction::ContinueLastSession,
         ),
         row(
@@ -660,7 +664,7 @@ mod tests {
     use super::{card_rows, command_row, screen_rows};
     use crate::features::session;
     use crate::features::workspace::{
-        NewTab, NextAgent, NextWorkspace, ToggleCompactSidebar, ToggleSidebar,
+        ContinueLastSession, NewTab, NextAgent, NextWorkspace, ToggleCompactSidebar, ToggleSidebar,
     };
 
     /// A row's detail and action, from the rows for `layout` right now.
@@ -758,6 +762,28 @@ mod tests {
                 "Switch to the previous agent tab in this workspace".to_string(),
                 PaletteAction::PrevAgent
             ))
+        );
+    }
+
+    /// Continue last session names the keys bound to it right now, and its
+    /// description alone while the action is unbound.
+    #[gpui::test]
+    fn continue_last_session_command_shows_its_live_keys(cx: &mut TestAppContext) {
+        let layout = TabLayout::Horizontal;
+        let description = "Resume the newest session of this workspace not already open";
+        assert_eq!(
+            row(cx, layout, "Continue last session"),
+            Some((description.to_string(), PaletteAction::ContinueLastSession))
+        );
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("ctrl-alt-c", ContinueLastSession, None)]));
+        let expected = cx.update(|cx| {
+            crate::shared::ui::with_action_keys(description, &ContinueLastSession, None, cx)
+                .to_string()
+        });
+        assert_ne!(expected, description);
+        assert_eq!(
+            row(cx, layout, "Continue last session"),
+            Some((expected, PaletteAction::ContinueLastSession))
         );
     }
 

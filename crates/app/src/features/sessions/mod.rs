@@ -55,26 +55,31 @@ pub fn file_title(path: &Path) -> Option<String> {
     (summary.name.is_some() || summary.first_message.is_some()).then(|| summary.title())
 }
 
-/// The session "Continue last session" opens for `cwd`: the newest saved
-/// session of this project whose file is not among `open` (the conversations
-/// the window's tabs show), or `None` when none is left. Both sides are
-/// resolved so a tab that opened the file through a symlink or another
-/// spelling still counts as open. Blocking: call off the UI thread.
-pub(crate) fn last_unopened_session(
-    agent_home: &Path,
-    cwd: &Path,
-    open: &[PathBuf],
-) -> Option<SessionSummary> {
+/// The saved sessions of `cwd`'s project, newest first, with their files
+/// resolved so a tab's spelling of one still matches. Blocking: call off the
+/// UI thread.
+pub(crate) fn project_sessions(agent_home: &Path, cwd: &Path) -> Vec<SessionSummary> {
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sessions: Vec<SessionSummary> = discovery::list_sessions(agent_home, cwd, Scope::Project)
+    discovery::list_sessions(agent_home, cwd, Scope::Project)
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);
             session
         })
-        .collect();
+        .collect()
+}
+
+/// The newest session in `sessions` (already newest first) whose file is not
+/// among `open`, the conversations the window's tabs show now. Resolves the
+/// open paths so a tab's spelling of a session file still matches. Call it
+/// right before opening, to skip a session another completion just opened.
+pub(crate) fn newest_unopened(
+    sessions: &[SessionSummary],
+    open: &[PathBuf],
+) -> Option<SessionSummary> {
+    let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let open: Vec<PathBuf> = open.iter().map(|path| resolved(path)).collect();
-    gentle_core::sessions::newest_not_open(&sessions, &open).cloned()
+    gentle_core::sessions::newest_not_open(sessions, &open).cloned()
 }
 
 /// The conversation the session file at `path` resumes to, read from the

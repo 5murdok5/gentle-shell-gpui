@@ -2,7 +2,7 @@
 //! workspace's folder that no agent tab of the window already shows.
 
 use super::*;
-use crate::features::sessions::last_unopened_session;
+use crate::features::sessions::{newest_unopened, project_sessions};
 use crate::shared::language;
 
 impl Workspace {
@@ -20,7 +20,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.spaces.get(index).map(|space| space.root.clone()) else {
+        let Some((id, root)) = self
+            .spaces
+            .get(index)
+            .map(|space| (space.id, space.root.clone()))
+        else {
             self.notice_no_session(window, cx);
             return;
         };
@@ -33,21 +37,29 @@ impl Workspace {
             window.push_notification(Notification::info(reason), cx);
             return;
         }
-        let open: Vec<PathBuf> = self
-            .open_conversations(cx)
-            .into_iter()
-            .map(|tab| tab.file)
-            .collect();
         let agent = pi_rpc::resolve_homes().agent;
         cx.spawn_in(window, async move |this, cx| {
-            let listing_root = root.clone();
-            let session = cx
+            let sessions = cx
                 .background_executor()
-                .spawn(async move { last_unopened_session(&agent, &listing_root, &open) })
+                .spawn(async move { project_sessions(&agent, &root) })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match session {
-                Some(session) => this.open_continued_session(index, &root, session, window, cx),
-                None => this.notice_no_session(window, cx),
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The workspace may have moved, been renamed or removed since
+                // the lookup began: resolve it by its runtime identity.
+                let Some(index) = this.spaces.iter().position(|space| space.id == id) else {
+                    return;
+                };
+                // Another continuation may have opened the candidate meanwhile:
+                // choose again against the tabs open now, right before opening.
+                let open: Vec<PathBuf> = this
+                    .open_conversations(cx)
+                    .into_iter()
+                    .map(|tab| tab.file)
+                    .collect();
+                match newest_unopened(&sessions, &open) {
+                    Some(session) => this.open_continued_session(index, session, window, cx),
+                    None => this.notice_no_session(window, cx),
+                }
             });
         })
         .detach();
@@ -79,34 +91,18 @@ impl Workspace {
             })
     }
 
-    /// The workspace moved or was removed while its sessions were listed:
-    /// find it by root, else do nothing.
+    /// Open `session` as a new agent tab of workspace `index`.
     fn open_continued_session(
         &mut self,
         index: usize,
-        root: &Path,
         session: gentle_core::sessions::SessionSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .spaces
-            .get(index)
-            .filter(|space| space.root == root)
-            .map(|_| index)
-            .or_else(|| {
-                workspaces::find_root(
-                    self.spaces.iter().map(|space| &space.root),
-                    &workspaces::root_key(root.to_path_buf()),
-                )
-            });
-        let Some(target) = target else {
-            return;
-        };
-        if target != self.current {
-            self.switch_workspace(target, window, cx);
+        if index != self.current {
+            self.switch_workspace(index, window, cx);
         }
-        let Some(space) = self.spaces.get_mut(target) else {
+        let Some(space) = self.spaces.get_mut(index) else {
             return;
         };
         space.sidebar_expanded = true;
