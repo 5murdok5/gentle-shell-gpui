@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
+    SavedWorkspace, TabLayout, TabStamps, VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -49,6 +49,7 @@ fn sample() -> SavedState {
                 last_active: 10,
                 badge: Badge::default(),
                 sidebar_expanded: true,
+                project_group: None,
             },
             SavedWorkspace {
                 name: "project".into(),
@@ -72,6 +73,7 @@ fn sample() -> SavedState {
                 active_tab: 0,
                 last_active: 20,
                 sidebar_expanded: false,
+                project_group: None,
                 badge: Badge {
                     icon: Some(BadgeIcon::Rocket),
                     color: Some(BadgeColor::Teal),
@@ -86,6 +88,8 @@ fn sample() -> SavedState {
         sidebar_compact: true,
         tabs_sidebar_hidden: true,
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
+        collapsed_project_groups: Vec::new(),
+        project_groups: Vec::new(),
     }
 }
 
@@ -174,6 +178,9 @@ fn json_round_trip() {
     // A file from before the sidebar was saved keeps it showing.
     assert!(minimal.sidebar);
     assert!(minimal.workspaces[0].sidebar_expanded);
+    assert!(minimal.workspaces[0].project_group.is_none());
+    assert!(minimal.collapsed_project_groups.is_empty());
+    assert!(!json.contains("project_group"));
     assert_eq!(minimal.tab_layout, TabLayout::Horizontal);
     assert!(!minimal.sidebar_compact);
     assert!(back.sidebar_compact);
@@ -211,6 +218,75 @@ fn json_round_trip() {
     assert_eq!(old.tabs_sidebar_width, 260.);
     assert_eq!(old.files_sidebar_width, 260.);
     assert_eq!(SavedState::default().sidebar, minimal.sidebar);
+}
+
+#[test]
+fn project_groups_round_trip() {
+    let state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            { "name": "General", "root": "/general", "project_group": "Example" },
+            { "name": "Portal", "root": "/portal", "project_group": "Example" },
+            { "name": "Other", "root": "/other" }
+        ],
+        "collapsed_project_groups": ["Example"]
+    }))
+    .unwrap();
+    let saved = serde_json::to_value(state).unwrap();
+    assert_eq!(saved["workspaces"][0]["project_group"], "Example");
+    assert_eq!(saved["workspaces"][1]["project_group"], "Example");
+    assert!(saved["workspaces"][2].get("project_group").is_none());
+    assert_eq!(
+        saved["collapsed_project_groups"],
+        serde_json::json!(["Example"])
+    );
+}
+
+#[test]
+fn project_group_styles_round_trip_and_default_to_none() {
+    let state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{ "name": "General", "root": "/general", "project_group": "Example" }],
+        "project_groups": [
+            { "name": "Example", "badge": { "icon": "rocket", "color": "teal" } },
+            { "name": "Logo", "logo": "abc.png" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(state.project_groups.len(), 2);
+    assert_eq!(state.project_groups[1].logo.as_deref(), Some("abc.png"));
+    let saved = serde_json::to_value(&state).unwrap();
+    assert_eq!(saved["project_groups"][0]["badge"]["icon"], "rocket");
+    assert!(saved["project_groups"][0].get("logo").is_none());
+    assert!(saved["project_groups"][1].get("badge").is_none());
+    let legacy: SavedState =
+        serde_json::from_str(r#"{"workspaces":[{"name":"x","root":"/x"}]}"#).unwrap();
+    assert!(legacy.project_groups.is_empty());
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("project_groups")
+            .is_none()
+    );
+}
+
+#[test]
+fn choosing_a_glyph_replaces_a_group_logo_and_keeps_its_color() {
+    let mut style = ProjectGroupStyle {
+        name: "Example".into(),
+        badge: Badge {
+            icon: None,
+            color: Some(BadgeColor::Teal),
+        },
+        logo: Some("abc.png".into()),
+    };
+    style.choose_glyph(Some(BadgeIcon::Rocket));
+    assert_eq!(style.logo, None);
+    assert_eq!(style.badge.icon, Some(BadgeIcon::Rocket));
+    assert_eq!(style.badge.color, Some(BadgeColor::Teal));
+    style.logo = Some("abc.png".into());
+    style.choose_glyph(None);
+    assert_eq!(style.logo, None);
+    assert_eq!(style.badge.icon, None);
+    assert_eq!(style.badge.color, Some(BadgeColor::Teal));
 }
 
 #[test]
