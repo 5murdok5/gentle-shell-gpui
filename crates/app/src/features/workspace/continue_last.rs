@@ -62,6 +62,9 @@ impl Workspace {
                 // choose again against the tabs open now, right before opening.
                 // No filesystem call here: tabs in `resolved` use their
                 // resolved file, tabs added since their pure lexical identity.
+                // Accepted trade-off: a tab opened during the listing under a
+                // symlinked spelling of a session file isn't matched to it,
+                // rather than resolving that path on the UI thread.
                 let open: Vec<PathBuf> = this
                     .open_conversations(cx)
                     .into_iter()

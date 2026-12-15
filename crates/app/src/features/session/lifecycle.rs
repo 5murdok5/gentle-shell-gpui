@@ -1516,6 +1516,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A resume launch abandoned without finishing (its task dropped, the
+    /// backend not running) no longer reports the conversation as launching,
+    /// so the open-tab checks don't count a tab that never launched it. A
+    /// `shutdown_backend` during the launch does not abandon it: it only stops
+    /// a running backend, and the launch still ends on its own.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_abandoned_resume_launch_stops_reporting_its_session(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("launch-abandoned");
+        let program = args_launcher(&dir);
+        let conversation = dir.join("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+            assert_eq!(view.launching_session(), Some(&conversation));
+            assert!(!view.shutdown_backend(), "nothing runs yet to shut down");
+            assert_eq!(view.launching_session(), Some(&conversation));
+            // The launch task goes and the tab is left with no backend.
+            view._io = gpui_kit::Task::ready(());
+            view.backend.status = BackendStatus::Exited(None);
+            assert_eq!(view.launching_session(), None);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A failed startup clears the launch identity too, so a session that
     /// failed to launch does not stay blocked as open in its tab.
     #[cfg(unix)]

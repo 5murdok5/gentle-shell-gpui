@@ -1623,6 +1623,36 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A tab still launching a resume (its pending session already taken,
+    /// its backend not up yet) counts its conversation as open, so Continue
+    /// last session and the Sessions screen's guards skip it.
+    #[gpui::test]
+    fn a_tab_launching_a_resume_counts_its_conversation_as_open(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-launching-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let folder = root.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            let conversation = folder.join("conversation.jsonl");
+            let pane = ws.new_agent_pane(folder, None, None, false, window, cx);
+            let session = ws.panes[&pane].session.clone().unwrap();
+            let open = |ws: &Workspace, cx: &mut gpui_kit::Context<Workspace>| {
+                ws.open_conversations(cx)
+                    .into_iter()
+                    .map(|tab| tab.file)
+                    .collect::<Vec<_>>()
+            };
+            assert!(open(ws, cx).is_empty(), "a fresh tab shows no conversation");
+            session.update(cx, |s, _| s.launching_for_test(conversation.clone()));
+            assert_eq!(session.read(cx).session_file(), None);
+            assert_eq!(open(ws, cx), [conversation]);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A screen over the workspace takes the keyboard from the pane beneath
     /// it, so Esc reaches the workspace's CloseOverlay and never an agent's
     /// Abort (or a terminal); closing it gives the keyboard back to the pane.
