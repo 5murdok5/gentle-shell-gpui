@@ -406,36 +406,56 @@ pub(super) fn paint_items(
 /// handwriting would cost one per stroke. Order is kept (only neighbours
 /// merge), and only opaque ones do: translucent overlaps must still darken
 /// where they cross. Stroked outlines are painted on their own.
+///
+/// One path fills non-zero over all its loops, so two loops wound in
+/// opposite directions cancel where they overlap. Only a path whose box
+/// (`area`, on the screen) clears everything already merged joins; one
+/// that overlaps starts the next batch, which keeps its coverage whole.
 #[derive(Default)]
-struct Batch(Option<(Hsla, PathBuilder)>);
+struct Batch(Option<Merged>);
+
+struct Merged {
+    color: Hsla,
+    path: PathBuilder,
+    area: Rect,
+}
 
 impl Batch {
     fn draw(
         &mut self,
         contours: &Contours,
         at: Affine,
+        area: Rect,
         origin: Point<Pixels>,
         color: Hsla,
         window: &mut Window,
     ) {
-        if color.a < 1. || contours.stroke.is_some() {
+        let finite = [area.x, area.y, area.w, area.h]
+            .iter()
+            .all(|v| v.is_finite());
+        if color.a < 1. || contours.stroke.is_some() || !finite {
             self.flush(window);
             if let Some(path) = at.place(contours, origin) {
                 window.paint_path(path, color);
             }
             return;
         }
-        if !matches!(&self.0, Some((current, _)) if *current == color) {
-            self.flush(window);
-            self.0 = Some((color, fill_builder()));
-        }
-        if let Some((_, merged)) = &mut self.0 {
-            at.replay(contours, origin, merged);
+        match &mut self.0 {
+            Some(merged) if merged.color == color && !merged.area.intersects(&area) => {
+                at.replay(contours, origin, &mut merged.path);
+                merged.area = merged.area.union(&area);
+            }
+            _ => {
+                self.flush(window);
+                let mut path = fill_builder();
+                at.replay(contours, origin, &mut path);
+                self.0 = Some(Merged { color, path, area });
+            }
         }
     }
 
     fn flush(&mut self, window: &mut Window) {
-        if let Some((color, path)) = self.0.take()
+        if let Some(Merged { color, path, .. }) = self.0.take()
             && let Ok(path) = path.build()
         {
             window.paint_path(path, color);
@@ -452,6 +472,9 @@ fn paint_geo(
 ) {
     let style = &item.style;
     let alpha = style.alpha() * item.fade;
+    // Every piece of the shape lies within its box: a fill and the outline
+    // around it overlap, so they never share a batch either.
+    let area = item.at.rect(&geo.bounds);
     let stroke = color(style.color);
     let fill = color(style.fill_color());
     if let Some(path) = &geo.fill {
@@ -459,14 +482,21 @@ fn paint_geo(
             Fill::Semi | Fill::Pattern => 0.22,
             _ => 1.,
         };
-        batch.draw(path, item.at, origin, fill.opacity(alpha * a), window);
+        batch.draw(path, item.at, area, origin, fill.opacity(alpha * a), window);
     }
     if let Some(path) = &geo.hatch {
-        batch.draw(path, item.at, origin, fill.opacity(alpha), window);
+        batch.draw(path, item.at, area, origin, fill.opacity(alpha), window);
     }
     if let Some(path) = &geo.stroke {
         let a = if item.highlighter { 0.42 } else { 1. };
-        batch.draw(path, item.at, origin, stroke.opacity(alpha * a), window);
+        batch.draw(
+            path,
+            item.at,
+            area,
+            origin,
+            stroke.opacity(alpha * a),
+            window,
+        );
     }
 }
 
