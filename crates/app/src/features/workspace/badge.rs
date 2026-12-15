@@ -110,9 +110,14 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("not a supported logo"))?;
     // A signature identifies the format, not a decodable replacement.
     if extension == "svg" {
-        let mut options = resvg::usvg::Options::default();
-        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-        resvg::usvg::Tree::from_data(&bytes, &options)?;
+        // Apply the same no-external-images rule to the root and embedded SVGs.
+        // Save the resulting tree so rendering cannot resolve discarded references.
+        let tree = resvg::usvg::Tree::from_data_nested(&bytes, &Default::default())?;
+        bytes = tree.to_string(&Default::default()).into_bytes();
+        anyhow::ensure!(
+            bytes.len() <= gentle_core::workspaces::LOGO_MAX_BYTES,
+            "normalized SVG is too large"
+        );
     } else {
         use image::{AnimationDecoder as _, ImageDecoder as _};
 
@@ -740,6 +745,65 @@ mod tests {
         assert_eq!(fs::read_dir(group_logo_dir().unwrap()).unwrap().count(), 6);
     }
 
+    #[test]
+    fn svg_logos_keep_internal_references_only() {
+        if isolated("features::workspace::badge::tests::svg_logos_keep_internal_references_only") {
+            return;
+        }
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let source = fixture_dir().join("logo.svg");
+        let nested = STANDARD.encode(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <circle cx="4" cy="4" r="2"/><image href="nested-placeholder.png"/>
+            </svg>"#,
+        );
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <linearGradient id="paint"><stop stop-color="red"/>
+                    <stop offset="1" stop-color="blue"/></linearGradient>
+                <rect width="8" height="8" fill="url(#paint)"/>
+                <image href="placeholder.png"/>
+                <image href="data:image/svg+xml;base64,{nested}"/>
+            </svg>"#
+        );
+        fs::write(&source, &svg).unwrap();
+        let file = save_group_logo(&source).unwrap();
+        let copy = group_logo_path(&file).unwrap();
+        let saved = fs::read_to_string(&copy).unwrap();
+        assert!(!saved.contains("placeholder.png"));
+        assert!(saved.contains("<path") && saved.contains("url(#paint)"));
+        assert!(saved.contains(r#"<linearGradient id="paint""#));
+        let (_, data) = saved.split_once("data:image/svg+xml;base64,").unwrap();
+        let (data, _) = data.split_once('"').unwrap();
+        let inner = String::from_utf8(STANDARD.decode(data.trim()).unwrap()).unwrap();
+        assert!(!inner.contains("nested-placeholder.png"));
+        assert!(inner.contains("<path"));
+
+        // Different discarded references must not change the content address.
+        fs::write(&source, svg.replace("placeholder.png", "other.png")).unwrap();
+        fs::write(&copy, b"<svg").unwrap();
+        assert_eq!(save_group_logo(&source).unwrap(), file);
+        assert_eq!(fs::read_to_string(copy).unwrap(), saved);
+    }
+
+    #[test]
+    fn svg_logos_must_fit_after_normalization() {
+        if isolated("features::workspace::badge::tests::svg_logos_must_fit_after_normalization") {
+            return;
+        }
+        let source = fixture_dir().join("logo.svg");
+        // Each compact circle expands to a path when serialized.
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
+            r#"<circle r="3"/>"#.repeat(12_000)
+        );
+        assert!(svg.len() < gentle_core::workspaces::LOGO_MAX_BYTES);
+        fs::write(&source, svg).unwrap();
+        assert!(save_group_logo(&source).is_err());
+        assert!(!group_logo_dir().unwrap().exists());
+    }
+
     #[gpui::test]
     fn group_logo_survives_failed_save_and_reuse(cx: &mut TestAppContext) {
         if isolated("features::workspace::badge::tests::group_logo_survives_failed_save_and_reuse")
@@ -752,6 +816,8 @@ mod tests {
         fs::write(&source, image).unwrap();
         let file = save_group_logo(&source).unwrap();
         let copy = group_logo_path(&file).unwrap();
+        let normalized = fs::read(&copy).unwrap();
+        assert_ne!(normalized, image);
         let tmp = crate::shared::data_dir::app()
             .unwrap()
             .join("workspaces.json.tmp");
@@ -769,7 +835,7 @@ mod tests {
             workspaces::load().project_groups[0].logo.as_ref(),
             Some(&file)
         );
-        assert_eq!(fs::read(&copy).unwrap(), image);
+        assert_eq!(fs::read(&copy).unwrap(), normalized);
         fs::remove_dir(tmp).unwrap();
 
         // Re-select the same file while the previous removal is queued.
@@ -787,7 +853,7 @@ mod tests {
             workspaces::load().project_groups[0].logo.as_ref(),
             Some(&file)
         );
-        assert_eq!(fs::read(&copy).unwrap(), image);
+        assert_eq!(fs::read(&copy).unwrap(), normalized);
 
         // A plausible signature alone must not replace the working copy.
         let broken = std::env::temp_dir().join("broken.png");
@@ -803,7 +869,7 @@ mod tests {
             workspaces::load().project_groups[0].logo.as_ref(),
             Some(&file)
         );
-        assert_eq!(fs::read(&copy).unwrap(), image);
+        assert_eq!(fs::read(&copy).unwrap(), normalized);
 
         ws.update(&mut cx, |ws, cx| {
             ws.reset_target_badge(&BadgeTarget::Group("P".into()), cx);
