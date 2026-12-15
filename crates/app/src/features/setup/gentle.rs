@@ -368,8 +368,9 @@ pub enum Marker {
 }
 
 /// `pin` is `None` when it can't be read; then only gentle-pi is compared.
-/// A non-semver `gentle_pi` (a checkout whose `package.json` can't be read) matches
-/// nothing: without a version to compare, a recorded marker is not proof of a setup.
+/// A non-semver `gentle_pi` (a checkout whose `package.json` can't be read)
+/// never matches: without a version to compare, a recorded marker is not proof
+/// of a setup, so it is `StaleGentlePi` and Companion setup shows Outdated.
 pub fn marker_state(config: &Value, home_key: &str, pin: Option<&str>, gentle_pi: &str) -> Marker {
     let entry = &config["provisioned"][home_key];
     let (Some(gentle_ai), Some(at)) = (entry["gentleAi"].as_str(), entry["at"].as_str()) else {

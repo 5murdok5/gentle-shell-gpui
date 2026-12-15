@@ -1262,13 +1262,20 @@ fn assignment(line: &str) -> Option<(&str, &str)> {
         .then_some((name, value))
 }
 
-/// A line that opens a conditional, a loop or a function body.
+/// A line that opens a conditional, a loop or a function body. A keyword is a
+/// whole word: `do`, not the `do` of `docs=...`.
 fn opens_branch(line: &str) -> bool {
+    let first = line
+        .split_whitespace()
+        .next()
+        .unwrap_or(line)
+        .trim_end_matches([';', '&', '|']);
     [
-        "if ", "elif", "else", "case ", "for ", "while ", "until ", "do", "{", "(",
+        "if", "then", "elif", "else", "case", "esac", "for", "while", "until", "do", "done", "{",
+        "(",
     ]
-    .iter()
-    .any(|start| line.starts_with(start))
+    .contains(&first)
+        || line.starts_with(['{', '('])
         || line.contains("()")
 }
 
@@ -3377,6 +3384,18 @@ mod managed_tests {
         .join("\n");
         assert_eq!(
             shim_script(&looped, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // A keyword is a whole word: `docs=` is an assignment, not `do`.
+        let similar = [
+            r#"#!/bin/sh"#,
+            r#"docs="/opt/docs""#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"exec "$CHECKOUT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&similar, dir).as_deref(),
             Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
         );
     }
