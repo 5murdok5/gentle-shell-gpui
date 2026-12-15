@@ -652,6 +652,157 @@ fn first_host_recovery_fences_late_requests_and_survives_restart() {
     );
 }
 
+/// A real filesystem obstruction must not confirm a first-host cancellation.
+#[cfg(windows)]
+#[test]
+fn first_host_obstructed_initialization_recovers_after_restart() {
+    let state = State::new("first-host-obstruction");
+    std::fs::create_dir(&state.0).unwrap();
+    let machines = state.0.join("machines.json");
+    let original = br#"{"host":false,"machines":[]}"#;
+    std::fs::write(&machines, original).unwrap();
+    assert!(state.output("start").starts_with("started"));
+    let (client, hello) = relay_client(&state);
+    assert_eq!(hello["firstHostRecovery"], true);
+    let obstruction = state.0.join("first-host-format.json");
+    std::fs::create_dir(&obstruction).unwrap();
+    let content = obstruction.join("keep");
+    std::fs::write(&content, b"obstruction").unwrap();
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"r", "key":"blocked"})
+        ),
+        json!({"type":"first_host_result", "id":"r", "key":"blocked", "outcome":"unknown"})
+    );
+    assert_eq!(std::fs::read(&content).unwrap(), b"obstruction");
+    assert_eq!(std::fs::read_dir(&obstruction).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&machines).unwrap(), original);
+    assert_eq!(
+        request(&client, json!({"type":"machines"})),
+        json!({"type":"machines", "host":false, "hostMoved":null, "machines":[]})
+    );
+    std::fs::remove_file(&content).unwrap();
+    std::fs::remove_dir(&obstruction).unwrap();
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    assert!(state.output("start").starts_with("started"));
+    let (client, _) = relay_client(&state);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"r2", "key":"blocked"})
+        ),
+        json!({"type":"first_host_result", "id":"r2", "key":"blocked", "outcome":"cancelled"})
+    );
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"a", "key":"blocked", "machines":[]})
+        ),
+        json!({"type":"first_host_result", "id":"a", "key":"blocked", "outcome":"cancelled"})
+    );
+}
+
+/// A sharing violation must not turn an uncertain publication into a receipt.
+#[cfg(windows)]
+#[test]
+fn first_host_locked_receipts_preserve_cancelled_after_restart() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x00000001;
+    const FILE_SHARE_WRITE: u32 = 0x00000002;
+    let name = format!(
+        "gss-locked-receipts-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let state = State(std::env::temp_dir().join(name));
+    std::fs::create_dir(&state.0).unwrap();
+    assert!(state.output("start").starts_with("started"));
+    let (client, hello) = relay_client(&state);
+    assert_eq!(hello["firstHostRecovery"], true);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"r", "key":"prior"})
+        ),
+        json!({"type":"first_host_result", "id":"r", "key":"prior", "outcome":"cancelled"})
+    );
+    let machines = state.0.join("machines.json");
+    let original = std::fs::read(&machines).unwrap();
+
+    // Prove replacement is obstructed independently, without touching machines.json.
+    let destination = state.0.join("probe-destination");
+    let source = state.0.join("probe-source");
+    std::fs::write(&destination, b"destination").unwrap();
+    std::fs::write(&source, b"source").unwrap();
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&destination)
+        .unwrap();
+    let error = std::fs::rename(&source, &destination).expect_err("replacement must fail");
+    eprintln!(
+        "disposable rename error: {error:?}, OS code: {:?}",
+        error.raw_os_error()
+    );
+    assert!(
+        error.raw_os_error().is_some(),
+        "expected an OS error: {error:?}"
+    );
+    assert_eq!(std::fs::read(&destination).unwrap(), b"destination");
+    drop(probe);
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&machines)
+        .unwrap();
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"new", "key":"new"})
+        ),
+        json!({"type":"first_host_result", "id":"new", "key":"new", "outcome":"unknown"})
+    );
+    assert_eq!(std::fs::read(&machines).unwrap(), original);
+    assert_eq!(
+        request(&client, json!({"type":"machines"})),
+        json!({"type":"machines", "host":false, "hostMoved":null, "machines":[]})
+    );
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"prior-before", "key":"prior"})
+        ),
+        json!({"type":"first_host_result", "id":"prior-before", "key":"prior", "outcome":"unknown"})
+    );
+    drop(lock);
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    assert!(state.output("start").starts_with("started"));
+    let (client, _) = relay_client(&state);
+    for (id, message) in [
+        (
+            "resolve",
+            json!({"type":"first_host_resolve", "id":"resolve", "key":"prior"}),
+        ),
+        (
+            "apply",
+            json!({"type":"first_host_apply", "id":"apply", "key":"prior", "machines":[]}),
+        ),
+    ] {
+        assert_eq!(
+            request(&client, message),
+            json!({"type":"first_host_result", "id":id, "key":"prior", "outcome":"cancelled"})
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn first_host_unreadable_receipts_return_unknown_on_both_operations() {
