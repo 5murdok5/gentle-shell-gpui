@@ -3335,6 +3335,12 @@ mod managed_tests {
             r#"exec "$REAL" "$@""#,
         ]
         .join("\n");
+        // A POSIX wrapper names `/abs` folders, which are not absolute on Windows:
+        // there it resolves nothing and setup falls back to its safe result.
+        if cfg!(windows) {
+            assert_eq!(shim_script(&wrapper, dir), None);
+            return;
+        }
         assert_eq!(
             shim_script(&wrapper, dir).as_deref(),
             Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))

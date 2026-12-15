@@ -381,11 +381,13 @@ pub fn marker_state(config: &Value, home_key: &str, pin: Option<&str>, gentle_pi
             recorded: gentle_ai.to_string(),
         };
     }
-    match entry["gentlePi"].as_str() {
+    let recorded = entry["gentlePi"].as_str().map(str::to_string);
+    if parse_version(gentle_pi).is_none() {
+        return Marker::StaleGentlePi { recorded };
+    }
+    match recorded.as_deref() {
         Some(v) if v == gentle_pi => Marker::Match { at: at.to_string() },
-        recorded => Marker::StaleGentlePi {
-            recorded: recorded.map(str::to_string),
-        },
+        _ => Marker::StaleGentlePi { recorded },
     }
 }
 
@@ -953,6 +955,14 @@ mod tests {
             marker_state(&other, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
             Marker::StaleGentlePi {
                 recorded: Some("4.0.0".into())
+            }
+        );
+        // Even a marker that records the stamp itself: there is no version to compare.
+        let same_stamp = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "main - 43ea696fc - 10_Dec_2026", "at": "2026-12-10T17:41:08.880Z"}}});
+        assert_eq!(
+            marker_state(&same_stamp, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::StaleGentlePi {
+                recorded: Some("main - 43ea696fc - 10_Dec_2026".into())
             }
         );
         assert_eq!(
