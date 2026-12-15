@@ -278,24 +278,26 @@ pub const CRASH_MESSAGE_MAX: usize = 4096;
 #[derive(Debug, Clone, Copy)]
 pub struct Crash<'a> {
     pub unix_ms: u64,
+    /// The process that panicked: the app's agents run the same executable
+    /// (`gentle-device`, `gentle-browser`…), so the pid tells them apart.
+    pub pid: u32,
+    /// One of those commands, not the app: marked `command` after the pid.
+    pub command: bool,
     pub version: &'a str,
     pub thread: &'a str,
     /// `file:line:column` of the panic.
     pub location: &'a str,
     pub message: &'a str,
-    /// Where the executable is loaded (Windows): a frame's address minus it
-    /// is the "Fault offset" Windows' event log reports.
+    /// Where the executable is loaded: a frame's address minus it is the
+    /// offset into the binary (on Windows, the "Fault offset" its event log
+    /// reports), which a stripped release build needs to be symbolicated.
     pub image_base: Option<usize>,
     pub backtrace: &'a str,
 }
 
-/// A crash log entry: a `===` line with the time (UTC), version and system,
+/// A crash log entry: a `===` line with the time (UTC), version, system and pid,
 /// then where it panicked and why, and the backtrace; a blank line ends it.
 pub fn crash_entry(crash: &Crash) -> String {
-    let seconds = (crash.unix_ms / 1000) as i64;
-    let (year, month, day) =
-        crate::usage::time::civil_from_days(seconds.div_euclid(crate::usage::time::DAY));
-    let of_day = seconds.rem_euclid(crate::usage::time::DAY);
     let message = if crash.message.len() > CRASH_MESSAGE_MAX {
         let end = crash.message.floor_char_boundary(CRASH_MESSAGE_MAX);
         format!("{}…", &crash.message[..end])
@@ -303,15 +305,14 @@ pub fn crash_entry(crash: &Crash) -> String {
         crash.message.to_string()
     };
     let mut entry = format!(
-        "=== {year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z gentle-shell-gpui {} ({} {})\n\
+        "=== {} gentle-shell-gpui {} ({} {}) pid {}{}\n\
          thread '{}' panicked at {}:\n{message}\n",
-        of_day / 3600,
-        of_day / 60 % 60,
-        of_day % 60,
-        crash.unix_ms % 1000,
+        utc_stamp(crash.unix_ms),
         crash.version,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        crash.pid,
+        if crash.command { " command" } else { "" },
         crash.thread,
         crash.location,
     );
@@ -322,6 +323,22 @@ pub fn crash_entry(crash: &Crash) -> String {
     entry.push_str(crash.backtrace.trim_end());
     entry.push_str("\n\n");
     entry
+}
+
+/// `unix_ms` as the crash log writes it, `2026-12-02T09:49:33.042Z`: of
+/// fixed width, so two stamps compare as text in time order.
+pub fn utc_stamp(unix_ms: u64) -> String {
+    let seconds = (unix_ms / 1000) as i64;
+    let (year, month, day) =
+        crate::usage::time::civil_from_days(seconds.div_euclid(crate::usage::time::DAY));
+    let of_day = seconds.rem_euclid(crate::usage::time::DAY);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+        unix_ms % 1000,
+    )
 }
 
 fn round(value: f32) -> f32 {
@@ -896,6 +913,8 @@ mod tests {
                 * 1000
                 + 42,
             version: "0.1.30",
+            pid: 4321,
+            command: false,
             thread: "main",
             location: "crates/app/src/main.rs:12:5",
             message,
@@ -911,11 +930,20 @@ mod tests {
         assert_eq!(
             entry,
             format!(
-                "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 {platform}\n\
+                "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 {platform} pid 4321\n\
                  thread 'main' panicked at crates/app/src/main.rs:12:5:\n\
                  index out of bounds\n\
                  backtrace:\n   0: std::backtrace::Backtrace::force_capture\n\n"
             )
+        );
+        assert!(
+            crash_entry(&Crash {
+                command: true,
+                ..crash("boom")
+            })
+            .starts_with(&format!(
+                "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 {platform} pid 4321 command\n"
+            ))
         );
         let with_base = crash_entry(&Crash {
             image_base: Some(0x7ff6_1234_0000),
