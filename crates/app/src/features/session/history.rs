@@ -379,6 +379,15 @@ impl History {
     }
 }
 
+fn checkpoint_rows(transcript: &Transcript, projected: usize) -> usize {
+    transcript
+        .items
+        .iter()
+        .skip(projected)
+        .filter(|item| !matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
+        .count()
+}
+
 // Compare persisted fields only: streaming, running and tool duration are local.
 fn same_row(old: &Item, new: &Item) -> bool {
     macro_rules! compare {
@@ -416,13 +425,8 @@ impl SessionView {
             return;
         }
         let count = self.history.detached.as_ref().map_or_else(
-            || {
-                self.transcript
-                    .items
-                    .len()
-                    .saturating_sub(self.history.projected)
-            },
-            |live| live.items.len(),
+            || checkpoint_rows(&self.transcript, self.history.projected),
+            |live| checkpoint_rows(live, 0),
         );
         // Short snapshots carry no capability bit. Probe once they grow
         // past the first page; never discard a suffix to enforce this limit.
@@ -474,13 +478,7 @@ impl SessionView {
             return false;
         }
         // Only persisted rows contribute to a lower bound on host messages.
-        let live = self
-            .transcript
-            .items
-            .iter()
-            .skip(self.history.projected)
-            .filter(|item| !matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
-            .count();
+        let live = checkpoint_rows(&self.transcript, self.history.projected);
         let minimum = self
             .history
             .checkpoint_total
@@ -552,9 +550,10 @@ impl SessionView {
             .filter(|item| matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
             .collect::<Vec<_>>();
         let messages = page.as_ref().map_or(messages, |p| p.messages.as_slice());
+        // A complete short response cannot distinguish a capable host from a legacy one.
+        let count = messages.len();
         self.apply_messages(messages);
-        // A settled legacy peer needs no further automatic probes.
-        self.install_history(page, None, cx);
+        self.install_history(page, Some(count), cx);
         self.transcript.items.extend(local);
     }
 

@@ -1750,3 +1750,48 @@ fn resume_on_a_remote_tab_still_connecting_names_the_machine(cx: &mut TestAppCon
     let (view, cx) = remote_tab(cx);
     names_the_machine(&view, cx);
 }
+
+#[gpui::test]
+fn short_checkpoint_with_notice_keeps_paging_eligibility(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let row = |i: usize| json!({"role":"user","content":i.to_string()});
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!((0..50).map(row).collect::<Vec<_>>());
+        } else if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["command"] = json!("get_messages");
+            replies[0]["record"]["data"] = json!({"messages":(0..50).map(row).collect::<Vec<_>>()});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let notice =
+            Incoming::Event(json!({"type":"extension_error","event":"test","error":"local"}));
+        v.handle_batch([notice], window, cx);
+        v.bound_live_history(cx);
+        assert!(v.history_status().is_none());
+    });
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.update_in(cx, |v, window, cx| {
+        assert_eq!(v.transcript.items.len(), 51);
+        assert!(matches!(
+            v.transcript.items.last(),
+            Some(Item::Notice { .. })
+        ));
+        v.handle_batch(
+            [Incoming::Event(
+                json!({"type":"message_start","message":row(50)}),
+            )],
+            window,
+            cx,
+        );
+        v.bound_live_history(cx);
+        assert_eq!(v.history_status().as_deref(), Some("Loading conversation…"));
+    });
+}
