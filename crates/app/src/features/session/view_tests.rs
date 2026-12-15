@@ -6637,6 +6637,56 @@ fn an_answer_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Tes
     let _ = std::fs::remove_file(&saved);
 }
 
+/// A server session's snapshot that brings the conversation the file already
+/// showed keeps it: the view is not started over while the agent wakes.
+#[gpui::test]
+fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!(
+        "gs-served-same-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+               "message": {"role": "user", "content": "hello"}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&saved, text).unwrap();
+
+    view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+    assert!(drawn(cx, "user-text-0"), "the file's conversation is drawn");
+    // A reset would clear this (it is keyed by item index).
+    view.update(cx, |view, _| {
+        view.expanded.insert(0);
+    });
+
+    let snapshot = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "state": {"sessionId": "s1", "isStreaming": false},
+        "questions": [],
+    });
+    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    assert!(drawn(cx, "user-text-0"), "the conversation is still drawn");
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation shown was started over"
+        );
+        // Still the file's, for the `get_messages` answer to compare with.
+        assert!(matches!(
+            view.backend.preload,
+            super::state::Preload::Shown(_)
+        ));
+    });
+    let _ = std::fs::remove_file(&saved);
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.
@@ -6681,6 +6731,93 @@ fn an_answer_other_than_the_session_file_drops_what_the_file_seeded(cx: &mut Tes
         assert!(view.todo.tasks.is_empty());
         assert_eq!(view.prompt_history.older(""), Some("from the backend"));
         assert_eq!(view.prompt_history.older("from the backend"), None);
+    });
+}
+
+/// The file holds its large images inline, and the server sends them by
+/// reference: still the same conversation, kept as shown.
+#[gpui::test]
+fn a_snapshot_sending_the_file_images_by_reference_keeps_the_conversation(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    let big = "A".repeat(pi_rpc::remote::images::INLINE_LIMIT + 1);
+    let file = vec![json!({"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image", "mimeType": "image/png", "data": big},
+    ]})];
+    let mut sent = file.clone();
+    pi_rpc::remote::images::by_reference(&mut sent[0], &mut |_, _, _| {});
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(file, cx);
+        view.expanded.insert(0);
+        let snapshot = json!({"messages": sent, "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation was started over"
+        );
+        assert!(matches!(view.backend.preload, Preload::Shown(_)));
+    });
+}
+
+/// A snapshot of more than the file showed starts over with its own prompt
+/// history, not the one the file seeded.
+#[gpui::test]
+fn a_snapshot_other_than_the_session_file_brings_its_own_prompt_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("second"));
+    });
+}
+
+/// The backend's `get_messages` answer that lands before a server session's
+/// first snapshot, with the file's conversation, leaves the file shown for
+/// that snapshot to continue.
+#[gpui::test]
+fn an_answer_before_the_first_snapshot_leaves_the_file_for_it(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.served = Some("s1".into());
+        view.backend.preload = Preload::Reading;
+        let file = vec![json!({"role": "user", "content": "first"})];
+        view.show_preloaded(file.clone(), cx);
+        view.expanded.insert(0);
+        view.messages_answered(Ok(json!({"messages": file.clone()})));
+        let snapshot = json!({"messages": file, "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation was started over"
+        );
+    });
+}
+
+/// A prompt sent while the snapshot was on its way stays in the history,
+/// though the snapshot is another conversation than the file's.
+#[gpui::test]
+fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        view.prompt_history.record("/settings");
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("/settings"));
     });
 }
 

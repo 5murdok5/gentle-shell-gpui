@@ -52,6 +52,7 @@ struct Link {
     following: bool,
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
+    attachment: u64,
     pending: HashMap<String, async_channel::Sender<Response>>,
 }
 
@@ -59,6 +60,7 @@ impl Link {
     /// No request survives the attachment that sent it, even when the next
     /// attachment uses the same machine connection.
     fn disconnect(&mut self) -> Option<Arc<Connection>> {
+        self.attachment = self.attachment.wrapping_add(1);
         self.snapshot = false;
         self.pending.clear();
         self.connection.take()
@@ -90,6 +92,13 @@ impl RemoteSession {
     /// Whether the tab still follows the session.
     pub fn following(&self) -> bool {
         self.state.lock().unwrap().following
+    }
+
+    /// A queued snapshot can outlive its attachment, even when the new
+    /// attachment has already delivered a snapshot of its own.
+    pub fn current_snapshot(&self, event: &Value) -> bool {
+        let link = self.state.lock().unwrap();
+        link.snapshot && event["attachment"].as_u64() == Some(link.attachment)
     }
 
     /// Attach through `connection`: the host answers with a fresh snapshot.
@@ -136,10 +145,12 @@ impl RemoteSession {
         match kind {
             Some("snapshot") => {
                 link.snapshot = true;
+                let attachment = link.attachment;
                 self.emit(
                     &mut link,
-                    Incoming::Event(json!({"type": SNAPSHOT,
-                        "messages": message["messages"], "state": message["state"]})),
+                    Incoming::Event(json!({"type": SNAPSHOT, "attachment": attachment,
+                        "messages": message["messages"], "state": message["state"],
+                        "omittedMessages": message["omittedMessages"]})),
                 );
                 for question in message["questions"].as_array().into_iter().flatten() {
                     if !link.following {

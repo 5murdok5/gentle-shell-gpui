@@ -761,11 +761,13 @@ function textOf(content) {
 }
 
 // A message's or tool result's images, as the desktop shows them: a PNG,
-// JPEG, WebP or GIF with its base64 data; any other kind is left out.
+// JPEG, WebP or GIF with its base64 data, or with the reference the server
+// sent a large one by instead (fetched when shown); any other kind is left out.
 function imagesOf(content) {
+  const present = (v) => typeof v === 'string' && v;
   return (Array.isArray(content) ? content : [])
-    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && typeof b.data === 'string' && b.data)
-    .map((b) => ({ mimeType: b.mimeType, data: b.data }));
+    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && (present(b.data) || present(b.ref)))
+    .map((b) => (present(b.data) ? { mimeType: b.mimeType, data: b.data } : { mimeType: b.mimeType, ref: b.ref }));
 }
 
 function blocksOf(content) {
@@ -931,7 +933,7 @@ function toolDetail(item) {
 
 // Collapsed to one line; a tap shows the arguments and output until tapped
 // again. `expanded` holds the open calls' ids, so re-renders keep them open.
-function toolRow(item, expanded, reveal) {
+function toolRow(item, expanded, reveal, fetchImage) {
   const { name, subject, result } = toolLine(item);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -956,21 +958,39 @@ function toolRow(item, expanded, reveal) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images), detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage), detail);
   show(expanded.has(key));
   return row;
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
-function imageStrip(images) {
+// One sent by reference is fetched with `fetchImage` once (every draw waits
+// on the same fetch) and kept on the image.
+function imageStrip(images, fetchImage) {
   if (!images?.length) return null;
   return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
-    const src = `data:${img.mimeType};base64,${img.data}`;
     const name = `Image ${i + 1}`;
+    const thumb = h('img', { alt: name });
+    const show = () => thumb.setAttribute('src', `data:${img.mimeType};base64,${img.data}`);
+    if (img.data) show();
+    else if (img.ref && fetchImage) {
+      img.fetching ??= fetchImage(img.ref).then((got) => {
+        if (typeof got?.data === 'string') img.data = got.data;
+      }, () => {});
+      img.fetching.then(() => { if (img.data) show(); });
+    }
+    // Opened while it is still fetched, the full-size image fills in once
+    // it arrives.
+    const open = () => {
+      const full = h('img', { class: 'shot-full', src: thumb.getAttribute('src') || '', alt: name });
+      if (!img.data && img.fetching) {
+        img.fetching.then(() => { if (img.data) full.setAttribute('src', `data:${img.mimeType};base64,${img.data}`); });
+      }
+      openSheet(name, full, { full: true });
+    };
     return h('li', {}, h('button', {
-      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
-      onclick: () => openSheet(name, h('img', { class: 'shot-full', src, alt: name }), { full: true }),
-    }, h('img', { src, alt: name })));
+      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`, onclick: open,
+    }, thumb));
   }));
 }
 
@@ -1072,7 +1092,7 @@ export function todoProgress(tasks) {
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user':
-      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images)));
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage)));
     case 'assistant': {
       const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
       if (!text && !item.error) return h('span', { hidden: true });
@@ -1085,9 +1105,9 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         const { snap } = ctx.surfaces.get(item.surface);
         return h('div', { class: 'genui' }, surface(snap, ctx.surfaceCtx?.(snap) || {}));
       }
-      return toolRow(item, expanded, ctx.reveal);
+      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'shell':
-      return toolRow(item, expanded, ctx.reveal);
+      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'custom':
       return customRow(item, expanded, ctx.reveal);
     case 'notice':
@@ -1455,6 +1475,7 @@ export function conversation(machineId, sessionId) {
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
+    fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
       send: (changes, summary, spec) => command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) }),

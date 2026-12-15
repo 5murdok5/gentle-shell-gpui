@@ -1073,6 +1073,7 @@
   "session.dialogs.yes": "Yes",
   "session.history.blocked": "Send or remove the pasted text and images before recalling a prompt.",
   "session.history.empty": "No matching prompts.",
+  "session.history.omitted": "Some messages were left out because the conversation was too large to load in full. The full conversation is still saved on disk.",
   "session.history.section": "Prompt history · this agent",
   "session.permissions.applies_now": "Applies now to this conversation and to new ones.",
   "session.permissions.mode_auto": "Auto",

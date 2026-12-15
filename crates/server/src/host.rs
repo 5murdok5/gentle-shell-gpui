@@ -53,6 +53,7 @@ use serde_json::{Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
+use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
@@ -594,6 +595,12 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// The large images of the history last sent to a client, which it
+    /// fetches by reference ([`Images`]).
+    images: Images,
+    /// Where its conversation file holds each large image, for the ones
+    /// `images` no longer keeps: shared with the `get_image` reads.
+    image_file: Arc<Mutex<FileIndex>>,
 }
 
 impl Session {
@@ -872,6 +879,17 @@ struct Client {
     /// until it is sent, so answers go one at a time: however many end
     /// together, at most one large answer is queued beyond [`WINDOW`].
     exec_turn: Arc<Mutex<()>>,
+    /// Its `get_image` requests, answered in order by one worker of its own
+    /// ([`Server::image_worker`]), started at its first.
+    image_asks: Option<mpsc::Sender<ImageAsk>>,
+}
+
+/// A client's `get_image`: the image `reference` of `session`, answered
+/// under the client's request `id`.
+struct ImageAsk {
+    session: String,
+    id: String,
+    reference: String,
 }
 
 /// The conversation and whether the agent can safely stop, from `get_state`.
@@ -921,7 +939,12 @@ impl Drop for Forwarding {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<String, String>>>;
+struct PendingRequest {
+    id: String,
+    history: bool,
+}
+
+type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
 
 /// Whether an attachment's forwarder may still send. A send holds it, and
 /// it is closed before the client is told it was detached, so nothing the
@@ -1068,6 +1091,7 @@ impl State {
                 restored: s.restored,
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
+                session_file: s.session_file.clone(),
             })
             .collect();
         wire::sessions(&list)
@@ -1265,6 +1289,8 @@ impl Server {
             // Nothing of it was interrupted: it was asleep.
             restored: false,
             named: false,
+            images: Images::default(),
+            image_file: Arc::default(),
         });
         // It is listed, not a bot session whose agent could not be brought
         // back.
@@ -1539,6 +1565,7 @@ impl Server {
             attached: Vec::new(),
             via,
             exec_turn: Arc::default(),
+            image_asks: None,
         });
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
@@ -2351,6 +2378,40 @@ impl Server {
             }
             DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
             DeviceMessage::Detach { session } => self.detach(number, &session),
+            // An image a history sent by reference: answered here, without
+            // waking or asking the agent.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "get_image" => {
+                let ask = ImageAsk {
+                    session,
+                    id,
+                    reference: command["ref"].as_str().unwrap_or_default().to_string(),
+                };
+                let mut state = self.state.lock().unwrap();
+                state.attachment(number, &ask.session).ok_or(NOT_ATTACHED)?;
+                state.session(&ask.session).ok_or(NO_SESSION)?;
+                let worker = Arc::downgrade(self);
+                let client = state.client(number).ok_or(NOT_ATTACHED)?;
+                let asks = match &client.image_asks {
+                    Some(asks) => asks.clone(),
+                    None => {
+                        let asks = Server::image_worker(
+                            worker,
+                            client.connection.clone(),
+                            client.exec_turn.clone(),
+                        )
+                        .map_err(|error| format!("could not fetch it: {error}"))?;
+                        client.image_asks = Some(asks.clone());
+                        asks
+                    }
+                };
+                drop(state);
+                let _ = asks.send(ask);
+                Ok(None)
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -2596,6 +2657,77 @@ impl Server {
         }
     }
 
+    /// A client's `get_image` worker: it answers each ask in turn, looking
+    /// the image up only when it gets to it (kept, else in the session's
+    /// conversation file), and sends it once the client caught up, as
+    /// [`Self::answer_apart`] does. So however many images a client asks for
+    /// at once, one answer is made at a time. It ends with the client.
+    fn image_worker(
+        server: Weak<Server>,
+        connection: Arc<Connection>,
+        turn: Arc<Mutex<()>>,
+    ) -> std::io::Result<mpsc::Sender<ImageAsk>> {
+        let (asks, received) = mpsc::channel::<ImageAsk>();
+        std::thread::Builder::new()
+            .name("get-image".into())
+            .spawn(move || {
+                for ask in received {
+                    let Some(server) = server.upgrade() else {
+                        return;
+                    };
+                    let found = server.find_image(&ask.session, &ask.reference);
+                    drop(server);
+                    let record = match found {
+                        Ok(Some(data)) if !crate::images::sendable(&data) => {
+                            json!({"type": "response", "command": "get_image", "success": false,
+                                "error": format!("{}: it is too large to send", wire::IMAGE_GONE)})
+                        }
+                        Ok(Some(data)) => json!({"type": "response", "command": "get_image",
+                            "success": true, "data": data}),
+                        Ok(None) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": wire::IMAGE_GONE}),
+                        Err(error) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": error}),
+                    };
+                    let reply = wire::response(&ask.session, &ask.id, record);
+                    let _turn = turn.lock().unwrap();
+                    while connection.unsent() > WINDOW && !connection.incoming().is_closed() {
+                        std::thread::sleep(WAIT_STEP);
+                    }
+                    if connection.send(&reply).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map(|_| asks)
+    }
+
+    /// Session `id`'s image `reference`: kept, else read from its
+    /// conversation file. A file that can't be read now is an error, not the
+    /// image being gone.
+    fn find_image(&self, id: &str, reference: &str) -> Result<Option<Value>, String> {
+        let (kept, file, index) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                return Ok(None);
+            };
+            (
+                session.images.get(reference),
+                session.session_file.clone(),
+                session.image_file.clone(),
+            )
+        };
+        match (kept, file) {
+            (Some(image), _) => Ok(Some(image)),
+            (None, Some(path)) => index
+                .lock()
+                .unwrap()
+                .find(&path, reference)
+                .map_err(|error| format!("could not read its conversation file: {error}")),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// Make client `number`'s answer with `work` on a thread named `name`,
     /// so its other messages go on meanwhile, and send it once made; why
     /// not when no thread can make it. Nothing when the client is gone.
@@ -2661,6 +2793,7 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
+        let history = command["type"] == "get_messages";
         self.wake_locked(session)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
@@ -2685,7 +2818,10 @@ impl Server {
             found.note_activity();
             ours
         };
-        pending.lock().unwrap().insert(ours, id);
+        pending
+            .lock()
+            .unwrap()
+            .insert(ours, PendingRequest { id, history });
         Ok(None)
     }
 
@@ -3000,6 +3136,8 @@ impl Server {
                 // nor its end: its follower is of a generation it left.
                 session.generation += 1;
                 session.work = Work::default();
+                // Asleep, it holds no images: a fetch reads them from its file.
+                session.images = Images::default();
             }
             state.refresh(id);
             state.persist(&self.saved_path());
@@ -3358,6 +3496,8 @@ impl Server {
                 session_file: start.resume,
                 restored: start.restored,
                 named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
             });
             state.parked_bots.retain(|(saved, _)| saved.id != id);
             state.persist(&self.saved_path());
@@ -3958,13 +4098,15 @@ impl Forwarder {
                 }
                 None if record["type"] != "response" => {}
                 Some(conversation) if answers(state) => {
+                    let mut conversation = conversation.clone();
+                    self.keep_large_images(&mut conversation);
                     let snapshot = wire::snapshot(
                         &self.session,
-                        conversation.clone(),
+                        conversation,
                         record["data"].clone(),
                         questions,
                     );
-                    self.send(&snapshot)?;
+                    self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
                     }
@@ -4001,18 +4143,43 @@ impl Forwarder {
         self.process.upgrade().is_none_or(|process| process.ended())
     }
 
+    /// Take the large images out of `messages`, a history about to be sent,
+    /// keeping them with the session for `get_image`.
+    fn keep_large_images(&self, messages: &mut Value) {
+        let images = Images::detach(messages);
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let mut state = server.state.lock().unwrap();
+        // Only for the agent it still runs: one put to sleep meanwhile
+        // keeps none (a fetch reads them from its file).
+        if let Some(session) = state.session(&self.session)
+            && let Some(running) = &session.process
+            && self
+                .process
+                .upgrade()
+                .is_some_and(|ours| Arc::ptr_eq(&ours, running))
+        {
+            session.images.absorb(images);
+        }
+    }
+
     /// Send `record` as the relay message it makes: a response to one of
     /// this client's requests with its id back, an answer as `resolved`,
     /// anything else as an event. Other clients' responses are not sent.
-    fn forward(&self, record: Value) -> Result<(), End> {
+    fn forward(&self, mut record: Value) -> Result<(), End> {
+        let mut history = false;
         let message = match record["type"].as_str() {
             Some("response") => {
+                if record["command"] == "get_messages" {
+                    self.keep_large_images(&mut record["data"]["messages"]);
+                }
                 let ours = record["id"].as_str().unwrap_or_default();
                 let Some(server) = self.server.upgrade() else {
                     return Err(End::Stopped);
                 };
                 let mut state = server.state.lock().unwrap();
-                let Some(id) = self.pending.lock().unwrap().remove(ours) else {
+                let Some(request) = self.pending.lock().unwrap().remove(ours) else {
                     return Ok(());
                 };
                 if let Some(session) = state.session(&self.session)
@@ -4021,7 +4188,9 @@ impl Forwarder {
                 {
                     session.sync_work();
                 }
-                wire::response(&self.session, &id, record)
+                drop(state);
+                history = request.history && record["success"] == true;
+                wire::response(&self.session, &request.id, record)
             }
             Some("extension_ui_response") => {
                 wire::resolved(&self.session, record["id"].as_str().unwrap_or_default())
@@ -4036,13 +4205,14 @@ impl Forwarder {
             },
             _ => wire::event(&self.session, record),
         };
-        self.send(&message)
+        self.send(message, history)
     }
 
     /// Send `message` once the client has caught up to [`WINDOW`], unless
     /// its backlog overflows, its connection closes, or its agent hibernated
     /// first.
-    fn send(&self, message: &Value) -> Result<(), End> {
+    fn send(&self, message: Value, history: bool) -> Result<(), End> {
+        let message = wire::bounded_session_message(message, history);
         while self.connection.unsent() > WINDOW {
             if self.gate.parked() {
                 return Err(End::Parked);
@@ -4054,7 +4224,7 @@ impl Forwarder {
             }
             std::thread::sleep(WAIT_STEP);
         }
-        self.gate.send(&self.connection, message)
+        self.gate.send(&self.connection, &message)
     }
 }
 
