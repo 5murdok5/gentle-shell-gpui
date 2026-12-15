@@ -97,6 +97,22 @@ impl SessionView {
     }
 
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            event["type"].as_str(),
+            Some(
+                "agent_start"
+                    | "agent_settled"
+                    | "message_start"
+                    | "message_update"
+                    | "message_end"
+                    | "tool_execution_start"
+                    | "tool_execution_update"
+                    | "tool_execution_end"
+                    | "auto_retry_start"
+            )
+        ) {
+            self.history.live_changed();
+        }
         let effects = if let Some(live) = self.history.detached() {
             let effects = live.apply(event);
             self.transcript.running = live.running;

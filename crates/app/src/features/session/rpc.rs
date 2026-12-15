@@ -1059,6 +1059,9 @@ impl SessionView {
     }
 
     pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.defer_refresh() {
+            return;
+        }
         let epoch = self.history.begin_refresh();
         if self.history.renewing_tail() {
             self.renewal_status(cx);
@@ -1076,20 +1079,17 @@ impl SessionView {
                     let messages = data["messages"].as_array()?;
                     (data["omittedMessages"].as_u64()? > 0).then_some(messages.is_empty())
                 });
-                if this.history.renewing_tail()
-                    && !data.is_some_and(|d| {
-                        d["messages"].as_array().is_some_and(|m| !m.is_empty())
-                            && (!d["historyPage"].is_object() || page.is_some())
-                            && omitted.is_none()
-                    })
-                {
-                    this.renewal_status(cx);
+                if this.history.renewing_tail() {
+                    this.stage_checkpoint(page, data, cx);
                     return;
                 }
-                let answered = data.is_some_and(|d| d["messages"].is_array());
+                let answered = data.and_then(|d| d["messages"].as_array()).map(Vec::len);
+                let complete = answered.filter(|_| {
+                    omitted.is_none() && data.is_some_and(|d| d["historyError"].is_null())
+                });
                 this.messages_answered(result);
-                if answered
-                    && !this.install_history(page, cx)
+                if answered.is_some()
+                    && !this.install_history(page, complete, cx)
                     && let Some(empty) = omitted
                 {
                     this.note_incomplete_history(
@@ -1191,7 +1191,10 @@ impl SessionView {
                 self.transcript.touch_all();
             }
         }
-        if !self.install_history(super::history::Page::parse(snapshot), cx) {
+        let complete = all
+            .filter(|_| omitted == 0 && snapshot["historyError"].is_null())
+            .map(Vec::len);
+        if !self.install_history(super::history::Page::parse(snapshot), complete, cx) {
             let empty = all.is_none_or(Vec::is_empty);
             if snapshot["historyError"] == "paging_unavailable" {
                 self.note_incomplete_history(

@@ -312,7 +312,7 @@ impl SessionView {
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
-            move |this, result, _| {
+            move |this, result, cx| {
                 this.active_shell = None;
                 match result {
                     Ok(data) => this.live_transcript().finish_shell(
@@ -325,6 +325,7 @@ impl SessionView {
                             .finish_shell(index, None, Some(format!("{error:#}")))
                     }
                 }
+                this.bound_live_history(cx);
             },
         );
     }

@@ -688,12 +688,14 @@ fn history_failure(cx: &mut TestAppContext, overflow: bool) {
     }
     if overflow {
         view.update_in(cx, |v, window, cx| {
-            let rows = (0..51).map(|i| {
+            let rows = (0..105).map(|i| {
                 Incoming::Event(json!({"type":"message_start",
                     "message":{"role":"user","content":format!("live{i}")}}))
             });
             v.handle_batch(rows, window, cx);
             v.bound_live_history(cx);
+            // An explicit refresh must not retire the cursors needed to return.
+            v.refresh_history(cx);
         });
     } else {
         view.update(cx, |v, cx| v.history_scroll(true, false, cx));
@@ -729,7 +731,10 @@ fn history_failure(cx: &mut TestAppContext, overflow: bool) {
         }
         view.read_with(cx, |v, _| {
             assert!(matches!(&v.transcript.items[3], Item::User { text, .. } if text == "live0"));
-            assert_eq!(v.transcript.items.len(), 54);
+            assert_eq!(v.transcript.items.len(), 108);
+            for (i, item) in v.transcript.items[3..].iter().enumerate() {
+                assert!(matches!(item, Item::User{text,..} if text==&format!("live{i}")));
+            }
         });
         assert!(retry(cx));
     }
@@ -737,14 +742,13 @@ fn history_failure(cx: &mut TestAppContext, overflow: bool) {
     let renewed = |message: &Value| {
         let mut replies = studio(message);
         if message["command"]["type"] == "get_messages" {
-            replies[0]["record"]["data"] =
-                json!({"messages":[{"role":"user","content":"renewed"}]});
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"user","content":"live104"}],"historyPage":{"generation":"b","total":110,"start":109,"before":"older","after":null}});
         }
         replies
     };
     played.play(&view, cx, &renewed, idle);
     view.read_with(cx, |v, _| {
-        assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "renewed"));
+        assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "live104"));
     });
     assert_eq!(
         played
@@ -753,6 +757,216 @@ fn history_failure(cx: &mut TestAppContext, overflow: bool) {
             .filter(|m| m["command"]["type"] == "get_messages")
             .count(),
         3
+    );
+}
+
+#[gpui::test]
+fn checkpoint_reports_legacy_omission_once(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let rows = (0..53).map(|_| {
+            Incoming::Event(json!({
+                "type":"message_start", "message":{"role":"user","content":"live"}
+            }))
+        });
+        v.handle_batch(rows, window, cx);
+        v.bound_live_history(cx);
+    });
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({"messages":[],"omittedMessages":53});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.update(cx,|v,cx| {
+        v.bound_live_history(cx);
+        assert!(v.history_status().is_none());
+        assert_eq!(v.transcript.items.len(),54);
+        assert!(matches!(&v.transcript.items[53], Item::Notice {text,..}
+            if text=="Some messages were left out because the conversation was too large to load in full. The full conversation is still saved on disk."));
+    });
+}
+
+#[gpui::test]
+fn checkpoint_retries_storage_failure(cx: &mut TestAppContext) {
+    checkpoint_fragment(cx, 0);
+}
+
+#[gpui::test]
+fn checkpoint_waits_for_fragment(cx: &mut TestAppContext) {
+    checkpoint_fragment(cx, 1);
+}
+
+#[gpui::test]
+fn checkpoint_keeps_late_agent_notices(cx: &mut TestAppContext) {
+    checkpoint_fragment(cx, 2);
+}
+
+fn checkpoint_fragment(cx: &mut TestAppContext, first: usize) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let rows = (0..53).map(|i| {
+            Incoming::Event(json!({
+                "type":"message_start", "message":{"role":"user","content":i.to_string()}
+            }))
+        });
+        v.handle_batch(rows, window, cx);
+        v.bound_live_history(cx);
+    });
+    for attempt in first..3 {
+        view.update_in(cx, |v, window, cx| {
+            if attempt > first {
+                v.history_retry(cx);
+            }
+            if attempt == 2 {
+                let error = json!({"type":"extension_error","event":"test","error":"late"});
+                let retry =
+                    json!({"type":"auto_retry_end","success":false,"finalError":"late retry"});
+                v.handle_batch([Incoming::Event(error), Incoming::Event(retry)], window, cx);
+            }
+        });
+        let answer = |message: &Value| {
+            let mut replies = studio(message);
+            let command = &message["command"]["type"];
+            if command == "get_messages" {
+                replies[0]["record"]["command"] = command.clone();
+                replies[0]["record"]["data"] = if attempt == 0 {
+                    json!({"messages":[],"omittedMessages":53,"historyError":"paging_unavailable"})
+                } else {
+                    json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":2,"historyLast":0}],"historyPage":{"generation":attempt.to_string(),"total":53,"start":52,"before":"older","after":null}})
+                };
+            } else if command == "get_history_chunk" && attempt == 2 {
+                replies[0]["record"]["data"] =
+                    json!({"text":"52","start":0,"previous":null,"next":null});
+            }
+            replies
+        };
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| {
+                v.history_status().as_deref() != Some("Loading conversation…")
+            })
+        });
+        view.read_with(cx, |v, _| {
+            if attempt < 2 {
+                assert_eq!(
+                    v.history_status().as_deref(),
+                    Some("Couldn’t load messages. Click to retry.")
+                );
+                assert_eq!(v.transcript.items.len(), 53);
+                assert!(matches!(&v.transcript.items[52], Item::User {text,..} if text=="52"));
+            } else {
+                assert!(v.history_status().is_none());
+                assert!(matches!(&v.transcript.items[..],
+                    [Item::User {text,..}, Item::Notice {text:a,..}, Item::Notice {text:b,..}]
+                    if text=="52" && a=="Extension error (test): late" && b=="late retry"));
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn short_history_checkpoints_shell_and_rejects_late_replies(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!(vec![json!({"role":"user","content":"old"}); 50]);
+        } else if message["command"]["type"] == "bash" {
+            replies[0]["record"]["data"] = json!({"exitCode":0,"output":"sentinel"});
+        } else if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["command"] = json!("get_messages");
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"bashExecution","command":"echo sentinel","output":"sentinel","exitCode":0}],"historyPage":{"generation":"first","total":51,"start":50,"before":"older","after":null}});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update(cx, |v, cx| v.run_text("!echo sentinel".into(), cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| {
+            !v.is_running_shell() && v.history_status().is_none()
+        })
+    });
+    view.update_in(cx, |v, window, cx| {
+        assert!(matches!(&v.transcript.items[..],[Item::Shell{output,..}] if output=="sentinel"));
+        let row = |i: usize| {
+            Incoming::Event(
+                json!({"type":"message_start","message":{"role":"user","content":i.to_string()}}),
+            )
+        };
+        v.handle_batch((0..105).map(row), window, cx);
+        v.bound_live_history(cx);
+        assert_eq!(v.transcript.items.len(), 106);
+        v.handle_batch([row(105)], window, cx);
+    });
+    for attempt in 0..2 {
+        if attempt > 0 {
+            view.update(cx, |v, cx| v.history_retry(cx));
+        }
+        // First reply would otherwise pass generation and size checks.
+        // The retry has no concurrent events, but returns the old generation.
+        let delayed = |message: &Value| {
+            let mut replies = answer(message);
+            if attempt == 0 && message["command"]["type"] == "get_messages" {
+                replies[0]["record"]["data"] = json!({
+                    "messages":[{"role":"user","content":"104"}],
+                    "historyPage":{"generation":"second","total":157,"start":156,"before":"older","after":null}
+                });
+            }
+            replies
+        };
+        played.play(&view, cx, &delayed, |cx| {
+            view.read_with(cx, |v, _| {
+                v.history_status().as_deref() == Some("Couldn’t load messages. Click to retry.")
+            })
+        });
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.transcript.items.len(), 107);
+            for (i, item) in v.transcript.items[1..].iter().enumerate() {
+                assert!(matches!(item,Item::User{text,..} if text==&i.to_string()));
+            }
+        });
+    }
+    view.update(cx, |v, cx| {
+        v.history_scroll(true, false, cx);
+        assert_eq!(
+            v.history_status().as_deref(),
+            Some("Couldn’t load messages. Click to retry.")
+        );
+        v.history_retry(cx);
+    });
+    let recovered = |message: &Value| {
+        let mut replies = answer(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({
+                "messages":[{"role":"user","content":"105"}],
+                "historyPage":{"generation":"third","total":157,"start":156,"before":"older","after":null}
+            });
+        }
+        replies
+    };
+    played.play(&view, cx, &recovered, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.transcript.items[..], [Item::User {text,..}] if text=="105"))
+    });
+    assert!(
+        !played
+            .sent
+            .iter()
+            .any(|m| m["command"]["type"] == "get_history_page")
     );
 }
 

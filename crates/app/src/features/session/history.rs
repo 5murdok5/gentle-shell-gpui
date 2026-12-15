@@ -2,7 +2,7 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::VecDeque;
 
-use gentle_core::transcript::Transcript;
+use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -204,6 +204,9 @@ pub(super) struct History {
     epoch: u64,
     refreshing: bool,
     refresh_on_return: bool,
+    changed_during_refresh: bool,
+    // None for local sessions and known legacy/truncated snapshots.
+    checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
     projected: usize,
     // When the newest page leaves the window the event reducer keeps going
@@ -225,10 +228,25 @@ impl History {
         self.refresh_on_return && self.detached.is_none()
     }
 
+    pub(super) fn defer_refresh(&mut self) -> bool {
+        // Even a rejected get_messages retires the server's old cursors.
+        // Never start one while they are still needed to rejoin the tail.
+        if self.detached.is_none() {
+            return false;
+        }
+        self.refresh_on_return = true;
+        true
+    }
+
     pub(super) fn begin_refresh(&mut self) -> u64 {
         let epoch = self.invalidate();
+        self.changed_during_refresh = false;
         self.refreshing = true;
         epoch
+    }
+
+    pub(super) fn live_changed(&mut self) {
+        self.changed_during_refresh |= self.refreshing;
     }
 
     pub(super) fn finish_refresh(&mut self, epoch: u64) -> bool {
@@ -342,6 +360,7 @@ impl SessionView {
     /// Shell rows belong to the same live tail as incoming agent events.
     /// Paging is suspended while a shell is active, so its index stays valid.
     pub(super) fn live_transcript(&mut self) -> &mut Transcript {
+        self.history.live_changed();
         self.history.detached().unwrap_or(&mut self.transcript)
     }
 
@@ -349,40 +368,162 @@ impl SessionView {
     // unbounded suffix. While browsing, defer renewal (which retires the
     // cursors) until we reach the newest page again.
     pub(super) fn bound_live_history(&mut self, cx: &mut Context<Self>) {
-        if self.active_shell.is_some() || self.history.pages.is_empty() {
+        let Some(total) = self.history.checkpoint_total else {
+            return;
+        };
+        if self.active_shell.is_some() || self.transcript.running {
             return;
         }
-        let (live, prefix) = match self.history.detached.as_mut() {
-            Some(live) => (live, 0),
-            None => (&mut self.transcript, self.history.projected),
+        let count = self.history.detached.as_ref().map_or_else(
+            || {
+                self.transcript
+                    .items
+                    .len()
+                    .saturating_sub(self.history.projected)
+            },
+            |live| live.items.len(),
+        );
+        // Short snapshots carry no capability bit. Probe once they grow
+        // past the first page; never discard a suffix to enforce this limit.
+        let initial = if self.history.pages.is_empty() {
+            total as usize
+        } else {
+            0
         };
-        let count = live.items.len().saturating_sub(prefix);
-        if count > PAGE_SIZE {
+        if count > 0 && initial.saturating_add(count) > PAGE_SIZE {
             self.history.refresh_on_return = true;
-            // Keep the first row at the snapshot seam plus the newest page,
-            // even across repeated failed renewals.
-            if count > PAGE_SIZE + 1 {
-                let mut boundary = Transcript::default();
-                boundary.items.extend(live.items.drain(..=prefix));
-                live.replace_history(count - PAGE_SIZE - 1, boundary);
-            }
         }
         if self.history.renewing_tail() && !self.history.refreshing {
             self.refresh_history(cx);
         }
     }
 
-    pub(super) fn install_history(&mut self, page: Option<Page>, cx: &mut Context<Self>) -> bool {
+    fn accept_checkpoint(
+        &mut self,
+        data: &Value,
+        messages: &[Value],
+        page: Option<&Page>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if data["omittedMessages"].as_u64().unwrap_or_default() > 0
+            || !data["historyError"].is_null()
+        {
+            if self.history.pages.is_empty()
+                && data["historyError"].is_null()
+                && data["historyPage"].is_null()
+            {
+                // A previously short legacy host hit its truncation limit.
+                // Keep the complete local view without repeatedly probing.
+                self.history.clear();
+                self.transcript.notice(
+                    gentle_core::transcript::NoticeLevel::Warning,
+                    language::text(cx, "session.history.omitted"),
+                );
+            }
+            return false;
+        }
+        if self.history.changed_during_refresh
+            || self.active_shell.is_some()
+            || self.transcript.running
+            || messages.is_empty()
+            || messages.iter().any(|m| !m["role"].is_string())
+        {
+            return false;
+        }
+        // Only persisted rows contribute to a lower bound on host messages.
+        let live = self
+            .transcript
+            .items
+            .iter()
+            .skip(self.history.projected)
+            .filter(|item| !matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
+            .count();
+        let minimum = self
+            .history
+            .checkpoint_total
+            .unwrap_or_default()
+            .saturating_add(live as u64);
+        match page {
+            Some(page) => {
+                page.bounds.after.is_none()
+                    && page.bounds.total >= minimum
+                    && self
+                        .history
+                        .pages
+                        .back()
+                        .is_none_or(|old| old.bounds.generation != page.bounds.generation)
+            }
+            None => {
+                data["historyPage"].is_null()
+                    && self.history.pages.is_empty()
+                    && messages.len() as u64 >= minimum
+            }
+        }
+    }
+
+    pub(super) fn stage_checkpoint(
+        &mut self,
+        page: Option<Page>,
+        data: Option<&Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((data, messages)) = data.and_then(|d| Some((d, d["messages"].as_array()?))) else {
+            self.renewal_status(cx);
+            return;
+        };
+        if !self.accept_checkpoint(data, messages, page.as_ref(), cx) {
+            if self.history.renewing_tail() {
+                self.renewal_status(cx);
+            }
+        } else if let Some(fetch) = page.as_ref().and_then(|p| p.request(Side::Initial)) {
+            self.fetch_history(Side::Initial, fetch, cx);
+        } else {
+            self.commit_checkpoint(page, messages, cx);
+        }
+    }
+
+    fn commit_checkpoint(
+        &mut self,
+        page: Option<Page>,
+        messages: &[Value],
+        cx: &mut Context<Self>,
+    ) {
+        // Agent notices and command output have no persisted counterpart.
+        // Keep them in the live suffix, including arrivals during either RPC.
+        let local = self
+            .transcript
+            .items
+            .drain(self.history.projected.min(self.transcript.items.len())..)
+            .filter(|item| matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
+            .collect::<Vec<_>>();
+        let messages = page.as_ref().map_or(messages, |p| p.messages.as_slice());
+        let count = messages.len();
+        self.apply_messages(messages);
+        self.install_history(page, Some(count), cx);
+        self.transcript.items.extend(local);
+    }
+
+    pub(super) fn install_history(
+        &mut self,
+        page: Option<Page>,
+        complete: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.history.clear();
         if !matches!(self.link(), Some(Link::Remote(_))) {
             return false;
         }
         self.history.projected = self.transcript.items.len();
+        self.history.checkpoint_total = complete.filter(|&n| n <= PAGE_SIZE).map(|n| n as u64);
         let Some(page) = page.filter(|p| p.bounds.after.is_none()) else {
             return false;
         };
+        self.history.checkpoint_total = Some(page.bounds.total);
+        let needs_fragment = page.fragment.as_ref().is_some_and(|f| f.start.is_none());
         self.history.pages.push_back(page);
-        self.fetch_edge(Side::Initial, cx);
+        if needs_fragment {
+            self.fetch_edge(Side::Initial, cx);
+        }
         true
     }
 
@@ -442,7 +583,12 @@ impl SessionView {
                 json!({"type":"get_history_chunk","ref":page.fragment.as_ref().unwrap().reference,"offset":offset})
             }
         };
-        let epoch = self.history.invalidate();
+        let checkpoint = side == Side::Initial && self.history.renewing_tail();
+        let epoch = if checkpoint {
+            self.history.begin_refresh()
+        } else {
+            self.history.invalidate()
+        };
         self.history.status = Some(language::text(cx, "session.history.loading").into());
         cx.notify();
         self.request(command, cx, move |this, result, cx| {
@@ -461,6 +607,20 @@ impl SessionView {
                     }),
                     Fetch::Chunk(page, offset) => page.clone().fill(&data, *offset),
                 });
+            if checkpoint {
+                this.history.finish_refresh(epoch);
+                if let Some(page) = page
+                    && !this.history.changed_during_refresh
+                    && !this.transcript.running
+                {
+                    this.commit_checkpoint(Some(page), &[], cx);
+                } else {
+                    // The host may already have retired our cursors. Retry the
+                    // entire checkpoint, never an old edge or a stale chunk.
+                    this.renewal_status(cx);
+                }
+                return;
+            }
             let Some(page) = page else {
                 this.history.status = Some(language::text(cx, "session.history.retry").into());
                 this.history.retry = Some((side, fetch));
