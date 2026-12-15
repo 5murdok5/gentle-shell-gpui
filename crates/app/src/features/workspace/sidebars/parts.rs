@@ -532,6 +532,10 @@ impl Workspace {
                             this.open_workspace_add_menu(index, event.position, window, cx);
                         }),
                     )
+                    // A screen reader acts through a click, which GPUI offers
+                    // only on elements listening for one; its click then
+                    // presses the mouse down above.
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
                     .test_support(),
             )

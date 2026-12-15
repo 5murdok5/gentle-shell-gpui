@@ -374,8 +374,15 @@ impl RenderOnce for ActionButton {
                         }
                     })
                     .active(|s| s.opacity(0.85))
-                    .when_some(on_click, |d, handler| {
-                        d.on_click(move |event, window, cx| handler(event, window, cx))
+                    // A button with no handler (a menu's trigger, opened on
+                    // mouse down) still listens for clicks: GPUI offers a
+                    // screen reader the click only then, and that click
+                    // presses the mouse down that opens the menu.
+                    .map(|d| match on_click {
+                        Some(handler) => {
+                            d.on_click(move |event, window, cx| handler(event, window, cx))
+                        }
+                        None => d.on_click(|_, _, _| {}),
                     })
             })
             // A button that can't act still owns its clicks: they don't
@@ -463,7 +470,8 @@ mod tests {
 
     /// What a screen reader and the driver get for each button: its label,
     /// else its tooltip without the keys `action_tooltip` adds; pressed
-    /// only while selected.
+    /// only while selected; and a click, even with no handler (a menu's
+    /// trigger has none).
     #[gpui::test]
     fn a_button_is_named_by_its_label_or_its_tooltip_without_keys(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -485,14 +493,17 @@ mod tests {
                 .map(|node| node["aria"].clone())
                 .unwrap_or_else(|| panic!("no node for {id}"))
         };
-        assert_eq!(aria("labeled"), json!({"role": "Button", "label": "Save"}));
+        assert_eq!(
+            aria("labeled"),
+            json!({"role": "Button", "label": "Save", "on_action": ["Click"]})
+        );
         assert_eq!(
             aria("keyed"),
-            json!({"role": "Button", "label": "Commands"})
+            json!({"role": "Button", "label": "Commands", "on_action": ["Click"]})
         );
         assert_eq!(
             aria("on"),
-            json!({"role": "Button", "label": "Files", "toggled": "True"})
+            json!({"role": "Button", "label": "Files", "toggled": "True", "on_action": ["Click"]})
         );
         assert_eq!(aria("off")["label"], "Git");
         assert_eq!(aria("off").get("toggled"), None);

@@ -219,6 +219,7 @@ impl Workspace {
         let strip = h_flex()
             .id("horizontal-tab-scroll")
             .role(Role::TabList)
+            .aria_label(language::text(cx, "workspace.tabs.list"))
             .track_scroll(&self.tab_list.strip)
             .gap(px(2.))
             .min_w_0()

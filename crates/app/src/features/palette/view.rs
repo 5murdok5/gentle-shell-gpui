@@ -19,6 +19,7 @@ impl PaletteView {
         h_flex()
             .id("palette-categories")
             .role(Role::TabList)
+            .aria_label(language::text(cx, "palette.categories"))
             .px_4()
             .py_2()
             .gap_1()

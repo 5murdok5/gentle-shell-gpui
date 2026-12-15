@@ -686,6 +686,7 @@ pub(super) fn sidebar(
             v_flex()
                 .id("settings-navigation-scroll")
                 .role(Role::TabList)
+                .aria_label(language::text(cx, "settings.nav.categories"))
                 .flex_1()
                 .min_h_0()
                 .scroll_y()

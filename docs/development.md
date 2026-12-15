@@ -239,7 +239,8 @@ Each command is one line and gets one line of JSON back. Commands start before t
 ```bash
 printf '%s\n' 'click label:"Skip for now"' 'wait 9000' 'click label:"Open agent"' \
   'click label:Configuration' 'find role:tab within=settings-navigation' 'screenshot /tmp/settings.png' \
-  | HOME="$(mktemp -d)" GPUI_KIT_DRIVER=stdin ./target/debug/gentle-shell-gpui "$(mktemp -d)"
+  | HOME="$(mktemp -d)" GENTLE_SHELL_GPUI_DATA_DIR="$(mktemp -d)" GPUI_KIT_DRIVER=stdin \
+    ./target/debug/gentle-shell-gpui "$(mktemp -d)"
 ```
 
 ## Before committing
