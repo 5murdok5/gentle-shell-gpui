@@ -1181,6 +1181,8 @@ fn is_node_script(path: &str) -> bool {
 ///   folder: `"%~dp0\<path>"` (pnpm, which doubles `%` since 11, and yarn),
 ///   `"%dp0%\<path>"` (npm), `"$basedir/<path>"`, `"$basedir_win/<path>"`,
 ///   or absolute when it is on another drive.
+/// - a shell wrapper may name it through a variable: `CHECKOUT="/abs"` then
+///   `REAL="$CHECKOUT/bin/x.mjs"`; only an absolute folder counts.
 fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     if let Some(target) = text
         .lines()
@@ -1188,9 +1190,21 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(target.trim()));
     }
+    let variables = shell_variables(text);
     text.lines()
         .flat_map(|line| line.split('"').skip(1).step_by(2))
-        .filter(|quoted| is_node_script(quoted))
+        .filter_map(move |quoted| {
+            let expanded = variables.iter().find_map(|(name, value)| {
+                quoted
+                    .strip_prefix(&format!("${name}/"))
+                    .map(|rest| format!("{value}/{rest}"))
+            });
+            expanded
+                .as_deref()
+                .or(Some(quoted))
+                .filter(|q| is_node_script(q))
+                .map(str::to_string)
+        })
         .find_map(|quoted| {
             if let Some(path) = quoted.strip_prefix("%~dp0") {
                 return Some(join_relative(dir, &path.replace("%%", "%")));
@@ -1200,11 +1214,36 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
                 .find_map(|base| quoted.strip_prefix(base));
             match relative {
                 Some(path) => Some(join_relative(dir, path)),
-                None => Path::new(quoted)
+                None => Path::new(&quoted)
                     .is_absolute()
                     .then(|| PathBuf::from(quoted)),
             }
         })
+}
+
+/// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper, in
+/// order: a value that is absolute, with no space, `$` or parenthesis in it.
+fn shell_variables(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+            let (name, value) = line.split_once('=')?;
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(value);
+            let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            let simple = ![' ', '$', '(', ')'].iter().any(|c| value.contains(*c));
+            let absolute = value.starts_with('/') && simple;
+            (name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(is_name)
+                && absolute)
+                .then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
 }
 
 /// `dir` joined with `relative`, a path with `\` or `/` separators.
@@ -3251,6 +3290,30 @@ mod managed_tests {
         ] {
             assert_eq!(rfc3339_instant(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn shell_wrapper_naming_its_script_through_a_variable_resolves() {
+        let dir = Path::new("/home/me/.local/bin");
+        let wrapper = [
+            r#"#!/bin/sh"#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"REAL="$CHECKOUT/bin/gentle-shell.mjs""#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&wrapper, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // Only an absolute folder counts: a relative or computed one is not resolved.
+        let relative = [
+            r#"ROOT="src""#,
+            r#"REAL="$ROOT/bin/gentle-shell.mjs""#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&relative, dir), None);
     }
 
     #[test]

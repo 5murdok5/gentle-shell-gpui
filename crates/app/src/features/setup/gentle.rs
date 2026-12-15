@@ -66,13 +66,24 @@ pub fn parse_launcher_version(text: &str) -> Option<LauncherVersion> {
     (!version.gentle_shell.is_empty()).then_some(version)
 }
 
-/// Extract a version token from `pi --version` output (`1.10.0`, `v1.10.0`, `pi 1.10.0`).
+/// Extract the version from `pi --version` output: the first line that starts
+/// with the version (`1.10.0`, `v1.10.0`) or with `pi <version>`. Other lines,
+/// such as `node v20.1.0 warning`, are ignored.
 fn parse_pi_cli_version(output: &str) -> Option<String> {
     output
         .lines()
-        .flat_map(str::split_whitespace)
-        .find(|token| token.contains('.') && parse_version(token).is_some())
+        .map(str::trim)
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            let first = tokens.next()?;
+            let token = if first == "pi" { tokens.next()? } else { first };
+            if !token.contains('.') {
+                return None;
+            }
+            parse_version(token).is_some().then_some(token)
+        })
         .map(|token| token.strip_prefix('v').unwrap_or(token).to_string())
+        .next()
 }
 
 /// Probe `pi --version` on the merged PATH when a local launcher's `--version`
@@ -357,8 +368,8 @@ pub enum Marker {
 }
 
 /// `pin` is `None` when it can't be read; then only gentle-pi is compared.
-/// A non-semver `gentle_pi` (for example a cloned `main` checkout or `dev` build)
-/// matches any non-empty recorded `gentlePi` once `gentleAi` and `at` match.
+/// A non-semver `gentle_pi` (a checkout whose `package.json` can't be read) matches
+/// nothing: without a version to compare, a recorded marker is not proof of a setup.
 pub fn marker_state(config: &Value, home_key: &str, pin: Option<&str>, gentle_pi: &str) -> Marker {
     let entry = &config["provisioned"][home_key];
     let (Some(gentle_ai), Some(at)) = (entry["gentleAi"].as_str(), entry["at"].as_str()) else {
@@ -371,9 +382,6 @@ pub fn marker_state(config: &Value, home_key: &str, pin: Option<&str>, gentle_pi
     }
     match entry["gentlePi"].as_str() {
         Some(v) if v == gentle_pi => Marker::Match { at: at.to_string() },
-        Some(v) if !v.trim().is_empty() && parse_version(gentle_pi).is_none() => {
-            Marker::Match { at: at.to_string() }
-        }
         recorded => Marker::StaleGentlePi {
             recorded: recorded.map(str::to_string),
         },
@@ -878,42 +886,72 @@ mod tests {
             Some("1.1.0")
         );
         assert_eq!(parse_pi_cli_version("error: missing\n"), None);
+        assert_eq!(
+            parse_pi_cli_version("node v20.1.0 warning\n1.10.0\n"),
+            Some("1.10.0".into())
+        );
+        assert_eq!(parse_pi_cli_version("node v20.1.0 warning\n"), None);
+    }
+
+    /// A temporary directory removed when the test ends, even after a failed assert.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 
     #[test]
     fn expected_gentle_pi_prefers_package_version_for_non_semver_checkout() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("gs-pkg-ver-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("gs-pkg-ver");
         std::fs::write(
-            dir.join("package.json"),
+            dir.path.join("package.json"),
             r#"{"name":"gentle-pi","version":"5.3.0"}"#,
         )
         .unwrap();
 
         assert_eq!(
-            expected_gentle_pi(Some(&dir), "main - 43ea696fc - 10_Dec_2026"),
+            expected_gentle_pi(Some(&dir.path), "main - 43ea696fc - 10_Dec_2026"),
             "5.3.0"
         );
-        assert_eq!(expected_gentle_pi(Some(&dir), "5.4.0"), "5.4.0");
+        assert_eq!(expected_gentle_pi(Some(&dir.path), "5.4.0"), "5.4.0");
         assert_eq!(
             expected_gentle_pi(None, "main - 43ea696fc - 10_Dec_2026"),
             "main - 43ea696fc - 10_Dec_2026"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn non_semver_main_version_accepts_recorded_provisioned_marker() {
+    fn non_semver_stamp_without_package_version_never_matches_the_marker() {
         let config = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "5.3.0", "at": "2026-12-10T17:41:08.880Z"}}});
+        let stale = Marker::StaleGentlePi {
+            recorded: Some("5.3.0".into()),
+        };
         assert_eq!(
             marker_state(&config, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
-            Marker::Match {
-                at: "2026-12-10T17:41:08.880Z".into()
+            stale
+        );
+        assert_eq!(marker_state(&config, "/h", None, "dev"), stale);
+        let other = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "4.0.0", "at": "2026-12-10T17:41:08.880Z"}}});
+        assert_eq!(
+            marker_state(&other, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::StaleGentlePi {
+                recorded: Some("4.0.0".into())
             }
         );
         assert_eq!(
