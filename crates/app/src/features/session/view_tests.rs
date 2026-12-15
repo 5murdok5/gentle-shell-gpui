@@ -6436,7 +6436,6 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     );
 }
 
-#[cfg(unix)]
 fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |view, _| {
         view.transcript
@@ -6534,6 +6533,30 @@ fn a_backend_settles_once_it_answers_or_ends(cx: &mut TestAppContext) {
         view.backend.status = super::state::BackendStatus::Failed("not found".into());
     });
     assert!(settled(cx), "failed to start");
+}
+
+#[gpui::test]
+fn local_preload_waits_for_server_history_only_above_one_mib(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!("gs-preload-{}.jsonl", std::process::id()));
+    let mut file = br#"{"type":"session","version":3,"id":"s1","cwd":"/w","timestamp":"2026-01-01T00:00:00.000Z"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"hello"}}"#
+        .to_vec();
+    file.resize(1024 * 1024 + 1, b' ');
+    view.update(cx, |view, _| {
+        view.runs_on = Some(gentle_core::backend::Backend::Local);
+    });
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        std::fs::write(&saved, &file).unwrap();
+        view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+        cx.run_until_parked();
+        shown.push(user_texts(&view, cx));
+        file.pop();
+    }
+    std::fs::remove_file(saved).unwrap();
+    assert!(shown[0].is_empty(), "oversized file bypassed paging");
+    assert_eq!(shown[1], ["hello"]);
 }
 
 /// A restored tab shows the conversation its session file holds while its
@@ -7992,6 +8015,51 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     );
     assert_eq!(warnings(cx), 0, "no copied toast from the answer's menu");
     let _ = std::fs::remove_file(file);
+}
+
+/// Paging replaces the projection, not the list. Keep the same message at
+/// the same pixel through a prepend and a front eviction, including when
+/// the reader moved after the request was sent.
+#[gpui::test]
+fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let messages = (0..100)
+        .map(|n| json!({"role":"user", "content":format!("message {n}")}))
+        .collect::<Vec<_>>();
+    let state = view.update(cx, |view, cx| {
+        view.transcript.load_messages(&messages[20..]);
+        view.sync_view(cx);
+        view.list.state().scroll_to(gpui_kit::ListOffset {
+            item_ix: 12,
+            offset_in_item: px(7.),
+        });
+        cx.notify();
+        view.list.state()
+    });
+    cx.run_until_parked();
+    let position = state.viewport_bounds().center();
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-6.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let anchor = state.logical_scroll_top();
+    assert_eq!(anchor.item_ix, 12);
+    assert_eq!(anchor.offset_in_item, px(13.));
+    let y = state.bounds_for_item(12).unwrap().top();
+    for (range, delta, row) in [(0..80, 20, 32), (20..100, -20, 12)] {
+        view.update(cx, |view, cx| {
+            view.history_capture_anchor();
+            view.transcript.load_messages(&messages[range]);
+            view.history_restore_anchor(delta, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(state.logical_scroll_top().item_ix, row);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(13.));
+        assert_eq!(state.bounds_for_item(row).unwrap().top(), y);
+        assert!(!state.is_following_tail());
+    }
 }
 
 /// A snapshot onto a tab that already shows its conversation (a remote tab

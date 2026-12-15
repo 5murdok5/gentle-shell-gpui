@@ -121,6 +121,8 @@ const APPEAR_WINDOW: Duration = Duration::from_millis(300);
 /// rows are re-measured only from the first changed item on.
 pub(in crate::features::session) struct TranscriptList {
     state: ListState,
+    /// Retained across the list reset that installs a new page window.
+    pub(super) history_anchor: Option<ListOffset>,
     /// The rows `state` was last told about.
     shape: Shape,
     header: Option<HeaderKey>,
@@ -228,6 +230,7 @@ impl TranscriptList {
         state.set_follow_mode(FollowMode::Tail);
         Self {
             state,
+            history_anchor: None,
             shape,
             header: None,
             prepared: HashMap::new(),

@@ -454,6 +454,7 @@ impl SessionView {
         self.shutdown_backend();
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
+        self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
         #[cfg(test)]
@@ -825,10 +826,12 @@ impl SessionView {
         self._preload = cx.spawn(async move |this, cx| {
             let read = cx.background_executor().spawn(async move {
                 let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
-                if matches!(runs_on, gentle_core::backend::Backend::Command { .. }) {
-                    return None;
+                use gentle_core::backend::Backend;
+                match runs_on {
+                    Backend::Local => crate::features::sessions::server_preload(&path),
+                    Backend::Wsl { .. } => crate::features::sessions::resumed_messages(&path),
+                    Backend::Command { .. } => None,
                 }
-                crate::features::sessions::resumed_messages(&path)
             });
             let Some(messages) = read.await else {
                 return;
@@ -901,6 +904,7 @@ impl SessionView {
 
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
+        self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
         self.markdown.clear();

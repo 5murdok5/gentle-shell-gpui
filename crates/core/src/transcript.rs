@@ -503,6 +503,24 @@ impl Transcript {
         self.running_tools = 0;
     }
 
+    pub fn reject_shell(&mut self, index: usize, error: String) {
+        self.finish_shell(index, None, None);
+        if let Some(Item::Shell {
+            command, output, ..
+        }) = self.items.get_mut(index)
+        {
+            let mut notices = Vec::new();
+            if !output.is_empty() {
+                notices.push((NoticeLevel::Info, std::mem::take(output)));
+            }
+            notices.push((NoticeLevel::Error, error));
+            self.items[index] = Item::CommandOutput {
+                command: std::mem::take(command),
+                notices,
+            };
+        }
+    }
+
     pub fn finish_shell(&mut self, index: usize, code: Option<i64>, final_output: Option<String>) {
         if let Some(Item::Shell {
             output,
@@ -523,8 +541,29 @@ impl Transcript {
         }
     }
 
+    /// Replace only the persisted prefix. Live tools and a streaming answer
+    /// retain their identities even as the user loads earlier messages.
+    pub fn replace_history(&mut self, old_len: usize, mut history: Transcript) {
+        let start = old_len.min(self.items.len());
+        self.streaming = self
+            .streaming
+            .and_then(|ix| ix.checked_sub(start))
+            .map(|ix| history.items.len() + ix);
+        history.items.extend(self.items.drain(start..));
+        self.items = history.items;
+        self.dirty = Some(Dirty {
+            from: 0,
+            reset: true,
+        });
+    }
+
     /// Replace the conversation with persisted messages (`get_messages`).
     pub fn load_messages(&mut self, messages: &[Value]) {
+        self.load_window(messages, false);
+    }
+
+    /// In a partial window a result can outlive its evicted call.
+    pub fn load_window(&mut self, messages: &[Value], paged: bool) {
         self.items.clear();
         self.streaming = None;
         self.running_shells = 0;
@@ -534,8 +573,15 @@ impl Transcript {
             reset: true,
         });
         let mut results = std::collections::HashMap::new();
+        let mut paired = std::collections::HashSet::new();
         for message in messages {
             if message["role"] == "toolResult" {
+                if message["historyRef"].is_string() {
+                    results
+                        .entry(str_field(message, "toolCallId"))
+                        .or_insert(message);
+                    continue;
+                }
                 results.insert(str_field(message, "toolCallId"), message);
             }
         }
@@ -551,6 +597,9 @@ impl Transcript {
                         }
                         let id = str_field(block, "id");
                         let result = results.get(&id);
+                        if result.is_some_and(|r| paged || r["historyRef"].is_string()) {
+                            paired.insert(id.clone());
+                        }
                         let failed = result.is_some_and(|r| r["isError"] == true);
                         self.items.push(Item::Tool {
                             name: str_field(block, "name"),
@@ -571,6 +620,25 @@ impl Transcript {
                             call_id: id,
                         });
                     }
+                }
+                Some("toolResult") if paged || message["historyRef"].is_string() => {
+                    let id = str_field(message, "toolCallId");
+                    if paired.remove(&id) {
+                        continue;
+                    }
+                    self.items.push(Item::Tool {
+                        name: str_field(message, "toolName"),
+                        args: Value::Null,
+                        status: match message["isError"].as_bool() {
+                            Some(true) => ToolStatus::Failed,
+                            _ => ToolStatus::Done,
+                        },
+                        output: content_text(&message["content"]),
+                        images: content_images(&message["content"]),
+                        details: message["details"].clone(),
+                        duration_ms: None,
+                        call_id: id,
+                    });
                 }
                 Some("custom") => self.push_custom(message),
                 Some("bashExecution") => self.items.push(Item::Shell {
@@ -1169,6 +1237,8 @@ mod tests {
     #[test]
     fn history_pairs_tool_calls_with_results() {
         let mut t = Transcript::default();
+        t.load_messages(&[json!({"role":"toolResult","toolCallId":"c1","content":"done"})]);
+        assert!(t.items.is_empty());
         t.load_messages(&[
             json!({"role":"user","content":[{"type":"text","text":"go"},{"type":"image","data":"AAAA","mimeType":"image/png"}]}),
             json!({"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"ok"},{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"a.rs"}}]}),
