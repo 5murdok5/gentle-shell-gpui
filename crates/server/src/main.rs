@@ -39,6 +39,7 @@ mod bridge;
 mod engram;
 mod exec;
 mod files;
+mod history;
 mod host;
 mod hub;
 mod images;

@@ -915,6 +915,7 @@ struct Attachment {
     number: u64,
     /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
+    paging: Option<crate::history::History>,
     /// What sends this client this session's records, while its agent is
     /// awake. `None` once the session hibernated and until a wake starts the
     /// agent again: the client stays attached, so what it sends next is
@@ -941,7 +942,7 @@ impl Drop for Forwarding {
 
 struct PendingRequest {
     id: String,
-    history: bool,
+    history: Option<u64>,
 }
 
 type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
@@ -2376,8 +2377,36 @@ impl Server {
                 // Its hibernated state reaches every client in the list.
                 Ok(None)
             }
-            DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
+            DeviceMessage::Attach {
+                session,
+                history_paging,
+            } => self.attach(number, session, history_paging).map(|()| None),
             DeviceMessage::Detach { session } => self.detach(number, &session),
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if wire::history_read(&command) => {
+                // Never wait on the attachment's file under the server lock,
+                // or wake an agent to answer a history read.
+                let paging = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .attachment(number, &session)
+                    .ok_or(NOT_ATTACHED)?
+                    .paging
+                    .clone();
+                let record = match paging.and_then(|history| history.read(&command)) {
+                    Some(data) => {
+                        json!({"type":"response","command":command["type"],"success":true,"data":data})
+                    }
+                    None => {
+                        json!({"type":"response","command":command["type"],"success":false,"error":"history page unavailable or expired"})
+                    }
+                };
+                Ok(Some(wire::response(&session, &id, record)))
+            }
             // An image a history sent by reference: answered here, without
             // waking or asking the agent.
             DeviceMessage::Request {
@@ -2793,7 +2822,7 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
-        let history = command["type"] == "get_messages";
+        let history = (command["type"] == "get_messages").then(|| self.next());
         self.wake_locked(session)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
@@ -2925,6 +2954,7 @@ impl Server {
                     attachment.number,
                     client.connection.clone(),
                     attachment.pending.clone(),
+                    attachment.paging.clone(),
                     gate.clone(),
                     records.clone(),
                 ));
@@ -2940,13 +2970,14 @@ impl Server {
         self.remember_file_later(id);
         // Their client never detached, so it gets what the new agent says
         // from where it left off, without a snapshot of its own.
-        for (number, serial, connection, pending, gate, records) in following {
+        for (number, serial, connection, pending, paging, gate, records) in following {
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
                 connection,
                 records,
                 pending,
+                paging,
                 gate,
                 process: Arc::downgrade(&process),
                 server: Arc::downgrade(self),
@@ -3861,7 +3892,12 @@ impl Server {
     /// Attach client `number` to `session`: a tap on its agent, and the
     /// requests whose answers make the snapshot, before any record goes. A
     /// hibernated session starts its agent again first.
-    fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
+    fn attach(
+        self: &Arc<Self>,
+        number: u64,
+        session: String,
+        history_paging: bool,
+    ) -> Result<(), String> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
@@ -3889,6 +3925,7 @@ impl Server {
         let (messages, state_id) = asked.map_err(|err| format!("{err:#}"))?;
         let serial = self.next();
         let pending = Pending::default();
+        let paging = history_paging.then(crate::history::History::default);
         let gate = Gate::default();
         let records = Arc::new(records);
         let forwarder = Forwarder {
@@ -3897,6 +3934,7 @@ impl Server {
             connection: client.connection.clone(),
             records: records.clone(),
             pending: pending.clone(),
+            paging: paging.clone(),
             gate: gate.clone(),
             process: Arc::downgrade(&process),
             server: Arc::downgrade(self),
@@ -3905,6 +3943,7 @@ impl Server {
             session: session.clone(),
             number: serial,
             pending,
+            paging,
             forwarding: Some(Forwarding { gate, records }),
         });
         // Attached again: a close waiting to stop it is undone.
@@ -4050,6 +4089,7 @@ struct Forwarder {
     connection: Arc<Connection>,
     records: Arc<async_channel::Receiver<Value>>,
     pending: Pending,
+    paging: Option<crate::history::History>,
     gate: Gate,
     process: Weak<PiProcess>,
     server: Weak<Server>,
@@ -4086,26 +4126,38 @@ impl Forwarder {
         let mut conversation = None;
         let mut held = Vec::new();
         loop {
-            let record = self.next()?;
+            let mut record = self.next()?;
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
-                    conversation = Some(record["data"]["messages"].clone());
+                    conversation = Some(
+                        record
+                            .pointer_mut("/data/messages")
+                            .map(Value::take)
+                            .unwrap_or_default(),
+                    );
                 }
                 None if is_question(&record) => questions.push(record),
                 None if record["type"] == "extension_ui_response" => {
                     questions.retain(|question| question["id"] != record["id"]);
                 }
                 None if record["type"] != "response" => {}
-                Some(conversation) if answers(state) => {
-                    let mut conversation = conversation.clone();
+                Some(_) if answers(state) => {
+                    let mut conversation = conversation.take().unwrap();
                     self.keep_large_images(&mut conversation);
-                    let snapshot = wire::snapshot(
+                    let mut snapshot = wire::snapshot(
                         &self.session,
                         conversation,
                         record["data"].clone(),
                         questions,
                     );
+                    if let Some(history) = &self.paging
+                        && !history.refresh(self.tag, &mut snapshot)
+                    {
+                        // Keep the bounded fallback usable, but distinguish a storage
+                        // failure from a complete, unpaged conversation.
+                        snapshot["historyError"] = json!("paging_unavailable");
+                    }
                     self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
@@ -4171,9 +4223,6 @@ impl Forwarder {
         let mut history = false;
         let message = match record["type"].as_str() {
             Some("response") => {
-                if record["command"] == "get_messages" {
-                    self.keep_large_images(&mut record["data"]["messages"]);
-                }
                 let ours = record["id"].as_str().unwrap_or_default();
                 let Some(server) = self.server.upgrade() else {
                     return Err(End::Stopped);
@@ -4189,7 +4238,20 @@ impl Forwarder {
                     session.sync_work();
                 }
                 drop(state);
-                history = request.history && record["success"] == true;
+                if let Some(serial) = request.history
+                    && record["success"] == true
+                {
+                    history = true;
+                    if let Some(messages) = record.pointer_mut("/data/messages") {
+                        self.keep_large_images(messages);
+                    }
+                    if let Some(paging) = &self.paging
+                        && !paging.refresh(serial, &mut record["data"])
+                    {
+                        record = json!({"type":"response","command":"get_messages","success":false,"error":"history refresh unavailable or superseded"});
+                        history = false;
+                    }
+                }
                 wire::response(&self.session, &request.id, record)
             }
             Some("extension_ui_response") => {

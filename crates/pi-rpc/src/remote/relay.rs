@@ -206,7 +206,12 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records). If the full history would
+//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   attach, large histories carry the newest page and `historyPage`
+//!   (generation, start, total, before/after cursors). Use host-only
+//!   `get_history_page` with a cursor, or `get_history_chunk` with a
+//!   placeholder's historyRef as ref and byte offset (initially 0).
+//!   A fresh history invalidates both. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
 //!   inside `record.data` for a successful `get_messages` response. Other
@@ -503,6 +508,7 @@ pub enum DeviceMessage {
     },
     Attach {
         session: String,
+        history_paging: bool,
     },
     Detach {
         session: String,
@@ -2044,6 +2050,7 @@ impl DeviceMessage {
             }
             "attach" => Self::Attach {
                 session: id(message, "session")?,
+                history_paging: message["historyPaging"] == true,
             },
             "detach" => Self::Detach {
                 session: id(message, "session")?,
@@ -2451,6 +2458,9 @@ pub fn desktop_record(mut record: Value, tag: u64) -> Option<Value> {
 /// Anything else goes as it is; an event that isn't a JSON object is
 /// refused.
 pub fn tagged_command(mut command: Value, tag: u64) -> Result<Value, String> {
+    if history_read(&command) {
+        return Err("history paging is unavailable".into());
+    }
     let Some(message) = command["message"].as_str() else {
         return Ok(command);
     };
@@ -3060,6 +3070,13 @@ impl std::io::Write for Budget {
     }
 }
 
+/// Exact JSON bytes when they fit; stop encoding as soon as the limit is exceeded.
+pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Option<usize> {
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
+}
+
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.
 pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
@@ -3143,6 +3160,21 @@ pub fn refused(reason: &str) -> Value {
 /// `attach`, from a device.
 pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
+}
+
+/// Desktop attachments opt in. Older hosts ignore the extra field.
+pub fn paged_attach(session: &str) -> Value {
+    let mut message = attach(session);
+    message["historyPaging"] = Value::Bool(true);
+    message
+}
+
+/// These are host reads, never commands for the agent.
+pub fn history_read(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some("get_history_page" | "get_history_chunk")
+    )
 }
 
 /// `detach`, from a device.
