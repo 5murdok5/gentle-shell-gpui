@@ -365,7 +365,7 @@ fn a_lost_connection_shows_reconnecting_and_reattaches_with_a_fresh_snapshot(
     until(cx, "the reattach", |cx| !reconnecting(&tab, cx));
     assert_eq!(
         server.seen("attach", cx),
-        vec![json!({"type": "attach", "session": SESSION})]
+        vec![json!({"type": "attach", "session": SESSION, "historyPaging": true})]
     );
     assert_eq!(named(&tab, cx).as_deref(), Some("hello"));
 }
@@ -416,7 +416,7 @@ fn assert_reattached(tab: &Entity<SessionView>, server: &mut Server, cx: &mut Vi
     });
     assert_eq!(
         server.seen("attach", cx),
-        vec![json!({"type": "attach", "session": SESSION})]
+        vec![json!({"type": "attach", "session": SESSION, "historyPaging": true})]
     );
 }
 
@@ -511,14 +511,18 @@ fn reconnect_with_closed(cx: &mut TestAppContext, closed: SessionInfo, expected:
 fn a_hidden_reconnect_does_not_wake_a_sleeping_session_closed_with_undo(cx: &mut TestAppContext) {
     let mut closed = hibernated(SESSION, "agent");
     closed.closed = true;
-    reconnect_with_closed(cx, closed, &[wire::attach("s2")]);
+    reconnect_with_closed(cx, closed, &[wire::paged_attach("s2")]);
 }
 
 #[gpui_kit::test]
 fn a_hidden_reconnect_still_attaches_an_awake_session_closed_with_undo(cx: &mut TestAppContext) {
     let mut closed = session(SESSION, "agent");
     closed.closed = true;
-    reconnect_with_closed(cx, closed, &[wire::attach(SESSION), wire::attach("s2")]);
+    reconnect_with_closed(
+        cx,
+        closed,
+        &[wire::paged_attach(SESSION), wire::paged_attach("s2")],
+    );
 }
 
 #[gpui_kit::test]
@@ -541,5 +545,5 @@ fn a_reconnect_still_attaches_when_the_peer_never_answers_list(cx: &mut TestAppC
     until(cx, "the fallback attach and snapshot", |cx| {
         !server.seen("attach", cx).is_empty() && !tab.read_with(cx, |tab, _| tab.reconnecting())
     });
-    assert_eq!(server.seen("attach", cx), vec![wire::attach(SESSION)]);
+    assert_eq!(server.seen("attach", cx), vec![wire::paged_attach(SESSION)]);
 }

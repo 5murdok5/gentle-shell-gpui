@@ -523,6 +523,22 @@ impl Transcript {
         }
     }
 
+    /// Replace only the persisted prefix. Live tools and a streaming answer
+    /// retain their identities even as the user loads earlier messages.
+    pub fn replace_history(&mut self, old_len: usize, mut history: Transcript) {
+        let start = old_len.min(self.items.len());
+        self.streaming = self
+            .streaming
+            .and_then(|ix| ix.checked_sub(start))
+            .map(|ix| history.items.len() + ix);
+        history.items.extend(self.items.drain(start..));
+        self.items = history.items;
+        self.dirty = Some(Dirty {
+            from: 0,
+            reset: true,
+        });
+    }
+
     /// Replace the conversation with persisted messages (`get_messages`).
     pub fn load_messages(&mut self, messages: &[Value]) {
         self.items.clear();

@@ -23,6 +23,7 @@ pub(crate) mod builtins;
 pub mod chat_width;
 mod events;
 mod fork;
+mod history;
 pub mod input_style;
 mod lifecycle;
 
@@ -167,6 +168,7 @@ pub struct SessionView {
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
+    history: history::History,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -554,6 +556,7 @@ impl SessionView {
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
+            history: Default::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,

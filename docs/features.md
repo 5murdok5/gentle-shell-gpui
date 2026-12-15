@@ -227,6 +227,8 @@ Extension notices go to a notification center instead of piling up as toasts; on
 
 ## The conversation
 
+**Reading a long conversation.** In Workspace and Machines, scroll up to load older messages and down to return to newer ones, including after `/resume`. Desktop keeps a few pages at a time. A large message can span several fragments. If a page fails, click the retry notice. With an older server or unavailable temporary storage, a very long conversation may show only its latest messages. This affects the view, not the saved conversation or the agent's context.
+
 ### Start screen — The rose, written in
 
 Gentle Shell's rose and pixel wordmark, written in like the terminal intro. It follows `banner.json` (`showRose`, `showTextLogo`, `color`).

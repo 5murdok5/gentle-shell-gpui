@@ -97,13 +97,21 @@ impl SessionView {
     }
 
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let answering = self.transcript.streaming_item();
-        let effects = self.transcript.apply(event);
-        if let Some(ix) = answering
-            && self.transcript.streaming_item() != Some(ix)
-        {
-            self.answer_finished(ix, cx);
-        }
+        let effects = if let Some(live) = self.history.detached() {
+            let effects = live.apply(event);
+            self.transcript.running = live.running;
+            self.transcript.last_usage = live.last_usage;
+            effects
+        } else {
+            let answering = self.transcript.streaming_item();
+            let effects = self.transcript.apply(event);
+            if let Some(ix) = answering
+                && self.transcript.streaming_item() != Some(ix)
+            {
+                self.answer_finished(ix, cx);
+            }
+            effects
+        };
         match event["type"].as_str() {
             Some("queue_update") => self.activity.queued = queued_count(event),
             Some("compaction_start") => {
@@ -146,6 +154,7 @@ impl SessionView {
                 }
             }
             Some(pi_rpc::remote::RECONNECTING) => {
+                self.history.invalidate();
                 self.reconnecting = true;
                 self.waking = None;
                 self.wake_asked = false;
@@ -158,7 +167,7 @@ impl SessionView {
             }
             Some("bash_execution_update") => {
                 if let (Some(index), Some(delta)) = (self.active_shell, event["delta"].as_str()) {
-                    self.transcript.shell_output(index, delta);
+                    self.live_transcript().shell_output(index, delta);
                 }
             }
             Some("tool_execution_start") => {
@@ -210,6 +219,7 @@ impl SessionView {
             _ => {}
         }
         if effects.settled {
+            self.bound_live_history(cx);
             self.activity.phase = None;
             self.activity.queued = 0;
             self.refresh_stats(cx);

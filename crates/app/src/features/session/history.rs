@@ -1,0 +1,467 @@
+//! A bounded projection of the host's immutable history. Paging never replays
+//! events, seeds the prompt picker or changes the live agent's context.
+use std::collections::VecDeque;
+
+use gentle_core::transcript::Transcript;
+use gpui_kit::{Context, SharedString};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{SessionView, state::Link};
+use crate::shared::language;
+
+const WINDOW: usize = 3;
+const PAGE_SIZE: usize = 50;
+
+#[derive(Clone, Deserialize)]
+struct Bounds {
+    generation: String,
+    total: u64,
+    start: u64,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Clone)]
+struct Fragment {
+    reference: String,
+    bytes: u64,
+    last: Option<u64>,
+    start: Option<u64>,
+    images: Vec<Value>,
+    previous: Option<u64>,
+    next: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(super) struct Page {
+    bounds: Bounds,
+    messages: Vec<Value>,
+    fragment: Option<Box<Fragment>>,
+}
+
+impl Page {
+    pub(super) fn parse(data: &Value) -> Option<Self> {
+        let bounds: Bounds = serde_json::from_value(data["historyPage"].clone()).ok()?;
+        let messages = data["messages"].as_array()?;
+        let end = bounds.start.checked_add(messages.len() as u64)?;
+        if !(1..=PAGE_SIZE).contains(&messages.len())
+            || end > bounds.total
+            || bounds.generation.is_empty()
+            || bounds.before.is_some() != (bounds.start > 0)
+            || bounds.after.is_some() != (end < bounds.total)
+        {
+            return None;
+        }
+        let fragment = if let [message] = messages.as_slice()
+            && let Some(bytes) = message["historyBytes"].as_u64()
+            && let Some(reference) = message["historyRef"].as_str()
+        {
+            let last = message["historyLast"].as_u64();
+            if last.is_some_and(|offset| offset >= bytes) {
+                return None;
+            }
+            let images = message["historyImages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                // The transcript parser handles both inline data and host references.
+                .filter(|block| block["type"] == "image")
+                .cloned()
+                .collect();
+            Some(Box::new(Fragment {
+                reference: reference.to_owned(),
+                bytes,
+                last,
+                start: None,
+                images,
+                previous: None,
+                next: None,
+            }))
+        } else {
+            None
+        };
+        Some(Self {
+            bounds,
+            messages: messages.clone(),
+            fragment,
+        })
+    }
+
+    fn end(&self) -> u64 {
+        self.bounds.start + self.messages.len() as u64
+    }
+
+    fn adjacent(&self, other: &Self, side: Side) -> bool {
+        self.bounds.generation == other.bounds.generation
+            && self.bounds.total == other.bounds.total
+            && match side {
+                Side::Before => other.end() == self.bounds.start,
+                Side::After => other.bounds.start == self.end(),
+                Side::Initial => false,
+            }
+    }
+
+    fn request(&self, side: Side) -> Option<Fetch> {
+        if let Some(fragment) = &self.fragment {
+            let offset = match side {
+                Side::Initial => Some(fragment.last.unwrap_or(0)),
+                Side::Before => fragment.previous,
+                Side::After => fragment.next,
+            };
+            if let Some(offset) = offset {
+                return Some(Fetch::Chunk(self.clone(), offset));
+            }
+        }
+        let cursor = match side {
+            Side::Before => &self.bounds.before,
+            Side::After => &self.bounds.after,
+            Side::Initial => return None,
+        };
+        cursor.clone().map(Fetch::Page)
+    }
+
+    fn fill(mut self, data: &Value, offset: u64) -> Option<Self> {
+        let text = data["text"].as_str()?;
+        let fragment = self.fragment.as_mut()?;
+        fragment.previous = data["previous"].as_u64();
+        fragment.next = data["next"].as_u64();
+        let end = offset.checked_add(text.len() as u64)?;
+        if text.is_empty()
+            || text.len() > 64 * 1024
+            || end > fragment.bytes
+            || fragment.next != (end < fragment.bytes).then_some(end)
+            || fragment
+                .last
+                .is_some_and(|last| offset > last || (offset == last) != fragment.next.is_none())
+            || fragment.start.is_some_and(|from| {
+                // The new fragment must link back to its neighbour.
+                if offset < from {
+                    fragment.next != Some(from)
+                } else {
+                    offset == from || fragment.previous != Some(from)
+                }
+            })
+            || data["start"].as_u64()? != offset
+            || fragment.previous.is_some() != (offset > 0)
+            || fragment.previous.is_some_and(|p| p >= offset)
+        {
+            return None;
+        }
+        fragment.start = Some(offset);
+        let role = if self.messages[0]["role"] == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        let mut content = vec![json!({"type":"text","text":text})];
+        if offset == 0 {
+            content.extend(fragment.images.iter().cloned());
+        }
+        self.messages[0] = json!({"role":role,"content":content});
+        Some(self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Before,
+    After,
+    Initial,
+}
+
+enum Fetch {
+    Page(String),
+    Chunk(Page, u64),
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    epoch: u64,
+    refreshing: bool,
+    refresh_on_return: bool,
+    pages: VecDeque<Page>,
+    projected: usize,
+    // When the newest page leaves the window the event reducer keeps going
+    // here, not in the older rows the reader is looking at.
+    detached: Option<Transcript>,
+    status: Option<SharedString>,
+    retry: Option<(Side, Fetch)>,
+}
+
+impl History {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            epoch: self.epoch.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn renewing_tail(&self) -> bool {
+        self.refresh_on_return && self.detached.is_none()
+    }
+
+    pub(super) fn begin_refresh(&mut self) -> u64 {
+        let epoch = self.invalidate();
+        self.refreshing = true;
+        epoch
+    }
+
+    pub(super) fn finish_refresh(&mut self, epoch: u64) -> bool {
+        if !self.current(epoch) {
+            return false;
+        }
+        self.refreshing = false;
+        true
+    }
+
+    pub(super) fn invalidate(&mut self) -> u64 {
+        self.refreshing = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.status = None;
+        self.retry = None;
+        self.epoch
+    }
+
+    pub(super) fn current(&self, epoch: u64) -> bool {
+        self.epoch == epoch
+    }
+
+    fn edge(&self, side: Side) -> Option<&Page> {
+        match side {
+            Side::Before => self.pages.front(),
+            _ => self.pages.back(),
+        }
+    }
+
+    fn project(&mut self, side: Side, page: Page, transcript: &mut Transcript) -> isize {
+        let old_len = self.projected;
+        let mut removed = None;
+        // Byte length is not a valid reverse cursor (UTF-8 boundaries).
+        // Older hosts without historyLast only provide offset zero.
+        // Leave the newer pages reloadable via 'after', never display them
+        // directly beside the first fragment with unread bytes in between.
+        let entering_fragment = side == Side::Before
+            && page.fragment.as_ref().is_some_and(|f| f.next.is_some())
+            && self
+                .pages
+                .front()
+                .is_some_and(|p| p.bounds.start != page.bounds.start);
+        let side = if entering_fragment {
+            Side::Initial
+        } else {
+            side
+        };
+        match side {
+            Side::Initial => self.pages.clear(),
+            Side::Before if self.pages.len() == WINDOW => {
+                self.pages.pop_back();
+            }
+            Side::After if self.pages.len() == WINDOW => removed = self.pages.pop_front(),
+            _ => {}
+        }
+        if side == Side::Before {
+            self.pages.push_front(page);
+        } else {
+            self.pages.push_back(page);
+        }
+        // Parse the whole window together: a tool call and its result can
+        // straddle the page seam. Item counts, unlike message counts, include tools.
+        let mut projection = Transcript::default();
+        let messages: Vec<_> = self
+            .pages
+            .iter()
+            .flat_map(|p| p.messages.iter().cloned())
+            .collect();
+        projection.load_messages(&messages);
+        self.projected = projection.items.len();
+        let mut prefix = Transcript::default();
+        let delta = if side == Side::Before {
+            prefix.load_messages(&self.pages[0].messages);
+            prefix.items.len() as isize
+        } else if let Some(removed) = removed {
+            prefix.load_messages(&removed.messages);
+            -(prefix.items.len() as isize)
+        } else {
+            0
+        };
+        let latest = self.pages.back().unwrap();
+        let at_end = latest.bounds.after.is_none()
+            && latest.fragment.as_ref().is_none_or(|f| f.next.is_none());
+        if at_end {
+            let prior = if let Some(live) = self.detached.take() {
+                *transcript = live;
+                0
+            } else {
+                old_len
+            };
+            transcript.replace_history(prior, projection);
+        } else {
+            if self.detached.is_none() {
+                let mut live = std::mem::take(transcript);
+                live.replace_history(old_len, Transcript::default());
+                self.detached = Some(live);
+            }
+            projection.running = self.detached.as_ref().unwrap().running;
+            *transcript = projection;
+        }
+        delta
+    }
+
+    pub(super) fn detached(&mut self) -> Option<&mut Transcript> {
+        self.detached.as_mut()
+    }
+}
+
+impl SessionView {
+    /// Shell rows belong to the same live tail as incoming agent events.
+    /// Paging is suspended while a shell is active, so its index stays valid.
+    pub(super) fn live_transcript(&mut self) -> &mut Transcript {
+        self.history.detached().unwrap_or(&mut self.transcript)
+    }
+
+    // After a settled turn, renew the snapshot instead of growing an
+    // unbounded suffix. While browsing, defer renewal (which retires the
+    // cursors) until we reach the newest page again.
+    pub(super) fn bound_live_history(&mut self, cx: &mut Context<Self>) {
+        if self.active_shell.is_some() || !matches!(self.link(), Some(Link::Remote(_))) {
+            return;
+        }
+        let (live, prefix) = match self.history.detached.as_mut() {
+            Some(live) => (live, 0),
+            None => (&mut self.transcript, self.history.projected),
+        };
+        let count = live.items.len().saturating_sub(prefix);
+        if count > PAGE_SIZE {
+            self.history.refresh_on_return = true;
+            // Keep the first row at the snapshot seam plus the newest page,
+            // even across repeated failed renewals.
+            if count > PAGE_SIZE + 1 {
+                let mut boundary = Transcript::default();
+                boundary.items.extend(live.items.drain(..=prefix));
+                live.replace_history(count - PAGE_SIZE - 1, boundary);
+            }
+        }
+        if self.history.renewing_tail() && !self.history.refreshing {
+            self.refresh_history(cx);
+        }
+    }
+
+    pub(super) fn install_history(&mut self, page: Option<Page>, cx: &mut Context<Self>) -> bool {
+        self.history.clear();
+        if !matches!(self.link(), Some(Link::Remote(_))) {
+            return false;
+        }
+        self.history.projected = self.transcript.items.len();
+        let Some(page) = page.filter(|p| p.bounds.after.is_none()) else {
+            return false;
+        };
+        self.history.pages.push_back(page);
+        self.fetch_edge(Side::Initial, cx);
+        true
+    }
+
+    pub(super) fn history_status(&self) -> Option<SharedString> {
+        self.history.status.clone()
+    }
+
+    pub(super) fn renewal_status(&mut self, cx: &mut Context<Self>) {
+        self.history.status = Some(if self.history.refreshing {
+            language::text(cx, "session.history.loading").into()
+        } else {
+            language::text(cx, "session.history.retry").into()
+        });
+    }
+
+    pub(super) fn history_retry(&mut self, cx: &mut Context<Self>) {
+        if let Some((side, fetch)) = self.history.retry.take() {
+            self.fetch_history(side, fetch, cx);
+        } else if self.history.renewing_tail() && self.history.status.is_some() {
+            self.bound_live_history(cx);
+        }
+    }
+
+    pub(super) fn history_scroll(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
+        let failed = self.history.retry.as_ref().map(|(side, _)| *side);
+        if self.history.refreshing
+            || (self.history.status.is_some() && failed.is_none())
+            || failed == Some(Side::Initial)
+            || self.reconnecting
+            || self.active_shell.is_some()
+        {
+            return;
+        }
+        if top && failed != Some(Side::Before) && self.fetch_edge(Side::Before, cx) {
+            return;
+        }
+        if bottom && failed != Some(Side::After) {
+            self.fetch_edge(Side::After, cx);
+        }
+    }
+
+    fn fetch_edge(&mut self, side: Side, cx: &mut Context<Self>) -> bool {
+        let Some(fetch) = self.history.edge(side).and_then(|page| page.request(side)) else {
+            return false;
+        };
+        self.fetch_history(side, fetch, cx);
+        true
+    }
+
+    fn fetch_history(&mut self, side: Side, fetch: Fetch, cx: &mut Context<Self>) {
+        if !matches!(self.link(), Some(Link::Remote(_))) {
+            return;
+        }
+        let command = match &fetch {
+            Fetch::Page(cursor) => json!({"type":"get_history_page","cursor":cursor}),
+            Fetch::Chunk(page, offset) => {
+                json!({"type":"get_history_chunk","ref":page.fragment.as_ref().unwrap().reference,"offset":offset})
+            }
+        };
+        let epoch = self.history.invalidate();
+        self.history.status = Some(language::text(cx, "session.history.loading").into());
+        cx.notify();
+        self.request(command, cx, move |this, result, cx| {
+            if !this.history.current(epoch) {
+                return;
+            }
+            this.history.status = None;
+            let page = result
+                .ok()
+                .filter(|_| this.active_shell.is_none())
+                .and_then(|data| match &fetch {
+                    Fetch::Page(_) => Page::parse(&data).filter(|p| {
+                        this.history
+                            .edge(side)
+                            .is_some_and(|edge| edge.adjacent(p, side))
+                    }),
+                    Fetch::Chunk(page, offset) => page.clone().fill(&data, *offset),
+                });
+            let Some(page) = page else {
+                this.history.status = Some(language::text(cx, "session.history.retry").into());
+                this.history.retry = Some((side, fetch));
+                return;
+            };
+            if matches!(fetch, Fetch::Page(_))
+                && let Some(fragment) = &page.fragment
+            {
+                // Enter at the seam shared with the existing window.
+                let offset = if side == Side::Before {
+                    fragment.last.unwrap_or(0)
+                } else {
+                    0
+                };
+                this.fetch_history(side, Fetch::Chunk(page, offset), cx);
+                return;
+            }
+            this.history_capture_anchor();
+            let delta = this.history.project(side, page, &mut this.transcript);
+            this.history_restore_anchor(delta, cx);
+            if this.history.refresh_on_return
+                && this.history.detached.is_none()
+                && !this.transcript.running
+            {
+                this.bound_live_history(cx);
+            }
+        });
+    }
+}

@@ -1053,18 +1053,52 @@ impl SessionView {
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
-        self.request(json!({"type": "get_messages"}), cx, |this, result, cx| {
-            let omitted = result.as_ref().ok().and_then(|data| {
-                let messages = data["messages"].as_array()?;
-                (data["omittedMessages"].as_u64()? > 0).then_some(messages.is_empty())
-            });
-            this.messages_answered(result);
-            if let Some(empty) = omitted {
-                this.note_omitted_history(empty, cx);
-            }
-        });
+        self.refresh_history(cx);
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
+    }
+
+    pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.history.begin_refresh();
+        if self.history.renewing_tail() {
+            self.renewal_status(cx);
+        }
+        self.request(
+            json!({"type": "get_messages"}),
+            cx,
+            move |this, result, cx| {
+                if !this.history.finish_refresh(epoch) {
+                    return;
+                }
+                let data = result.as_ref().ok();
+                let page = data.and_then(super::history::Page::parse);
+                let omitted = data.and_then(|data| {
+                    let messages = data["messages"].as_array()?;
+                    (data["omittedMessages"].as_u64()? > 0).then_some(messages.is_empty())
+                });
+                if this.history.renewing_tail()
+                    && !data.is_some_and(|d| {
+                        d["messages"].as_array().is_some_and(|m| !m.is_empty())
+                            && (!d["historyPage"].is_object() || page.is_some())
+                            && omitted.is_none()
+                    })
+                {
+                    this.renewal_status(cx);
+                    return;
+                }
+                let answered = data.is_some_and(|d| d["messages"].is_array());
+                this.messages_answered(result);
+                if answered
+                    && !this.install_history(page, cx)
+                    && let Some(empty) = omitted
+                {
+                    this.note_incomplete_history(
+                        empty,
+                        language::text(cx, "session.history.omitted"),
+                    );
+                }
+            },
+        );
     }
 
     /// What `get_state` says of the model, thinking, name and compaction.
@@ -1090,8 +1124,8 @@ impl SessionView {
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         // The relay can lose the connection before the UI drains its queue.
         // Leave startup actions for the attachment that can accept them.
-        if self.awaiting_workspace_snapshot
-            && let Some(Link::Remote(session)) = self.link()
+        if let Some(Link::Remote(session)) = self.link()
+            && (self.awaiting_workspace_snapshot || snapshot["attachment"].is_u64())
             && !session.current_snapshot(snapshot)
         {
             return;
@@ -1157,8 +1191,16 @@ impl SessionView {
                 self.transcript.touch_all();
             }
         }
-        if omitted > 0 {
-            self.note_omitted_history(all.is_none_or(Vec::is_empty), cx);
+        if !self.install_history(super::history::Page::parse(snapshot), cx) {
+            let empty = all.is_none_or(Vec::is_empty);
+            if snapshot["historyError"] == "paging_unavailable" {
+                self.note_incomplete_history(
+                    empty,
+                    language::text(cx, "session.history.unavailable"),
+                );
+            } else if omitted > 0 {
+                self.note_incomplete_history(empty, language::text(cx, "session.history.omitted"));
+            }
         }
         self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
         self.refresh_models(cx);
@@ -1171,15 +1213,12 @@ impl SessionView {
         }
     }
 
-    fn note_omitted_history(&mut self, empty: bool, cx: &Context<Self>) {
+    fn note_incomplete_history(&mut self, empty: bool, warning: String) {
         // An ordinary empty reply leaves the previous view alone.
         if empty {
             self.transcript.load_messages(&[]);
         }
-        self.transcript.notice(
-            NoticeLevel::Warning,
-            language::text(cx, "session.history.omitted"),
-        );
+        self.transcript.notice(NoticeLevel::Warning, warning);
     }
 
     /// The backend's `get_messages` `result`. Its answer is the

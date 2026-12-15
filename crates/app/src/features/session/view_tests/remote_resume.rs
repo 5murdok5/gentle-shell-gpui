@@ -580,6 +580,598 @@ fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn paged_history_unavailable_warns_once_on_attach_and_reconnect(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let mut snapshot = relay::snapshot(
+        "7",
+        json!([{"role":"user","content":"latest"}]),
+        json!({}),
+        vec![],
+    );
+    snapshot["historyError"] = json!("paging_unavailable");
+    let answer = |message: &Value| {
+        if message["type"] == "attach" {
+            vec![snapshot.clone()]
+        } else {
+            studio(message)
+        }
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let check = |cx: &mut VisualTestContext, empty: bool| {
+        view.read_with(cx, |view,_| {
+            let (last, messages) = view.transcript.items.split_last().unwrap();
+            assert!(matches!(last,Item::Notice{level:NoticeLevel::Warning,text} if text=="Couldn’t load the full conversation. Some messages may be missing."));
+            if empty {assert!(messages.is_empty());} else {
+                assert!(matches!(messages,[Item::User{text,..}] if text=="latest"));
+            }
+        });
+    };
+    check(cx, false);
+    snapshot["omittedMessages"] = json!(2);
+    for empty in [false, true, true] {
+        if empty {
+            snapshot["messages"] = json!([]);
+        }
+        played.session.deliver(&snapshot);
+        played.play(&view, cx, &studio, |_| true);
+        check(cx, empty);
+    }
+}
+
+fn five_pages() -> impl Fn(&Value) -> Vec<Value> {
+    let page = |i: u64| {
+        json!({
+            "messages":[{"role":"user","content":i.to_string()}],
+            "historyPage":{"generation":"a","total":5,"start":i,
+                "before":i.checked_sub(1).map(|p|p.to_string()),"after":(i<4).then(||(i+1).to_string())}
+        })
+    };
+    move |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]
+                .as_object_mut()
+                .unwrap()
+                .extend(page(4).as_object().unwrap().clone());
+        } else if message["command"]["type"] == "get_history_page" {
+            replies[0]["record"]["data"] = page(
+                message["command"]["cursor"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        replies
+    }
+}
+
+#[gpui::test]
+fn failed_edge_allows_return_to_latest(cx: &mut TestAppContext) {
+    history_failure(cx, false);
+}
+
+#[gpui::test]
+fn failed_renewal_keeps_live_boundary_until_retry_succeeds(cx: &mut TestAppContext) {
+    history_failure(cx, true);
+}
+
+fn history_failure(cx: &mut TestAppContext, overflow: bool) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    let idle = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.history_status().is_none());
+    let retry = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            v.history_status().as_deref() == Some("Couldn’t load messages. Click to retry.")
+        })
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    for _ in 0..3 {
+        view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+        played.play(&view, cx, &answer, idle);
+    }
+    if overflow {
+        view.update_in(cx, |v, window, cx| {
+            let rows = (0..51).map(|i| {
+                Incoming::Event(json!({"type":"message_start",
+                    "message":{"role":"user","content":format!("live{i}")}}))
+            });
+            v.handle_batch(rows, window, cx);
+            v.bound_live_history(cx);
+        });
+    } else {
+        view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+        played.play(&view, cx, &studio, retry);
+        view.update(cx, |v, cx| {
+            v.history_scroll(true, false, cx);
+            assert_eq!(
+                v.history_status().as_deref(),
+                Some("Couldn’t load messages. Click to retry.")
+            );
+        });
+    }
+    view.update(cx, |v, cx| {
+        v.history_scroll(false, true, cx);
+        v.history_scroll(true, false, cx);
+    });
+    played.play(&view, cx, &answer, |cx| {
+        if overflow { retry(cx) } else { idle(cx) }
+    });
+    if !overflow {
+        assert!(idle(cx));
+        view.read_with(cx, |v, _| {
+            assert!(
+                matches!(v.transcript.items.last(), Some(Item::User { text, .. }) if text == "4")
+            );
+        });
+        return;
+    }
+    for attempt in 0..2 {
+        if attempt == 1 {
+            view.update(cx, |v, cx| v.history_retry(cx));
+            played.play(&view, cx, &studio, retry);
+        }
+        view.read_with(cx, |v, _| {
+            assert!(matches!(&v.transcript.items[3], Item::User { text, .. } if text == "live0"));
+            assert_eq!(v.transcript.items.len(), 54);
+        });
+        assert!(retry(cx));
+    }
+    view.update(cx, |v, cx| v.history_retry(cx));
+    let renewed = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] =
+                json!({"messages":[{"role":"user","content":"renewed"}]});
+        }
+        replies
+    };
+    played.play(&view, cx, &renewed, idle);
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "renewed"));
+    });
+    assert_eq!(
+        played
+            .sent
+            .iter()
+            .filter(|m| m["command"]["type"] == "get_messages")
+            .count(),
+        3
+    );
+}
+
+#[gpui::test]
+fn paged_history_round_trip_preserves_live_messages(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_pages();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let visible = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.transcript
+                .items
+                .iter()
+                .map(|item| match item {
+                    Item::User { text, .. } => text.as_str(),
+                    _ => panic!("unexpected history item"),
+                })
+                .collect::<String>()
+        })
+    };
+    assert_eq!(visible(cx), "4");
+    for (older, expected) in [
+        (true, "34"),
+        (true, "234"),
+        (true, "123"),
+        (true, "012"),
+        (false, "123"),
+        (false, "234live"),
+    ] {
+        view.update(cx, |view, cx| {
+            view.history_scroll(older, !older, cx);
+            view.history_scroll(older, !older, cx);
+        });
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| view.history_status().is_none())
+        });
+        assert_eq!(visible(cx), expected);
+        if expected == "012" {
+            view.update_in(cx, |view, window, cx| {
+                view.handle_batch(
+                    [Incoming::Event(
+                        json!({"type":"message_start","message":{"role":"user","content":"live"}}),
+                    )],
+                    window,
+                    cx,
+                )
+            });
+            assert_eq!(visible(cx), expected);
+        }
+    }
+    assert_eq!(
+        played
+            .sent
+            .iter()
+            .filter(|m| m["command"]["type"] == "get_history_page")
+            .count(),
+        6
+    );
+}
+
+#[gpui::test]
+fn paged_history_newest_giant_preserves_mixed_images(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["historyPage"] =
+                json!({"generation":"a","total":1,"start":0,"before":null,"after":null});
+            replies[0]["messages"] = json!([{"role":"user","content":"…","historyRef":"r","historyBytes":65537,"historyLast":65536,"historyImages":[{"type":"image","mimeType":"image/png","data":"AAAA"},{"type":"image","mimeType":"image/png","ref":"image-a"}]}]);
+        } else if message["command"]["type"] == "get_history_chunk" {
+            replies[0]["record"]["data"] = match message["command"]["offset"].as_u64().unwrap() {
+                65536 => json!({"start":65536,"text":"z","previous":0,"next":null}),
+                0 => json!({"start":0,"text":"x".repeat(65536),"previous":null,"next":65536}),
+                _ => panic!("unexpected offset"),
+            };
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| {
+        probed(&view, cx) && view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        let [Item::User { images, .. }, Item::User { images: tail, .. }] =
+            v.transcript.items.as_slice()
+        else {
+            panic!("expected two fragments")
+        };
+        assert_eq!(images.len(), 2);
+        assert_eq!(&*images[0].data, "AAAA");
+        assert_eq!(images[1].reference.as_deref(), Some("image-a"));
+        assert!(tail.is_empty());
+    });
+}
+
+#[gpui::test]
+fn paged_history_keeps_shell_output_at_the_live_end(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let page = |start: u64| {
+        let messages: Vec<_> = (start..start + 50)
+            .map(|i| json!({"role":"user","content":i.to_string()}))
+            .collect();
+        json!({"messages":messages,"historyPage":{"generation":"a","total":200,"start":start,
+            "before":start.checked_sub(50).map(|p|p.to_string()),"after":(start<150).then(||(start+50).to_string())}})
+    };
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        let command = &message["command"];
+        if message["type"] == "attach" {
+            replies[0]
+                .as_object_mut()
+                .unwrap()
+                .extend(page(150).as_object().unwrap().clone());
+        } else if command["type"] == "get_history_page" {
+            replies[0]["record"]["data"] =
+                page(command["cursor"].as_str().unwrap().parse().unwrap());
+        } else if command["type"] == "bash" {
+            assert_eq!(command["command"], "echo sentinel");
+            replies[0]["record"]["data"] = json!({"output":"sentinel","exitCode":0});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let scroll = |played: &mut Played, cx: &mut VisualTestContext, older: bool| {
+        view.update(cx, |v, cx| v.history_scroll(older, !older, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    };
+    for _ in 0..3 {
+        scroll(&mut played, cx, true);
+    }
+    view.update(cx, |v, cx| v.run_text("!echo sentinel".into(), cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| !v.is_running_shell())
+    });
+    for _ in 0..2 {
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.last(),Some(Item::User{text,..}) if text=="149"))
+        });
+        scroll(&mut played, cx, false);
+        view.read_with(cx,|v,_| {
+            assert_eq!(v.transcript.items.len(),151);
+            assert!(matches!(&v.transcript.items[149..], [Item::User{text,..}, Item::Shell{command,output,exit_code:Some(0),running:false}] if text=="199" && command=="echo sentinel" && output=="sentinel"));
+        });
+        scroll(&mut played, cx, true);
+    }
+    view.update_in(cx, |v, window, cx| {
+        v.run_text("!echo sentinel".into(), cx);
+        v.handle_batch(
+            [Incoming::Event(
+                json!({"type":"bash_execution_update","delta":"sentinel\n"}),
+            )],
+            window,
+            cx,
+        );
+    });
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| !v.is_running_shell())
+    });
+    scroll(&mut played, cx, false);
+    view.read_with(cx,|v,_|assert!(matches!(&v.transcript.items[150..], [Item::Shell{output:first,..},Item::Shell{output:second,..}] if first=="sentinel" && second=="sentinel\n")));
+    // While an attached shell owns its row index, scrolling must not evict it.
+    view.update(cx, |v, cx| {
+        v.run_text("!echo sentinel".into(), cx);
+        v.history_scroll(true, false, cx);
+        assert!(v.history_status().is_none());
+    });
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| !v.is_running_shell())
+    });
+    scroll(&mut played, cx, true);
+    scroll(&mut played, cx, false);
+    view.read_with(cx,|v,_| {
+        assert_eq!(v.transcript.items.len(),153);
+        assert!(matches!(v.transcript.items.last(),Some(Item::Shell{output,running:false,exit_code:Some(0),..}) if output=="sentinel"));
+    });
+}
+
+#[gpui::test]
+fn paged_history_reads_every_fragment_then_returns_to_latest(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let newest = json!({"messages":[{"role":"user","content":"latest"}],"historyPage":{"generation":"a","total":2,"start":1,"before":"older","after":null}});
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]
+                .as_object_mut()
+                .unwrap()
+                .extend(newest.as_object().unwrap().clone());
+        } else if message["command"]["type"] == "get_history_page" {
+            replies[0]["record"]["data"] = if message["command"]["cursor"] == "older" {
+                json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":6}],"historyPage":{"generation":"a","total":2,"start":0,"before":null,"after":"newer"}})
+            } else {
+                newest.clone()
+            };
+        } else if message["command"]["type"] == "get_history_chunk" {
+            assert_eq!(message["command"]["ref"], "r");
+            replies[0]["record"]["data"] = match message["command"]["offset"].as_u64().unwrap() {
+                0 => json!({"start":0,"text":"é","previous":null,"next":2}),
+                2 => json!({"start":2,"text":"abcd","previous":0,"next":null}),
+                _ => panic!("unexpected offset"),
+            };
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    for (older, expected) in [(true, "é"), (false, "éabcd"), (false, "éabcdlatest")] {
+        view.update(cx, |view, cx| view.history_scroll(older, !older, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| view.history_status().is_none())
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.transcript
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        Item::User { text, .. } => text.as_str(),
+                        _ => panic!("unexpected item"),
+                    })
+                    .collect::<String>(),
+                expected
+            )
+        });
+    }
+}
+
+#[gpui::test]
+fn paged_history_crosses_giant_in_both_directions(cx: &mut TestAppContext) {
+    cross_giant(cx, false);
+}
+
+#[gpui::test]
+fn paged_history_opens_newest_giant_at_the_end(cx: &mut TestAppContext) {
+    cross_giant(cx, true);
+}
+
+fn cross_giant(cx: &mut TestAppContext, giant_last: bool) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let last = if giant_last { 3 } else { 4 };
+    let page = |i: u64| {
+        let message = if i == 3 {
+            let mut placeholder = json!({"role":"user","content":"…","historyRef":"r","historyBytes":7,"historyLast":6});
+            if giant_last {
+                placeholder["role"] = json!("assistant");
+            } else {
+                placeholder["historyImages"] = json!([{"type":"image","mimeType":"image/png","ref":"image-a"},
+                           {"type":"image","mimeType":"image/jpeg","data":"YWJj"}]);
+            }
+            placeholder
+        } else {
+            json!({"role":"user","content":i.to_string()})
+        };
+        json!({"messages":[message],"historyPage":{"generation":"a","total":last+1,"start":i,
+            "before":i.checked_sub(1).map(|p|p.to_string()),"after":(i<last).then(||(i+1).to_string())}})
+    };
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        let command = &message["command"];
+        if message["type"] == "attach" {
+            replies[0]
+                .as_object_mut()
+                .unwrap()
+                .extend(page(last).as_object().unwrap().clone());
+        } else if command["type"] == "get_history_page" {
+            replies[0]["record"]["data"] =
+                page(command["cursor"].as_str().unwrap().parse().unwrap());
+        } else if command["type"] == "get_history_chunk" {
+            assert_eq!(command["ref"], "r");
+            replies[0]["record"]["data"] = match command["offset"].as_u64().unwrap() {
+                0 => json!({"start":0,"text":"é","previous":null,"next":2}),
+                2 => json!({"start":2,"text":"🌊","previous":0,"next":6}),
+                6 => json!({"start":6,"text":"z","previous":2,"next":null}),
+                _ => panic!("invalid UTF-8 fragment offset"),
+            };
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| {
+        probed(&view, cx) && view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let visible = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            v.transcript
+                .items
+                .iter()
+                .map(|item| match item {
+                    Item::User { text, images } => {
+                        if text == "é" {
+                            assert_eq!(images.len(), 2);
+                            assert_eq!(images[0].reference.as_deref(), Some("image-a"));
+                            assert_eq!(images[1].mime_type, "image/jpeg");
+                            assert_eq!(&*images[1].data, "YWJj");
+                            assert!(images[1].reference.is_none());
+                        } else {
+                            assert!(images.is_empty());
+                        }
+                        if giant_last {
+                            assert!(text.parse::<u64>().is_ok(), "assistant rendered as user");
+                        }
+                        text.as_str()
+                    }
+                    Item::Assistant {
+                        blocks,
+                        streaming: false,
+                        ..
+                    } if giant_last => {
+                        let [gentle_core::transcript::Block::Text(text)] = blocks.as_slice() else {
+                            panic!("expected native assistant text")
+                        };
+                        text.as_str()
+                    }
+                    _ => panic!("unexpected history item"),
+                })
+                .collect::<String>()
+        })
+    };
+    let mut scroll = |older, expected: &str| {
+        view.update(cx, |v, cx| v.history_scroll(older, !older, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        assert_eq!(visible(cx), expected);
+    };
+    if giant_last {
+        scroll(false, "z");
+        scroll(true, "🌊z");
+    } else {
+        scroll(true, "z4");
+        scroll(true, "🌊z4");
+    }
+    for expected in ["é🌊z", "2é🌊", "12é", "012", "012"] {
+        scroll(true, expected);
+    }
+    for expected in ["12é", "2é🌊", "é🌊z"] {
+        scroll(false, expected);
+    }
+    if !giant_last {
+        scroll(false, "🌊z4");
+    }
+    scroll(false, if giant_last { "é🌊z" } else { "🌊z4" });
+    assert_eq!(
+        played
+            .sent
+            .iter()
+            .filter_map(|m| m["command"]["offset"].as_u64())
+            .collect::<Vec<_>>(),
+        [6, 2, 0, 0, 2, 6]
+    );
+}
+
+#[gpui::test]
+fn paged_history_rejects_mismatched_results_and_late_refresh(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!([{"role":"user","content":"original"}]);
+            replies[0]["historyPage"] =
+                json!({"generation":"a","total":2,"start":1,"before":"older","after":null});
+        } else if message["command"]["type"] == "get_history_page" {
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"user","content":"wrong"}],"historyPage":{"generation":"b","total":2,"start":0,"before":null,"after":"newer"}});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update(cx, |view, cx| view.history_scroll(true, false, cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |view, _| {
+            view.history_status().as_deref() == Some("Couldn’t load messages. Click to retry.")
+        })
+    });
+    view.read_with(cx, |view, _| {
+        assert!(matches!(&view.transcript.items[..],[Item::User{text,..}] if text=="original"))
+    });
+    let held = RefCell::new(Vec::new());
+    let hold = |message: &Value| {
+        let mut replies = studio(message);
+        if matches!(
+            message["command"]["type"].as_str(),
+            Some("get_history_page" | "get_messages")
+        ) {
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"user","content":"late"}],"historyPage":{"generation":"a","total":2,"start":0,"before":null,"after":"newer"}});
+            held.borrow_mut().push(replies.remove(0));
+        }
+        replies
+    };
+    view.update(cx, |view, cx| {
+        view.history_retry(cx);
+        view.refresh_state(cx);
+    });
+    played.play(&view, cx, &hold, |_| held.borrow().len() == 2);
+    played.session.deliver(&relay::snapshot(
+        "7",
+        json!([{"role":"user","content":"new"}]),
+        json!({}),
+        vec![],
+    ));
+    played.play(&view, cx, &studio, |cx| {
+        view.read_with(
+            cx,
+            |view, _| matches!(&view.transcript.items[..],[Item::User{text,..}] if text=="new"),
+        )
+    });
+    for reply in held.into_inner() {
+        played.session.deliver(&reply);
+    }
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(view.history_status().is_none());
+        assert!(matches!(&view.transcript.items[..],[Item::User{text,..}] if text=="new"));
+    });
+}
+
 /// `/resume` on `view` says why it lists nothing, naming [`MACHINE`], and
 /// never reads this computer's session files instead.
 fn names_the_machine(view: &Entity<SessionView>, cx: &mut VisualTestContext) {

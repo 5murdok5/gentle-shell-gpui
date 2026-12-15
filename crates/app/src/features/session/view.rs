@@ -236,6 +236,49 @@ impl SessionView {
         self.transcript.items.is_empty() && self.live.pending.is_none()
     }
 
+    /// Capture at projection time, not request time: the reader may still
+    /// be scrolling while a page is in flight. Row zero is the header.
+    pub(super) fn history_capture_anchor(&mut self) {
+        let mut top = self.list.state().logical_scroll_top();
+        top.item_ix = top.item_ix.max(1);
+        self.list.history_anchor = Some(top);
+    }
+
+    pub(super) fn history_restore_anchor(&mut self, row_delta: isize, cx: &mut Context<Self>) {
+        let count = self.transcript.items.len();
+        let retained = |ix: usize| ix.checked_add_signed(row_delta).filter(|&ix| ix < count);
+        // Folds change row heights too. Keep them on the surviving items,
+        // never on the unrelated items now occupying their old indices.
+        self.expanded = self
+            .expanded
+            .drain()
+            .filter_map(|key| {
+                retained(key >> 16).map(|ix| fold_key(ix, (key >> 2) & 0x3fff, key & 3))
+            })
+            .collect();
+        let code = std::mem::take(&mut self.expanded_code);
+        self.live.glide = None;
+        self.live.rail_thumb = None;
+        self.live.rail_content = None;
+        // Consume the projection's reset and invalidate the old row caches
+        // before scrolling; otherwise the next render resets the anchor.
+        self.sync_view(cx);
+        self.expanded_code = code
+            .into_iter()
+            .filter_map(|(ix, block, part)| retained(ix).map(|ix| (ix, block, part)))
+            .collect();
+        if let Some(mut top) = self.list.history_anchor.take() {
+            if let Some(ix) = retained(top.item_ix - 1) {
+                top.item_ix = ix + 1;
+            } else {
+                top.item_ix = if row_delta < 0 { 0 } else { count };
+                top.offset_in_item = px(0.);
+            }
+            self.list.state().scroll_to(top);
+        }
+        cx.notify();
+    }
+
     /// Bring everything derived from the transcript up to date: Markdown,
     /// live spans, decoded images, card data, generative UI surfaces and
     /// the list's measurements. Only items from the first changed one on
@@ -2629,7 +2672,7 @@ impl Render for SessionView {
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
         self.watch_surfaces(window, cx);
-        self.step_glide(window);
+        self.step_glide(window, cx);
         // Timed effects (the composer's, answers fading) ask for each next
         // frame only while they play.
         let composing = self.composer_animating();
@@ -2739,7 +2782,13 @@ impl Render for SessionView {
                         .min_h_0()
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
-                        .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            this.on_user_scroll(cx);
+                            this.page_on_scroll(
+                                event.delta.pixel_delta(window.line_height()).y,
+                                cx,
+                            );
+                        }))
                         // A plain click on the conversation's text takes the
                         // keyboard into that text view, where typing goes
                         // nowhere: it goes back to the composer (or the
@@ -2778,6 +2827,31 @@ impl Render for SessionView {
                                 ),
                         )
                         .children(self.render_rail(&scroll, cx))
+                        // Outside the list: showing progress must not move its rows.
+                        .children(self.history_status().map(|status| {
+                            h_flex()
+                                .absolute()
+                                .top_2()
+                                .left_4()
+                                .right_4()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("history-status")
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(ui::popover_bg())
+                                        .text_color(ui::fg())
+                                        .text_sm()
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.history_retry(cx)),
+                                        )
+                                        .child(status),
+                                )
+                        }))
                         // Text fades out as it reaches the composer, after
                         // Tern's, instead of cutting off on a hard edge. As
                         // tall as the column's bottom padding, so the last
