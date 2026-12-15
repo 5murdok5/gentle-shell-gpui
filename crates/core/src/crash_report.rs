@@ -45,14 +45,32 @@ pub fn run_entries<'a>(log: &'a str, since: &str, pid: u32) -> Vec<&'a str> {
                 .and_then(|rest| rest.split(' ').next())
                 .is_some_and(|stamp| stamp >= since)
                 && entry_pid(entry) == Some(pid)
+                && by_app(entry)
         })
         .collect()
 }
 
-/// The process an entry records (`… pid <n>` ending its first line);
-/// `None` for entries written before the log recorded it.
+/// The process an entry records (`… pid <n>` ending its first line, then
+/// `command` for one of the agents' commands); `None` for entries written
+/// before the log recorded it.
 pub fn entry_pid(entry: &str) -> Option<u32> {
-    entry.lines().next()?.rsplit_once(" pid ")?.1.parse().ok()
+    process(entry)?.split(' ').next()?.parse().ok()
+}
+
+/// Whether the app itself wrote `entry`, not one of its agents' commands.
+/// Entries from before the log said are nobody's.
+pub fn by_app(entry: &str) -> bool {
+    process(entry).is_some_and(|process| !process.ends_with(" command"))
+}
+
+/// What follows ` pid ` in an entry's first line.
+fn process(entry: &str) -> Option<&str> {
+    Some(entry.lines().next()?.rsplit_once(" pid ")?.1)
+}
+
+/// The newest entry the app itself wrote.
+pub fn latest_by_app(log: &str) -> Option<&str> {
+    entries(log).into_iter().rev().find(|entry| by_app(entry))
 }
 
 /// The process a Windows Error Reporting file (`Report.wer`, decoded) is
@@ -339,12 +357,13 @@ impl CrashReport {
 
     /// The whole report, as the issue's Markdown (what the clipboard gets).
     pub fn text(&self) -> String {
-        self.body(None)
+        self.body(None, None)
     }
 
     /// The issue's Markdown, each backtrace and the system's report cut to
-    /// `frames` lines (`None`: whole).
-    fn body(&self, frames: Option<usize>) -> String {
+    /// `frames` lines and each panic message to `message` characters
+    /// (`None`: whole).
+    fn body(&self, frames: Option<usize>, message: Option<usize>) -> String {
         let panics: Vec<Panic> = self.panics.iter().filter_map(|e| parse_entry(e)).collect();
         let crashed = panics.last();
         let mut out = String::from(
@@ -397,10 +416,19 @@ impl CrashReport {
             } else {
                 format!("### Earlier panic in the same run ({})", n + 1)
             };
+            let length = panic.message.chars().count();
+            let text = match message.filter(|&keep| keep < length) {
+                Some(keep) => format!(
+                    "{}\n… {} more characters (in the full report)",
+                    panic.message.chars().take(keep).collect::<String>(),
+                    length - keep
+                ),
+                None => panic.message.clone(),
+            };
             out.push_str(&format!(
-                "\n{heading}\n\n- **Message:**\n\n```text\n{}\n```\n\n\
+                "\n{heading}\n\n- **Message:**\n\n```text\n{text}\n```\n\n\
                  - **Location:** `{}`\n- **Thread:** `{}`\n- **When:** {}\n",
-                panic.message, panic.location, panic.thread, panic.stamp
+                panic.location, panic.thread, panic.stamp
             ));
             if let Some(base) = panic.image_base {
                 out.push_str(&format!("- **Image base:** `{base}`\n"));
@@ -446,56 +474,79 @@ impl CrashReport {
         out
     }
 
-    /// The body to review before it goes in the "new issue" link: the
-    /// whole report when the link fits in `max` bytes with `title`, else
-    /// with backtraces and the system's report cut until it does (the rest
-    /// of the report always goes).
+    /// The body to review before it goes in the "new issue" link with
+    /// `title`: what the link will carry, unchanged, unless the person edits
+    /// it. The whole report when it fits in `max` bytes; else backtraces and
+    /// the system's report are cut, then panic messages, then the end, until
+    /// it does. *Copy full report* keeps the rest.
     pub fn issue_body(&self, title: &str, max: usize) -> String {
         let fixed = issue_prefix(title).len();
         let fits = |body: &str| fixed + encode(body).len() <= max;
-        let whole = self.body(None);
+        let whole = self.body(None, None);
         if fits(&whole) {
             return whole;
         }
-        let mut body = String::new();
-        for frames in [60, 40, 25, 15, 8, 4, 0] {
-            body = self.body(Some(frames));
+        let trimmed = |frames, message| {
+            let mut body = self.body(Some(frames), message);
             body.push_str(&format!("\n{TRIMMED}\n"));
+            body
+        };
+        let tries = [60, 40, 25, 15, 8, 4, 0]
+            .map(|frames| (frames, None))
+            .into_iter()
+            .chain([1000, 300, 100].map(|keep| (0, Some(keep))));
+        let mut body = String::new();
+        for (frames, message) in tries {
+            body = trimmed(frames, message);
             if fits(&body) {
-                break;
+                return body;
             }
         }
-        // Still too long (a huge panic message): `issue_link` cuts it.
-        body
+        // Long lines even so: keep its beginning.
+        let notice = format!("\n{TRIMMED}\n");
+        let budget = max.saturating_sub(fixed + encode(&notice).len());
+        fit(&body, budget).to_string() + &notice
     }
 }
+
+/// The longest GitHub accepts for an issue's title, in characters.
+pub const TITLE_LIMIT: usize = 256;
 
 /// The start of a "new issue" link with `title`, up to its body.
 fn issue_prefix(title: &str) -> String {
     format!("{ISSUES}?title={}&body=", encode(title))
 }
 
+/// The longest beginning of `text`, on whole characters, whose encoding
+/// takes at most `budget` bytes.
+fn fit(text: &str, budget: usize) -> &str {
+    let mut used = 0;
+    let mut buffer = [0; 4];
+    for (at, character) in text.char_indices() {
+        used += encode(character.encode_utf8(&mut buffer)).len();
+        if used > budget {
+            return &text[..at];
+        }
+    }
+    text
+}
+
 /// The "new issue" link with `title` and `body`: exactly what the person
-/// reviewed. A body that doesn't fit in `max` bytes is cut, on whole
-/// characters, and says so; nothing is added that they didn't see.
-pub fn issue_link(title: &str, body: &str, max: usize) -> String {
+/// reviewed. A body edited past `max` bytes is cut, on whole characters,
+/// and says so. `None` when the title is longer than GitHub takes
+/// ([`TITLE_LIMIT`]), for the person to shorten it.
+pub fn issue_link(title: &str, body: &str, max: usize) -> Option<String> {
+    if title.chars().count() > TITLE_LIMIT {
+        return None;
+    }
     let fixed = issue_prefix(title);
     let whole = encode(body);
     if fixed.len() + whole.len() <= max {
-        return fixed + &whole;
+        return Some(fixed + &whole);
     }
-    let notice = encode(&format!("\n{TRIMMED}\n"));
-    let budget = max.saturating_sub(fixed.len() + notice.len());
-    let mut cut = String::with_capacity(budget);
-    let mut buffer = [0; 4];
-    for character in body.chars() {
-        let encoded = encode(character.encode_utf8(&mut buffer));
-        if cut.len() + encoded.len() > budget {
-            break;
-        }
-        cut.push_str(&encoded);
-    }
-    fixed + &cut + &notice
+    let notice = format!("\n{TRIMMED}\n");
+    let budget = max.saturating_sub(fixed.len() + encode(&notice).len());
+    Some(fixed + &encode(fit(body, budget)) + &encode(&notice))
 }
 
 /// `text` percent-encoded for a URL's query.
@@ -669,7 +720,7 @@ thread 'main' panicked at src/b.rs:2:2:\nfirst\nsecond\nimage base: 0x100000000\
     fn only_the_crashed_process_entries_count() {
         let log = "=== 2026-12-02T09:00:00.000Z gentle-shell-gpui 0.1.30 (macos aarch64) pid 10\n\
 thread 'main' panicked at a.rs:1:1:\napp\nbacktrace:\n\n\
-=== 2026-12-02T09:10:00.000Z gentle-shell-gpui 0.1.30 (macos aarch64) pid 22\n\
+=== 2026-12-02T09:10:00.000Z gentle-shell-gpui 0.1.30 (macos aarch64) pid 22 command\n\
 thread 'main' panicked at src/features/devices/cli.rs:1:1:\nhelper\nbacktrace:\n\n\
 === 2026-12-02T09:20:00.000Z gentle-shell-gpui 0.1.29 (macos aarch64)\n\
 thread 'main' panicked at a.rs:1:1:\nwithout a pid\nbacktrace:\n\n";
@@ -678,6 +729,19 @@ thread 'main' panicked at a.rs:1:1:\nwithout a pid\nbacktrace:\n\n";
         assert_eq!(panic_message(run[0]), Some("app"));
         assert_eq!(entry_pid(entries(log)[1]), Some(22));
         assert_eq!(entry_pid(entries(log)[2]), None);
+        // Settings reports the newest crash of the app, whatever its pid:
+        // not a command's, nor an entry that doesn't say.
+        let commands = format!(
+            "{log}=== 2026-12-02T09:30:00.000Z gentle-shell-gpui 0.1.30 (macos aarch64) pid 33 command\n\
+thread 'main' panicked at src/features/devices/cli.rs:1:1:\nnewest, a command\nbacktrace:\n\n"
+        );
+        assert_eq!(entry_pid(entries(&commands)[3]), Some(33));
+        assert!(!by_app(entries(&commands)[3]));
+        assert_eq!(
+            latest_by_app(&commands).and_then(panic_message),
+            Some("app")
+        );
+        assert!(run_entries(&commands, "2026-12-02T08:00:00.000Z", 33).is_empty());
         assert!(run_entries(log, "2026-12-02T09:05:00.000Z", 10).is_empty());
         assert_eq!(ips_pid("{}\n{\"pid\":10,\"exception\":{}}"), Some(10));
         assert_eq!(ips_pid("{}\n{}"), None);
@@ -705,7 +769,7 @@ thread 'main' panicked at a.rs:1:1:\nwithout a pid\nbacktrace:\n\n";
         assert!(body.contains("more lines (in the full report)"));
         assert!(body.ends_with(&format!("\n{TRIMMED}\n")));
         // The reviewed body goes as it is: it fits.
-        let url = issue_link(&title, &body, URL_MAX);
+        let url = issue_link(&title, &body, URL_MAX).unwrap();
         assert!(url.len() <= URL_MAX, "{}", url.len());
         assert_eq!(
             url,
@@ -722,11 +786,46 @@ thread 'main' panicked at a.rs:1:1:\nwithout a pid\nbacktrace:\n\n";
     }
 
     #[test]
+    fn a_huge_message_is_cut_before_review_so_the_link_carries_what_was_shown() {
+        // The longest message the crash log keeps: 4 KB of two-byte
+        // characters, 12 KB encoded.
+        let panic = format!(
+            "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 (linux x86_64) pid 1\n\
+thread 'main' panicked at a.rs:1:1:\n{}\nbacktrace:\n   0: 0x1\n",
+            "é".repeat(2000)
+        );
+        for crash in [
+            report(vec![panic.clone()], None),
+            report(
+                vec![panic.clone(), panic.clone(), panic],
+                Some("exception: X\n"),
+            ),
+        ] {
+            let title = crash.title();
+            let body = crash.issue_body(&title, URL_MAX);
+            let url = issue_link(&title, &body, URL_MAX).unwrap();
+            assert!(url.len() <= URL_MAX, "{}", url.len());
+            // Unedited, the link carries the body shown, whole.
+            assert!(url.ends_with(&encode(&body)));
+            assert!(body.contains("- **Location:** `a.rs:1:1`"), "{body}");
+            assert!(body.contains("more characters (in the full report)"));
+        }
+    }
+
+    #[test]
+    fn a_title_longer_than_github_takes_is_refused() {
+        assert!(issue_link(&"x".repeat(TITLE_LIMIT), "body", URL_MAX).is_some());
+        assert!(issue_link(&"x".repeat(8000), "body", URL_MAX).is_none());
+        // Characters, not bytes.
+        assert!(issue_link(&"é".repeat(TITLE_LIMIT), "body", URL_MAX).is_some());
+    }
+
+    #[test]
     fn an_edited_body_too_long_is_cut_on_whole_characters() {
         let body = "é".repeat(9000);
         // Every budget, so the cut falls at each offset of a `%C3%A9`.
         for max in URL_MAX - 6..=URL_MAX {
-            let url = issue_link("bug(crash): x", &body, max);
+            let url = issue_link("bug(crash): x", &body, max).unwrap();
             assert!(url.len() <= max);
             let decoded =
                 decode(&url).unwrap_or_else(|| panic!("a character cut in half at {max}"));

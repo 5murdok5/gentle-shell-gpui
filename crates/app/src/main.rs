@@ -38,8 +38,14 @@ impl Drop for TestDir {
 }
 
 fn main() {
-    // Before anything can panic: a crash leaves its trace in `crash.log`.
-    features::diagnostics::crash::install();
+    // Before anything can panic: a crash leaves its trace in `crash.log`,
+    // marked when it is one of the commands dispatched below, not the app.
+    let first = std::env::args().nth(1);
+    features::diagnostics::crash::install(matches!(
+        first.as_deref(),
+        Some("workspace" | "--tab" | "--device" | "--browser" | "--screen")
+            | Some(features::diagnostics::REPORT_FLAG)
+    ));
     // What the diagnostics' startup steps count from.
     shared::diagnostics::mark_launch();
     // `gentle-device …`, `gentle-browser …` and `gentle-screen …` (the

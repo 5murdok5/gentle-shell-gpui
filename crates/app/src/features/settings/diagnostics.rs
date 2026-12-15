@@ -138,8 +138,17 @@ impl SettingsView {
                                         "settings.general.diagnostics.report_crash",
                                     ))
                                     .on_click(|_, window, cx| {
-                                        if let Some(report) = diagnostics::report::latest() {
-                                            diagnostics::report::review(&report, window, cx);
+                                        match diagnostics::report::latest() {
+                                            Some(report) => {
+                                                diagnostics::report::review(&report, window, cx)
+                                            }
+                                            None => window.push_notification(
+                                                Notification::info(language::text(
+                                                    cx,
+                                                    "diagnostics.crash_report.none",
+                                                )),
+                                                cx,
+                                            ),
                                         }
                                     }),
                             ),

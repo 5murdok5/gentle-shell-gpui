@@ -3531,6 +3531,8 @@
   "diagnostics.crash_report.description": "The app closed because of an error. Review the report below and remove anything private: the error may quote text from the app. Nothing leaves this computer until you choose Open on GitHub, which opens a draft issue with exactly this title and text for you to submit.",
   "diagnostics.crash_report.report": "Open on GitHub",
   "diagnostics.crash_report.copy_full": "Copy full report",
+  "diagnostics.crash_report.title_too_long": "The title is too long for GitHub: keep it to 256 characters or fewer.",
+  "diagnostics.crash_report.none": "The crash log has no crash of the app itself to report.",
   "diagnostics.crash_report.not_now": "Not now",
   "app_update.badge.update": "Update",
   "app_update.badge.updating": "Updating…",

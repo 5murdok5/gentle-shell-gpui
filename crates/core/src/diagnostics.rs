@@ -281,6 +281,8 @@ pub struct Crash<'a> {
     /// The process that panicked: the app's agents run the same executable
     /// (`gentle-device`, `gentle-browser`…), so the pid tells them apart.
     pub pid: u32,
+    /// One of those commands, not the app: marked `command` after the pid.
+    pub command: bool,
     pub version: &'a str,
     pub thread: &'a str,
     /// `file:line:column` of the panic.
@@ -303,13 +305,14 @@ pub fn crash_entry(crash: &Crash) -> String {
         crash.message.to_string()
     };
     let mut entry = format!(
-        "=== {} gentle-shell-gpui {} ({} {}) pid {}\n\
+        "=== {} gentle-shell-gpui {} ({} {}) pid {}{}\n\
          thread '{}' panicked at {}:\n{message}\n",
         utc_stamp(crash.unix_ms),
         crash.version,
         std::env::consts::OS,
         std::env::consts::ARCH,
         crash.pid,
+        if crash.command { " command" } else { "" },
         crash.thread,
         crash.location,
     );
@@ -911,6 +914,7 @@ mod tests {
                 + 42,
             version: "0.1.30",
             pid: 4321,
+            command: false,
             thread: "main",
             location: "crates/app/src/main.rs:12:5",
             message,
@@ -931,6 +935,15 @@ mod tests {
                  index out of bounds\n\
                  backtrace:\n   0: std::backtrace::Backtrace::force_capture\n\n"
             )
+        );
+        assert!(
+            crash_entry(&Crash {
+                command: true,
+                ..crash("boom")
+            })
+            .starts_with(&format!(
+                "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 {platform} pid 4321 command\n"
+            ))
         );
         let with_base = crash_entry(&Crash {
             image_base: Some(0x7ff6_1234_0000),

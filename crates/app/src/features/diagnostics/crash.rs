@@ -28,8 +28,9 @@ pub fn old_path() -> Option<PathBuf> {
 }
 
 /// Write every panic to the crash log, then hand it to the hook that was
-/// there (Rust's own, which prints it). Called first thing at launch.
-pub fn install() {
+/// there (Rust's own, which prints it). Called first thing at launch;
+/// `command`: this process runs one of the agents' commands, not the app.
+pub fn install(command: bool) {
     let Some(path) = path() else {
         return;
     };
@@ -45,6 +46,7 @@ pub fn install() {
             unix_ms: super::now_ms(),
             version: env!("CARGO_PKG_VERSION"),
             pid: std::process::id(),
+            command,
             thread: thread.name().unwrap_or("unnamed"),
             location: &location,
             message: info

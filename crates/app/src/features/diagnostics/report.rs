@@ -13,6 +13,7 @@ use gentle_core::crash_report::{self, CrashReport};
 use gentle_core::diagnostics::utc_stamp;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -93,13 +94,18 @@ pub fn offer(window: AnyWindowHandle, cx: &mut App) {
     .detach();
 }
 
-/// The report of the newest panic in the crash log, for Configuration ›
-/// Diagnostics.
+/// The report of the app's newest panic in the crash log (not its agents'
+/// commands'), for Configuration › Diagnostics.
 pub fn latest() -> Option<CrashReport> {
-    let log = std::fs::read_to_string(super::crash::path()?).ok()?;
-    let entry = crash_report::entries(&log).pop()?;
-    let version = crash_report::entry_version(entry).unwrap_or(env!("CARGO_PKG_VERSION"));
-    Some(build(version.into(), None, vec![entry.into()], None))
+    [super::crash::path(), super::crash::old_path()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find_map(|log| {
+            let entry = crash_report::latest_by_app(&log)?;
+            let version = crash_report::entry_version(entry).unwrap_or(env!("CARGO_PKG_VERSION"));
+            Some(build(version.into(), None, vec![entry.into()], None))
+        })
 }
 
 /// What the run that started at `last` left: its panics and the system's
@@ -217,15 +223,21 @@ pub fn review(report: &CrashReport, window: &mut Window, cx: &mut App) {
             .ok_text(language::text(cx, "diagnostics.crash_report.report"))
             .cancel_text(language::text(cx, "diagnostics.crash_report.not_now"))
             .show_cancel(true)
-            .on_ok(move |_, _, cx| {
+            .on_ok(move |_, window, cx| {
                 let title = title_input.read(cx).value().to_string();
                 let body = body_input.read(cx).value().to_string();
-                cx.open_url(&crash_report::issue_link(
-                    &title,
-                    &body,
-                    crash_report::URL_MAX,
-                ));
-                true
+                match crash_report::issue_link(&title, &body, crash_report::URL_MAX) {
+                    Some(link) => {
+                        cx.open_url(&link);
+                        true
+                    }
+                    // Stays open to shorten it.
+                    None => {
+                        let warning = language::text(cx, "diagnostics.crash_report.title_too_long");
+                        window.push_notification(Notification::warning(warning), cx);
+                        false
+                    }
+                }
             })
     });
 }
@@ -272,8 +284,8 @@ fn system_report(since: SystemTime, pid: u32) -> Option<String> {
         ),
         None => String::from_utf8_lossy(&bytes).into_owned(),
     })
-    // A report that doesn't say its process can't be told apart: kept.
-    .find(|text| crash_report::wer_pid(text).is_none_or(|of| of == pid))
+    // A report that doesn't say its process could be a command's: skipped.
+    .find(|text| crash_report::wer_pid(text) == Some(pid))
     .and_then(|text| crash_report::summarize_wer(&text))
 }
 
