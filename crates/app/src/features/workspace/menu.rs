@@ -878,6 +878,25 @@ impl Workspace {
         self.apply_workspace_order(&order, window, cx);
     }
 
+    /// The Workspaces heading is above every group, even with no loose rows.
+    pub(super) fn drop_workspace_on_section(
+        &mut self,
+        from: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drawn = self.workspace_sidebar_order();
+        let Some(from_at) = drawn.iter().position(|&index| index == from) else {
+            return;
+        };
+        if self.spaces[from].project_group.take().is_none() {
+            return;
+        }
+        // Even the first row needs its membership change saved.
+        let order = gentle_core::workspaces::reorder_drawn(&drawn, from_at, 0);
+        self.apply_workspace_order(&order, window, cx);
+    }
+
     /// A workspace dropped on a group's header joins it as its last member,
     /// so the header stays where it was. A member dropped on its own header
     /// moves to the end of the group; the member already last stays put.
@@ -1201,6 +1220,59 @@ mod tests {
                 ]
             );
             assert_eq!(ws.current, 1);
+        });
+    }
+
+    #[::gpui::test]
+    fn dropping_on_workspaces_leaves_a_group_when_all_are_grouped(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                grouped_four(ws);
+                ws.spaces[1].project_group = Some("Q".into());
+                ws.spaces[3].project_group = Some("Q".into());
+                ws.collapsed_project_groups = vec!["P".into()];
+                ws.current = 1;
+                ws.drop_workspace_on_section(3, window, cx);
+            });
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("w4", None),
+                    entry("w1", Some("P")),
+                    entry("w3", Some("P")),
+                    entry("w2", Some("Q"))
+                ]
+            );
+            let state = ws.snapshot(cx);
+            assert_eq!(state.workspaces[state.current].name, "w2");
+            assert_eq!(state.collapsed_project_groups, ["P"]);
+            assert_eq!(state.workspaces[0].name, "w4");
+            assert_eq!(state.workspaces[0].project_group, None);
+        });
+    }
+
+    #[::gpui::test]
+    fn dropping_the_first_member_on_workspaces_saves_even_without_moving(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[0].project_group = Some("P".into());
+                ws.spaces[1].project_group = Some("P".into());
+                // Temporarily remove the harness's inert save task, then cancel
+                // the scheduled write before returning to the executor.
+                let inert = ws.save_task.take();
+                ws.drop_workspace_on_section(0, window, cx);
+                assert!(ws.save_task.is_some());
+                ws.save_task = inert;
+                let state = ws.snapshot(cx);
+                assert_eq!(state.current, 0);
+                assert_eq!(state.workspaces[0].name, "A");
+                assert_eq!(state.workspaces[0].project_group, None);
+                assert_eq!(state.workspaces[1].project_group.as_deref(), Some("P"));
+            });
         });
     }
 
