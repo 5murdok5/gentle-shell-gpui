@@ -113,9 +113,38 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("not a supported logo"))?;
     // A signature identifies the format, not a decodable replacement.
     if extension == "svg" {
+        use resvg::usvg::{self, fontdb};
+
+        // Resolve text to outlines during import. On Linux fontdb's generic
+        // families can point to uninstalled fonts (Arial and Times New Roman).
+        let mut options = usvg::Options::default();
+        let db = options.fontdb_mut();
+        db.load_system_fonts();
+        use fontdb::Family::{SansSerif, Serif};
+        for (family, suffix) in [(SansSerif, " Sans"), (Serif, " Serif")] {
+            let query = fontdb::Query {
+                families: &[family],
+                ..Default::default()
+            };
+            if db.query(&query).is_some() {
+                continue;
+            }
+            let fallback = db
+                .faces()
+                .filter_map(|face| face.families.first())
+                .min_by_key(|(name, _)| !name.ends_with(suffix))
+                .map(|(name, _)| name.clone());
+            if let Some(name) = fallback {
+                if family == SansSerif {
+                    db.set_sans_serif_family(name);
+                } else {
+                    db.set_serif_family(name);
+                }
+            }
+        }
         // Apply the same no-external-images rule to the root and embedded SVGs.
         // Save the resulting tree so rendering cannot resolve discarded references.
-        let tree = resvg::usvg::Tree::from_data_nested(&bytes, &Default::default())?;
+        let tree = usvg::Tree::from_data_nested(&bytes, &options)?;
         bytes = tree.to_string(&Default::default()).into_bytes();
         anyhow::ensure!(
             bytes.len() <= gentle_core::workspaces::LOGO_MAX_BYTES,
@@ -764,6 +793,32 @@ mod tests {
             assert!(save_group_logo(&source).is_err());
         }
         assert_eq!(fs::read_dir(group_logo_dir().unwrap()).unwrap().count(), 6);
+    }
+
+    #[test]
+    fn svg_logo_text_is_saved_as_visible_outlines() {
+        if isolated("features::workspace::badge::tests::svg_logo_text_is_saved_as_visible_outlines")
+        {
+            return;
+        }
+        let source = fixture_dir().join("logo.svg");
+        for family in ["sans-serif", "serif"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="24">
+                    <text x="0" y="20" font-family="{family}">ACME</text>
+                </svg>"#
+            );
+            fs::write(&source, svg).unwrap();
+            let file = save_group_logo(&source).unwrap();
+            let saved = fs::read_to_string(group_logo_path(&file).unwrap()).unwrap();
+            assert!(saved.contains("<path"), "{family}: {saved}");
+
+            // Render the saved copy without loading any fonts.
+            let tree = resvg::usvg::Tree::from_str(&saved, &Default::default()).unwrap();
+            let mut pixels = resvg::tiny_skia::Pixmap::new(80, 24).unwrap();
+            resvg::render(&tree, Default::default(), &mut pixels.as_mut());
+            assert!(pixels.pixels().iter().any(|p| p.alpha() > 0), "{family}");
+        }
     }
 
     #[test]
