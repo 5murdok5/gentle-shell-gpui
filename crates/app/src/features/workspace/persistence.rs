@@ -426,6 +426,7 @@ impl Workspace {
         };
         self.project_group_styles
             .retain(|style| exists(&style.name));
+        self.group_logos.current.retain(|name, _| exists(name));
         self.collapsed_project_groups.retain(exists);
     }
 

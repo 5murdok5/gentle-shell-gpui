@@ -56,7 +56,7 @@ pub(super) struct GroupLogos {
     // Superseded imports still count until their copies are accounted for.
     importing: usize,
     next_import: u64,
-    current: HashMap<String, u64>,
+    pub(super) current: HashMap<String, u64>,
     cleanup: Option<async_channel::Receiver<()>>,
 }
 
@@ -918,7 +918,9 @@ mod tests {
             ws.assign_workspace_to_group(1, "Q", cx);
         });
         // Initials are already selected. Re-selecting them is still a choice.
-        for choice in ["initials", "icon", "reset", "color"] {
+        for choice in [
+            "initials", "icon", "reset", "ungroup", "reassign", "rename", "color",
+        ] {
             let release = pending_import(&ws, &mut cx, 1);
             ws.update(&mut cx, |ws, cx| {
                 assert_eq!(ws.group_logos.importing, 1);
@@ -926,6 +928,24 @@ mod tests {
                     "initials" => ws.choose_target_glyph(&target, None, cx),
                     "icon" => ws.choose_target_glyph(&target, Some(BadgeIcon::Code), cx),
                     "reset" => ws.reset_target_badge(&target, cx),
+                    "ungroup" => {
+                        ws.ungroup_project("P", cx);
+                        ws.assign_workspace_to_group(0, "P", cx);
+                    }
+                    "reassign" => {
+                        ws.assign_workspace_to_group(0, "Q", cx);
+                        ws.assign_workspace_to_group(0, "P", cx);
+                    }
+                    "rename" => {
+                        assert!(gentle_core::workspaces::rename_project_group(
+                            ws.spaces.iter_mut().map(|space| &mut space.project_group),
+                            &mut ws.collapsed_project_groups,
+                            "P",
+                            "R",
+                        ));
+                        ws.schedule_save(cx);
+                        ws.assign_workspace_to_group(0, "P", cx);
+                    }
                     "color" => {
                         ws.set_target_badge(
                             &target,
