@@ -6,7 +6,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 
 | Requirement | Details |
 | --- | --- |
-| Rust | Stable ([install](install.md#requirements)). The terminal engine, rio-vt, is developed against 1.99.1, and older compilers are untested; the workspace uses `edition = "2024"` and the code uses `if let … && …` (let chains, 1.88+). The workspace sets no `rust-toolchain` or `rust-version`: CI installs `dtolnay/rust-toolchain@stable`. |
+| Rust | Stable ([install](install.md#requirements)). The terminal engine, rio-vt, is developed against 1.99.1, and older compilers are untested. The minimum is 1.100 (`rust-version` in `[workspace.package]`): GPUI's macros use `str::trim_prefix`, stable since then. The workspace sets no `rust-toolchain`: CI installs `dtolnay/rust-toolchain@stable`. |
 | Components | `clippy` (CI installs it explicitly) and `rustfmt`. |
 | C++ compiler | For `simdutf`, a dependency of the terminal engine (rio-vt): Xcode's command line tools on macOS, `g++` on Linux (`build-essential`), the C++ build tools of Visual Studio on Windows (which the MSVC toolchain needs anyway). |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. |

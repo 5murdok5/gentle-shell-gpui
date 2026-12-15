@@ -340,7 +340,7 @@ On first launch a setup screen checks what the app needs: Node.js, Gentle Shell 
 
 ### From source
 
-Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.md#requirements)).
+Needs Gentle Shell, Node.js and Rust 1.100 or newer ([requirements](docs/install.md#requirements)).
 
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
