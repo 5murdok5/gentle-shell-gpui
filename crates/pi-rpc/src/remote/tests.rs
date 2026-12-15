@@ -1535,7 +1535,7 @@ mod remote_session {
         let (host, listener, client, served) = both_with(&temp, LIMITS);
         let (tab, _rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         let mut old = std::pin::pin!(tab.request(json!({"type":"get_state"})));
         let old_id = next(&served)["id"].as_str().unwrap().to_string();
@@ -1548,7 +1548,7 @@ mod remote_session {
             tab.deliver(&relay::detached("s", "the session's agent stopped"));
             served
         };
-        assert_eq!(next(&peer), relay::attach("s"));
+        assert_eq!(next(&peer), relay::paged_attach("s"));
         assert!(matches!(poll(old.as_mut()), Poll::Ready(Err(_))));
         snapshot(&tab);
         let mut fresh = std::pin::pin!(tab.request(json!({"type":"get_state"})));
@@ -1577,14 +1577,14 @@ mod remote_session {
         let (tab, rx) = RemoteSession::new("s");
         let client = Arc::new(client);
         tab.attach(client.clone());
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         // A previous tab's detach acknowledgement isn't a host-side loss.
         tab.deliver(&relay::detached("s", "the device detached"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let stopped = relay::detached("s", "the session's agent stopped");
         tab.deliver(&stopped);
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         tab.deliver(&stopped);
         tab.deliver(&relay::detached("s", "the host stopped"));
         assert!(tab.following());
@@ -1608,7 +1608,7 @@ mod remote_session {
         let (host, listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let replacement = reconnect(&host, &listener, &device(&temp, "phone")).unwrap();
@@ -1633,7 +1633,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         // Far more than the old 64-item queue and a 128-item UI update.
@@ -1665,7 +1665,7 @@ mod remote_session {
         let (live, rx) = RemoteSession::new("live");
         for tab in [&slow, &live] {
             tab.attach(client.clone());
-            assert_eq!(next(&served), relay::attach(tab.session()));
+            assert_eq!(next(&served), relay::paged_attach(tab.session()));
             snapshot(tab);
         }
         assert!(backlog.try_recv().is_ok());
@@ -1682,7 +1682,7 @@ mod remote_session {
         // The stale backlog goes, without an exit or a diagnostic, and the
         // tab reattaches for the current transcript.
         assert_eq!(next(&served), relay::detach("slow"));
-        assert_eq!(next(&served), relay::attach("slow"));
+        assert_eq!(next(&served), relay::paged_attach("slow"));
         assert!(slow.following());
         assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Err(_))));
         assert!(backlog.try_recv().is_err());
@@ -1718,7 +1718,7 @@ mod remote_session {
         let client = Arc::new(client);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(client.clone());
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         let room = rx.capacity().expect("unbounded tab backlog") - 2;
         for n in 0..room - 1 {
@@ -1744,7 +1744,7 @@ mod remote_session {
         let client = Arc::new(client);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(client.clone());
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let room = rx.capacity().expect("unbounded tab backlog") - 2;
@@ -1768,7 +1768,7 @@ mod remote_session {
         let again = reconnect(&host, &listener, &device(&temp, "phone")).unwrap();
         tab.attach(Arc::new(again));
         let peer = listener.connections().recv_blocking().unwrap();
-        assert_eq!(next(&peer), relay::attach("s"));
+        assert_eq!(next(&peer), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         assert!(rx.try_recv().is_err());

@@ -227,6 +227,8 @@ Extension notices go to a notification center instead of piling up as toasts; on
 
 ## The conversation
 
+**Reading a long conversation.** In Workspace and Machines, scroll up to load older messages and down to return to newer ones, including after `/resume`. Desktop keeps a few pages at a time. A large message can span several fragments. If a page fails, click the retry notice. With an older server or unavailable temporary storage, a very long conversation may show only its latest messages. This affects the view, not the saved conversation or the agent's context.
+
 ### Start screen — The rose, written in
 
 Gentle Shell's rose and pixel wordmark, written in like the terminal intro. It follows `banner.json` (`showRose`, `showTextLogo`, `color`).
@@ -513,6 +515,10 @@ With a Gentle Shell newer than 4.8.0, a mode changed in the terminal (`/gentle:m
 ### Review mode — Receipt-driven development, one click away
 
 Beside the permission chip, with a Gentle Shell newer than 4.8.0: "Review on / off" for receipt-driven development, what decides it (the default, this repository, or machine-wide), and Turn on / Turn off for this repository or for all of them. Gentle Shell's own confirmation is shown as sent and nothing changes until you approve it. Hidden on 4.8.0 or without `gentle-ai`.
+
+To keep reviews enabled without a prompt on each run, use `/gentle:review-session-permission` with a compatible Shell. Choose **Always allow (this session and repository)** before the first review or in the review prompt. The picker and session action follow the interface language, even while open. This applies to the current session and Git clone, including its worktrees. Choose **Ask every time** to restore prompts. Super YOLO does not change this setting.
+
+![RDD session permission choices in Spanish](images/rdd-session-permission.png)
 
 ---
 

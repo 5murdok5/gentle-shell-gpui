@@ -94,7 +94,7 @@ impl Workspace {
             return;
         }
         let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
-        let listed_cwd = here
+        let listed = here
             .then(|| {
                 let remote = crate::features::remote::get(cx)?;
                 let machine = remote
@@ -102,9 +102,10 @@ impl Workspace {
                     .iter()
                     .find(|m| m.saved.is_this_machine())?;
                 let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
-                listed.cwd.clone()
+                Some((listed.cwd.clone(), listed.session_file.clone()))
             })
             .flatten();
+        let (listed_cwd, listed_file) = listed.unwrap_or_default();
         match self.workspace_holding(listed_cwd.as_deref()) {
             Some(index) if index != self.current => self.switch_workspace(index, window, cx),
             Some(_) => {}
@@ -119,7 +120,8 @@ impl Workspace {
         }
         let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
         let session = if here && !attach_only {
-            cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, window, cx))
+            let file = listed_file.map(PathBuf::from);
+            cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, file, window, cx))
         } else {
             // An assignment is already bound to this exact server session.
             // Use the ordinary attach path even on this machine: a local

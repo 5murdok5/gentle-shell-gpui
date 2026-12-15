@@ -17,7 +17,7 @@ pub(crate) struct InterfaceLanguage(String);
 impl Global for InterfaceLanguage {}
 
 /// Every language's text, read once.
-fn catalog() -> &'static Catalog {
+pub(crate) fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(Catalog::builtin)
 }

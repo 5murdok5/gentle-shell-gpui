@@ -1794,7 +1794,10 @@ mod tests {
                 "sessionAvailable": true}),
             )
             .unwrap();
-        assert_eq!(next_of(&mut cx, &relay, "attach"), wire::attach(session));
+        assert_eq!(
+            next_of(&mut cx, &relay, "attach"),
+            wire::paged_attach(session)
+        );
         redraw_until(&mut cx, |cx| !drawn(cx, "bot-composer"));
         assert!(
             drain(&mut cx, &relay)
@@ -1844,7 +1847,10 @@ mod tests {
             |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len());
         let before = tabs(&mut cx);
         click(&mut cx, &format!("bot-assignment-{assignment}"));
-        assert_eq!(next_of(&mut cx, &relay, "attach"), wire::attach(session));
+        assert_eq!(
+            next_of(&mut cx, &relay, "attach"),
+            wire::paged_attach(session)
+        );
         assert_eq!(tabs(&mut cx), before + 1);
         // Again: the tab it has shows; nothing else is asked.
         click(&mut cx, &format!("bot-assignment-{assignment}"));
@@ -1894,7 +1900,10 @@ mod tests {
                 "sessionAvailable": true}),
             )
             .unwrap();
-        assert_eq!(next_of(&mut cx, &relay, "attach"), wire::attach(session));
+        assert_eq!(
+            next_of(&mut cx, &relay, "attach"),
+            wire::paged_attach(session)
+        );
     }
 
     #[gpui_kit::test]

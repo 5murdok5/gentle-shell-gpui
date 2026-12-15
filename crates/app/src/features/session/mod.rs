@@ -23,6 +23,7 @@ pub(crate) mod builtins;
 pub mod chat_width;
 mod events;
 mod fork;
+mod history;
 pub mod input_style;
 mod lifecycle;
 
@@ -167,6 +168,7 @@ pub struct SessionView {
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
+    history: history::History,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -219,12 +221,18 @@ pub struct SessionView {
     /// The tab asked this show to wake it: showing it again asks anew, and no
     /// frame of the same show asks twice.
     wake_asked: bool,
+    /// A Workspace agent on this machine's server starts with the state
+    /// and conversation in its first attachment snapshot.
+    awaiting_workspace_snapshot: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
     /// The next start only follows `served` again (it already runs there),
     /// instead of starting it again.
     attach_served: bool,
+    /// The conversation file of `served` on this machine, as its server
+    /// listed it: shown at the next start while the agent wakes.
+    served_file: Option<PathBuf>,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
@@ -548,6 +556,7 @@ impl SessionView {
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
+            history: Default::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -568,8 +577,10 @@ impl SessionView {
             waking: None,
             wake_attempt: 0,
             wake_asked: false,
+            awaiting_workspace_snapshot: false,
             served: None,
             attach_served: false,
+            served_file: None,
             keep_running: false,
             end_remote: false,
             remote_shown: None,
@@ -686,16 +697,19 @@ impl SessionView {
     }
 
     /// A local tab for the session `id` already running in this machine's
-    /// server, in `cwd`: it follows that agent when first shown.
+    /// server, in `cwd`: it follows that agent when first shown, showing
+    /// its conversation `file` (as the server listed it) meanwhile.
     pub fn new_served(
         cwd: PathBuf,
         id: String,
+        file: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.served = Some(id);
         this.attach_served = true;
+        this.served_file = file;
         this
     }
 
