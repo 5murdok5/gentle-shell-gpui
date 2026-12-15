@@ -262,6 +262,7 @@ impl Workspace {
             PaletteAction::UnsplitTab => self.unsplit_tab(window, cx),
             PaletteAction::ClosePane => self.on_close_pane(&ClosePane, window, cx),
             PaletteAction::ReopenClosed => self.reopen_closed(window, cx),
+            PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
@@ -1008,7 +1009,7 @@ impl Workspace {
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
-    fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
+    pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
         let mut open: Vec<OpenTab> = self
             .panes
             .values()

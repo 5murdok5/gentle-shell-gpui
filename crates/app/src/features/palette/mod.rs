@@ -87,6 +87,8 @@ pub enum PaletteAction {
     UnsplitTab,
     ClosePane,
     ReopenClosed,
+    /// Resume the newest saved session of the shown workspace not already open.
+    ContinueLastSession,
     ToggleSidebar,
     /// Compact the vertical tab sidebar to its icon rail, or expand it.
     ToggleCompactSidebar,

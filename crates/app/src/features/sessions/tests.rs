@@ -18,6 +18,7 @@ use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
 use super::discovery::{find_session, list_sessions};
+use super::last_unopened_session;
 use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -273,6 +274,44 @@ fn custom_session_dir_filters_by_header_cwd() {
     assert_eq!(
         ids(list_sessions(&agent, cwd, Scope::All)),
         ["theirs", "mine"]
+    );
+}
+
+#[test]
+fn continue_last_session_skips_sessions_open_by_another_spelling() {
+    let tmp = TempDir::new("continue");
+    let agent = tmp.0.join("agent");
+    let cwd = tmp.0.join("project");
+    let dir = agent.join("sessions").join(session_dir_name(&cwd));
+    let old = write_session(
+        &dir,
+        "2024-01-01T00-00-00-000Z_old.jsonl",
+        &[
+            header("old", "/work/proj", "2024-01-01T00:00:00Z"),
+            user("u", "older", 1_000_000),
+        ],
+    );
+    let new = write_session(
+        &dir,
+        "2024-01-02T00-00-00-000Z_new.jsonl",
+        &[
+            header("new", "/work/proj", "2024-01-02T00:00:00Z"),
+            user("u", "newer", 2_000_000),
+        ],
+    );
+    assert_eq!(
+        last_unopened_session(&agent, &cwd, &[]).map(|s| s.id),
+        Some("new".to_string())
+    );
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let spelled = dir.join("sub").join("..").join(new.file_name().unwrap());
+    assert_eq!(
+        last_unopened_session(&agent, &cwd, &[spelled]).map(|s| s.path),
+        Some(dunce::canonicalize(&old).unwrap())
+    );
+    assert_eq!(
+        last_unopened_session(&agent, &cwd, &[old.clone(), new]),
+        None
     );
 }
 

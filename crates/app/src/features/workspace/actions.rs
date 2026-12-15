@@ -392,6 +392,15 @@ impl Workspace {
         self.reopen_closed(window, cx);
     }
 
+    pub(super) fn on_continue_last_session(
+        &mut self,
+        _: &ContinueLastSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.continue_last_session(window, cx);
+    }
+
     pub(super) fn on_focus_next_pane(
         &mut self,
         _: &FocusNextPane,

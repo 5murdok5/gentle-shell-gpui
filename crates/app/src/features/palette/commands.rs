@@ -54,6 +54,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             PaletteAction::Sessions,
         ),
         row(
+            IconName::RotateCcwClock,
+            t("palette.commands.continue_last_session"),
+            t("palette.commands.continue_last_session_why"),
+            PaletteAction::ContinueLastSession,
+        ),
+        row(
             IconName::Brain,
             t("palette.commands.memory"),
             t("palette.commands.memory_why"),

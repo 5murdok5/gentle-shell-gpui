@@ -54,6 +54,7 @@ mod badge;
 mod browser_pane;
 mod closed;
 mod commands;
+mod continue_last;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -109,6 +110,7 @@ actions!(
         NewTerminalPane,
         ClosePane,
         ReopenClosed,
+        ContinueLastSession,
         FocusNextPane,
         FocusPrevPane,
         ToggleSidebar,
