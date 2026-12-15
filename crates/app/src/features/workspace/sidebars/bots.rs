@@ -554,7 +554,7 @@ impl Workspace {
             .id(SharedString::from(selector.clone()))
             .role(Role::Button)
             .aria_label(title.clone())
-            .aria_selected(shown)
+            .aria_toggled(shown.into())
             .debug_selector(move || selector)
             .track_focus(&focus)
             .flex_none()

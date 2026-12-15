@@ -437,7 +437,7 @@ impl SessionView {
                     .id(("rail-mark", ix))
                     .role(Role::Button)
                     .aria_label(text.clone())
-                    .aria_selected(is_active)
+                    .aria_toggled(is_active.into())
                     .absolute()
                     .top(px(mark.y))
                     .w(px(16.))

@@ -1678,7 +1678,7 @@ impl BrowserPanel {
                             .map_or_else(|| kind.clone(), |name| format!("{name} · {kind}"));
                         let selected = profile == current;
                         ActionButton::new(("browser-profile-pick", ix))
-                            .aria_selected(selected)
+                            .aria_toggled(selected.into())
                             .secondary()
                             .small()
                             .icon(Icon::new(if selected {

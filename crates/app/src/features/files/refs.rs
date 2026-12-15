@@ -1130,7 +1130,7 @@ impl RefsView {
         )
         .role(Role::Button)
         .aria_label(branch.name.clone())
-        .aria_selected(current)
+        .aria_toggled(current.into())
         .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
         .when(!current, |d| d.cursor_pointer())
         .on_click(cx.listener(move |this, _, window, cx| this.checkout(name.clone(), window, cx)))

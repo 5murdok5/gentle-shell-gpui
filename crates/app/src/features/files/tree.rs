@@ -2420,6 +2420,8 @@ impl Render for FileTreeView {
             (_, Some(state)) => state.as_ref().map_or(0, |s| s.shown().files.len()),
         };
         let tabs = h_flex()
+            .id("files-tree-tabs")
+            .role(Role::TabList)
             .flex_none()
             .px_2()
             .pb_1p5()

@@ -102,7 +102,7 @@ impl Workspace {
                 .role(Role::Button)
                 .aria_label(space.name.clone())
                 .aria_expanded(open)
-                .aria_selected(space.current)
+                .aria_toggled(space.current.into())
                 .relative()
                 .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 .w(rems(TILE_WIDTH / 16.))

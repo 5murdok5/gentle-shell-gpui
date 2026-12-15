@@ -609,7 +609,7 @@ impl CanvasView {
                     .children(tools.into_iter().map(|(tool, icon, tip)| {
                         let active = current == tool;
                         tool_button(("canvas-tool", tool as usize), icon, active, tip)
-                            .aria_selected(active)
+                            .aria_toggled(active.into())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let tool = match tool {
                                     Tool::Rect if this.tool == Tool::Rect => Tool::Ellipse,

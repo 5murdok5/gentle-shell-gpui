@@ -1364,7 +1364,7 @@ pub fn segmented(
     labels: &[impl Into<SharedString> + Clone],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
         labels.iter().map(|label| (None, label.clone().into())),
@@ -1380,7 +1380,7 @@ pub fn segmented_icons(
     options: &[(IconName, impl Into<SharedString> + Clone)],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
         options
@@ -1396,10 +1396,12 @@ fn segmented_options(
     options: impl Iterator<Item = (Option<IconName>, SharedString)>,
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
+        .id(id)
+        .role(Role::TabList)
         .flex()
         .flex_row()
         .flex_shrink_0()

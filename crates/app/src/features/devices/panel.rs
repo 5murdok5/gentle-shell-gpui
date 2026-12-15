@@ -465,8 +465,10 @@ impl DevicePanel {
 
     // ── Rendering ───────────────────────────────────────────────────────────
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         h_flex()
+            .id("device-tabs")
+            .role(Role::TabList)
             .gap_1()
             .flex_1()
             .min_w_0()

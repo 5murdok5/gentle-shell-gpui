@@ -304,8 +304,10 @@ impl HistoryView {
             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
     }
 
-    fn render_git_sections(&self, cx: &mut Context<Self>) -> Div {
+    fn render_git_sections(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         h_flex()
+            .id("history-git-sections")
+            .role(Role::TabList)
             .flex_none()
             .px_2()
             .pb_1p5()
