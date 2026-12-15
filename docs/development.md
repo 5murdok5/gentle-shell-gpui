@@ -226,10 +226,13 @@ GPUI Kit's driver lets a person or a coding agent use a sandbox app's real windo
 ```bash
 cargo build -p gentle-shell-gpui -p gentle-shell-server --features gentle-shell-gpui/driver
 printf 'windows\nfind role:textinput\nwait 3000\nscreenshot /tmp/shot.png\n' \
-  | HOME="$(mktemp -d)" GPUI_KIT_DRIVER=stdin ./target/debug/gentle-shell-gpui
+  | HOME="$(mktemp -d)" GENTLE_SHELL_GPUI_DATA_DIR="$(mktemp -d)" GPUI_KIT_DRIVER=stdin \
+    ./target/debug/gentle-shell-gpui
 ```
 
-Each command is one line and gets one line of JSON back. Commands start before the first screen paints: `wait <ms>` before a `screenshot`, or a capture can come back `ok` with only the backdrop in it. With `GPUI_KIT_DRIVER=socket:<path>` the app keeps running and listens on a Unix socket instead. `GPUI_KIT_DRIVER_SIZE=1200x800` fixes the window size, and `GPUI_KIT_DRIVER_FOREGROUND=1` lets the app come to the front. Screenshots need the offscreen renderer (Metal on macOS, WGPU on Linux), so Windows has none.
+The temporary `HOME` gives a first run on macOS and Linux; on Windows the data lives in `%APPDATA%`, so only `GENTLE_SHELL_GPUI_DATA_DIR` keeps it apart there.
+
+Each command is one line and gets one line of JSON back. Commands start before the first screen paints: `wait <ms>` before a `screenshot`, or a capture can come back `ok` with only the backdrop in it. On macOS and Linux, `GPUI_KIT_DRIVER=socket:<path>` keeps the app running and listening on a Unix socket instead; Windows has only `stdin` (the socket answers with an error and isn't created). `GPUI_KIT_DRIVER_SIZE=1200x800` fixes the window size, and `GPUI_KIT_DRIVER_FOREGROUND=1` lets the app come to the front. Screenshots work on all three systems.
 
 `find`, `click` and `drag` take a selector over the accessibility data of elements the Kit observes (`id:`, `label:"Search tabs"`, `role:textinput`, plus `within=` and `nth=`). Few of the app's elements are observed yet (the Kit's inputs are), and a plain `div` with `on_click` never is: reach those by window coordinates (`click 120 48`, in logical pixels: half the screenshot's on a 2× display) and check the result with a screenshot. The same isolation rules apply: drive a sandbox app (temporary `HOME` or `GENTLE_SHELL_GPUI_DATA_DIR`), never the user's.
 
