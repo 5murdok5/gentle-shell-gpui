@@ -697,42 +697,36 @@ pub fn webp_frames(bytes: &[u8]) -> Option<u32> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
     }
-    let (kind, size) = webp_chunk(bytes, 12)?;
+    let (kind, _) = webp_chunk(bytes, 12)?;
     match &kind {
         // VP8 (lossy) and VP8L (lossless) are single-frame; only VP8X can
         // carry an animation.
         b"VP8 " | b"VP8L" => Some(1),
         b"VP8X" => {
-            if size < 10 {
-                return None;
-            }
-            let header = bytes.get(20..30)?;
-            if header[0] & 0b0000_0010 == 0 {
-                return Some(1); // extended, but not animated
-            }
+            let (_, riff_size) = webp_chunk(bytes, 0)?;
+            let mut chunks = bytes.get(12..8usize.checked_add(riff_size as usize)?)?;
+            let (_, header) = webp_next_chunk(&mut chunks)?;
+            let header = header.get(..10)?;
+            let animated = header[0] & 0b0000_0010 != 0;
             // The canvas, from the extended header (24-bit little-endian,
             // each stored as size minus one).
             let canvas_width = webp_u24(&header[4..7])?.checked_add(1)?;
             let canvas_height = webp_u24(&header[7..10])?.checked_add(1)?;
             let mut frames = 0u32;
-            let mut at = 20 + webp_padded(size);
-            while at < bytes.len() {
-                let (kind, size) = webp_chunk(bytes, at)?;
-                let data = at + 8;
-                let next = data.checked_add(webp_padded(size))?;
-                if next > bytes.len() {
-                    return None;
+            while !chunks.is_empty() {
+                let (kind, frame) = webp_next_chunk(&mut chunks)?;
+                if !animated && kind == *b"VP8 " {
+                    check_vp8_dimensions(frame, canvas_width, canvas_height)?;
                 }
-                if kind == *b"ANMF" {
+                if animated && kind == *b"ANMF" {
                     frames = frames.checked_add(1)?;
                     // The decoder rejects an ANMF shorter than its frame
                     // header plus one sub-chunk; treat it as malformed too.
-                    if size < 24 {
+                    if frame.len() < 24 {
                         return None;
                     }
                     // A frame's rectangle must stay inside the canvas, or
                     // the decoder rejects it; count only what would decode.
-                    let frame = bytes.get(data..data + 24)?;
                     let x = webp_u24(&frame[0..3])? * 2;
                     let y = webp_u24(&frame[3..6])? * 2;
                     let w = webp_u24(&frame[6..9])?.checked_add(1)?;
@@ -744,8 +738,17 @@ pub fn webp_frames(bytes: &[u8]) -> Option<u32> {
                     {
                         return None;
                     }
+                    let mut subchunks = &frame[16..];
+                    while !subchunks.is_empty() {
+                        let (kind, data) = webp_next_chunk(&mut subchunks)?;
+                        if kind == *b"VP8 " {
+                            check_vp8_dimensions(data, w, h)?;
+                        }
+                    }
                 }
-                at = next;
+            }
+            if !animated {
+                return Some(1);
             }
             // An animation flagged but with no frames is not decodable.
             (frames > 0).then_some(frames)
@@ -764,9 +767,21 @@ fn webp_chunk(bytes: &[u8], at: usize) -> Option<([u8; 4], u32)> {
     ))
 }
 
-/// A chunk's data length rounded up to the RIFF even boundary.
-fn webp_padded(size: u32) -> usize {
-    size as usize + (size as usize & 1)
+/// Return only the payload, advancing past its even-byte padding within the parent.
+fn webp_next_chunk<'a>(chunks: &mut &'a [u8]) -> Option<([u8; 4], &'a [u8])> {
+    let (kind, size) = webp_chunk(chunks, 0)?;
+    let end = 8usize.checked_add(size as usize)?;
+    let data = chunks.get(8..end)?;
+    *chunks = chunks.get(end.checked_add(end & 1)?..)?;
+    Some((kind, data))
+}
+
+/// The VP8 key frame stores two 14-bit dimensions; the high bits are scale codes.
+fn check_vp8_dimensions(data: &[u8], width: u32, height: u32) -> Option<()> {
+    let header = data.get(..10)?;
+    let w = u16::from_le_bytes([header[6], header[7]]) & 0x3fff;
+    let h = u16::from_le_bytes([header[8], header[9]]) & 0x3fff;
+    (u32::from(w) == width && u32::from(h) == height).then_some(())
 }
 
 /// A 24-bit little-endian integer from three bytes.
@@ -1037,6 +1052,46 @@ mod tests {
         assert_eq!(gif_frames(&gif_with_frame(1, 1, 0, 0, 2, 2)), None);
         assert_eq!(gif_frames(&gif_with_frame(1, 1, 1, 0, 1, 1)), None);
         assert_eq!(gif_frames(&gif_with_frame(1, 1, 0, 1, 1, 1)), None);
+    }
+
+    fn extended_webp(animated: bool, alpha: bool, width: u8, height: u8) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        let flags = (u8::from(animated) << 1) | (u8::from(alpha) << 4);
+        // Static canvas 3x2, or a 3x2 frame on an 8x8 canvas.
+        let (w, h) = if animated { (8, 8) } else { (3, 2) };
+        bytes.extend_from_slice(&[flags, 0, 0, 0, w - 1, 0, 0, h - 1, 0, 0]);
+        if animated {
+            bytes.extend_from_slice(b"ANMF");
+            let size = if alpha { 44u32 } else { 34u32 };
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        if alpha {
+            bytes.extend_from_slice(b"ALPH\x01\0\0\0\0\0");
+        }
+        bytes.extend_from_slice(b"VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a");
+        bytes.extend_from_slice(&[width, 0, height, 0]);
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn webp_frames_checks_direct_vp8_against_frame_not_canvas() {
+        assert_eq!(webp_frames(&extended_webp(true, false, 3, 2)), Some(1));
+        assert_eq!(webp_frames(&extended_webp(true, false, 4, 2)), None);
+    }
+
+    #[test]
+    fn webp_frames_checks_vp8_after_padded_alpha() {
+        assert_eq!(webp_frames(&extended_webp(true, true, 3, 2)), Some(1));
+        assert_eq!(webp_frames(&extended_webp(true, true, 3, 1)), None);
+    }
+
+    #[test]
+    fn webp_frames_checks_static_vp8_against_canvas() {
+        assert_eq!(webp_frames(&extended_webp(false, false, 3, 2)), Some(1));
+        assert_eq!(webp_frames(&extended_webp(false, false, 3, 3)), None);
     }
 
     #[test]
