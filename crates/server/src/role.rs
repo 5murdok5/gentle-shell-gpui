@@ -31,6 +31,20 @@ impl Role {
         let file = state.join("machines.json");
         let sentinel = state.join("first-host-format.json");
         let marker = std::fs::read_to_string(&sentinel);
+        let mut preparation_failed = marker
+            .as_ref()
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
+        if let Ok(text) = &marker
+            && serde_json::from_str::<Value>(text)
+                .ok()
+                .is_some_and(|value| value.is_object())
+        {
+            preparation_failed = resume_initialization(&file, &sentinel, text).is_err();
+        }
+        let marker = std::fs::read_to_string(&sentinel);
+        preparation_failed |= marker
+            .as_ref()
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
         let generation = marker.as_ref().ok().and_then(|text| {
             serde_json::from_str::<String>(text)
                 .ok()
@@ -85,7 +99,7 @@ impl Role {
             list,
             receipts,
             receipts_unknown,
-            publication_ambiguous: false,
+            publication_ambiguous: preparation_failed,
             #[cfg(test)]
             fail_after_publication: false,
         }
@@ -173,15 +187,36 @@ impl Role {
     fn ensure_generation(&mut self) -> Result<(), String> {
         if self.generation.is_none() {
             let generation = saved::new_id();
-            if let Err(error) =
-                saved::write_private(&self.sentinel, &serde_json::to_string(&generation).unwrap())
-            {
+            let original = match std::fs::read_to_string(&self.file) {
+                Ok(text) => {
+                    let value: Value = serde_json::from_str(&text)
+                        .map_err(|_| "machine role state is unreadable or uncertain")?;
+                    validate_legacy(&value)?;
+                    Some(fingerprint(&value))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("could not read machine list: {error}")),
+            };
+            let marker = serde_json::json!({"state":"initializing", "generation":generation, "original":original}).to_string();
+            if let Err(error) = saved::write_private(&self.sentinel, &marker) {
                 self.publication_ambiguous = rename_may_be_ambiguous(&self.sentinel, &error);
-                return Err(format!("could not save first-host sentinel: {error:#}"));
+                return Err(format!("could not prepare first-host state: {error:#}"));
             }
             if let Err(error) = saved::sync_parent(&self.sentinel) {
                 self.publication_ambiguous = true;
-                return Err(format!("could not save first-host sentinel: {error:#}"));
+                return Err(format!("could not prepare first-host state: {error:#}"));
+            }
+            #[cfg(test)]
+            {
+                terminate_at_boundary("marker");
+                if let Err(error) = fail_at_boundary("after-marker") {
+                    self.publication_ambiguous = true;
+                    return Err(error.to_string());
+                }
+            }
+            if let Err(error) = resume_initialization(&self.file, &self.sentinel, &marker) {
+                self.publication_ambiguous = true;
+                return Err(format!("could not prepare first-host state: {error:#}"));
             }
             self.generation = Some(generation);
         }
@@ -260,6 +295,147 @@ impl Role {
     }
 }
 
+/// Publish and synchronize each preparation boundary before advancing.
+fn publish(path: &Path, text: &str) -> anyhow::Result<()> {
+    saved::write_private(path, text)?;
+    saved::sync_parent(path)
+}
+
+fn fingerprint(value: &Value) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, value.to_string().as_bytes());
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn validate_legacy(value: &Value) -> Result<(), String> {
+    let object = value.as_object().ok_or("invalid machine list")?;
+    if wire::parse_machine_list(value).is_none()
+        || object
+            .get("machines")
+            .is_some_and(|value| !value.is_array())
+        || object
+            .get("hostMoved")
+            .is_some_and(|value| !value.is_null() && !value.is_string())
+        || object.contains_key("firstHostGeneration")
+        || object.contains_key("firstHostReceipts")
+        || object.contains_key("firstHostReceiptsUnknown")
+    {
+        return Err("machine role state is unreadable or uncertain".into());
+    }
+    Ok(())
+}
+
+/// Resume only the two states bound to a new preparation: its original
+/// legacy value or that value with the new empty receipt base published.
+fn resume_initialization(file: &Path, sentinel: &Path, text: &str) -> anyhow::Result<()> {
+    use anyhow::{Context as _, bail, ensure};
+    let marker: Value = serde_json::from_str(text)?;
+    let object = marker
+        .as_object()
+        .context("invalid initialization marker")?;
+    ensure!(
+        object.len() == 3 && object.get("state") == Some(&Value::String("initializing".into())),
+        "invalid initialization marker"
+    );
+    let generation = object
+        .get("generation")
+        .and_then(Value::as_str)
+        .filter(|s| wire::saved_id(s))
+        .context("invalid generation")?;
+    let original = object.get("original").context("missing original state")?;
+    ensure!(
+        original.is_null()
+            || original.as_str().is_some_and(|s| s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+        "invalid original state"
+    );
+    let current = match std::fs::read_to_string(file) {
+        Ok(text) => Some(serde_json::from_str::<Value>(&text)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let (mut legacy, already_based) = match current {
+        None if original.is_null() => {
+            let mut value = wire::machine_list(&MachineList::default());
+            value.as_object_mut().unwrap().remove("type");
+            (value, false)
+        }
+        None => bail!("original machine list is missing"),
+        Some(mut value) => {
+            let fields = value.as_object_mut().context("invalid machine list")?;
+            let based = fields.contains_key("firstHostGeneration")
+                || fields.contains_key("firstHostReceipts");
+            if based {
+                ensure!(
+                    fields.remove("firstHostGeneration")
+                        == Some(Value::String(generation.to_string())),
+                    "generation mismatch"
+                );
+                ensure!(
+                    fields.remove("firstHostReceipts") == Some(serde_json::json!({})),
+                    "unexpected receipts"
+                );
+            }
+            validate_legacy(&value).map_err(anyhow::Error::msg)?;
+            if original.is_null() {
+                let mut empty = wire::machine_list(&MachineList::default());
+                empty.as_object_mut().unwrap().remove("type");
+                ensure!(based && value == empty, "original state changed");
+            } else {
+                ensure!(
+                    original.as_str() == Some(fingerprint(&value).as_str()),
+                    "original state changed"
+                );
+            }
+            (value, based)
+        }
+    };
+    if !already_based {
+        let fields = legacy.as_object_mut().context("invalid machine list")?;
+        fields.insert(
+            "firstHostGeneration".into(),
+            Value::String(generation.to_string()),
+        );
+        fields.insert("firstHostReceipts".into(), serde_json::json!({}));
+        #[cfg(test)]
+        fail_at_boundary("before-base")?;
+        publish(file, &legacy.to_string())?;
+        #[cfg(test)]
+        {
+            terminate_at_boundary("base");
+            fail_at_boundary("after-base")?;
+        }
+    }
+    #[cfg(test)]
+    fail_at_boundary("before-ready")?;
+    publish(sentinel, &serde_json::to_string(generation)?)?;
+    #[cfg(test)]
+    {
+        terminate_at_boundary("ready");
+        fail_at_boundary("after-ready")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn fail_at_boundary(boundary: &str) -> anyhow::Result<()> {
+    if std::env::var("GSS_TEST_INITIALIZATION_FAILURE").as_deref() == Ok(boundary) {
+        anyhow::bail!("simulated preparation failure at {boundary}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn terminate_at_boundary(boundary: &str) {
+    if std::env::var("GSS_TEST_INITIALIZATION_BOUNDARY").as_deref() == Ok(boundary) {
+        std::process::exit(73);
+    }
+}
+
 // `write_private` labels rename errors; earlier errors cannot have published.
 // A failed rename itself can be ambiguous on some filesystems.
 fn rename_may_be_ambiguous(path: &Path, error: &anyhow::Error) -> bool {
@@ -284,6 +460,231 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn preparation_failures_cannot_confirm_and_resume_after_restart() {
+        const STATE: &str = "GSS_TEST_INITIALIZATION_FAILURE_STATE";
+        if let Some(path) = std::env::var_os(STATE) {
+            let mut role = Role::load(Path::new(&path));
+            assert!(role.resolve_or_cancel("attempt").is_err());
+            assert!(role.apply_first_host("attempt", vec![]).is_err());
+            assert!(role.make_host(vec![]).is_err());
+            return;
+        }
+        for boundary in [
+            "after-marker",
+            "before-base",
+            "after-base",
+            "before-ready",
+            "after-ready",
+        ] {
+            let dir = Scratch::new();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "role::tests::preparation_failures_cannot_confirm_and_resume_after_restart",
+                    "--nocapture",
+                ])
+                .env(STATE, &dir.0)
+                .env("GSS_TEST_INITIALIZATION_FAILURE", boundary)
+                .status()
+                .unwrap();
+            assert!(status.success(), "boundary {boundary}");
+            let mut role = Role::load(&dir.0);
+            assert_eq!(
+                role.resolve_or_cancel("attempt").unwrap(),
+                FirstHostOutcome::Cancelled
+            );
+            assert_eq!(
+                Role::load(&dir.0)
+                    .apply_first_host("attempt", vec![])
+                    .unwrap(),
+                FirstHostOutcome::Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn process_termination_at_initialization_boundaries_can_resume() {
+        const STATE: &str = "GSS_TEST_INITIALIZATION_STATE";
+        if let Some(path) = std::env::var_os(STATE) {
+            let mut role = Role::load(Path::new(&path));
+            let _ = role.resolve_or_cancel("attempt");
+            panic!("child did not terminate at the selected boundary");
+        }
+        for boundary in ["marker", "base", "ready"] {
+            let dir = Scratch::new();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "role::tests::process_termination_at_initialization_boundaries_can_resume",
+                    "--nocapture",
+                ])
+                .env(STATE, &dir.0)
+                .env("GSS_TEST_INITIALIZATION_BOUNDARY", boundary)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73), "boundary {boundary}");
+            let mut role = Role::load(&dir.0);
+            assert_eq!(
+                role.resolve_or_cancel("attempt").unwrap(),
+                FirstHostOutcome::Cancelled
+            );
+            assert_eq!(
+                Role::load(&dir.0)
+                    .apply_first_host("attempt", vec![])
+                    .unwrap(),
+                FirstHostOutcome::Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_new_initialization_can_resume() {
+        let dir = Scratch::new();
+        std::fs::write(
+            dir.0.join("first-host-format.json"),
+            r#"{"state":"initializing","generation":"0123456789abcdef","original":null}"#,
+        )
+        .unwrap();
+        let mut role = Role::load(&dir.0);
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("first-host-format.json")).unwrap(),
+            "\"0123456789abcdef\""
+        );
+        assert_eq!(
+            role.resolve_or_cancel("attempt").unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        let mut reloaded = Role::load(&dir.0);
+        assert_eq!(
+            reloaded.apply_first_host("attempt", vec![]).unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn initializing_legacy_role_resumes_before_and_after_base_publication() {
+        for based in [false, true] {
+            let dir = Scratch::new();
+            let mut legacy = wire::machine_list(&MachineList {
+                host: true,
+                moved: None,
+                machines: vec![serde_json::json!({"id":"existing"})],
+            });
+            legacy.as_object_mut().unwrap().remove("type");
+            let marker = serde_json::json!({"state":"initializing", "generation":"0123456789abcdef", "original":fingerprint(&legacy)});
+            std::fs::write(dir.0.join("first-host-format.json"), marker.to_string()).unwrap();
+            if based {
+                let object = legacy.as_object_mut().unwrap();
+                object.insert(
+                    "firstHostGeneration".into(),
+                    serde_json::json!("0123456789abcdef"),
+                );
+                object.insert("firstHostReceipts".into(), serde_json::json!({}));
+            }
+            std::fs::write(dir.0.join("machines.json"), legacy.to_string()).unwrap();
+            let mut role = Role::load(&dir.0);
+            assert!(role.list().host);
+            assert_eq!(
+                role.list().machines,
+                vec![serde_json::json!({"id":"existing"})]
+            );
+            assert_eq!(
+                role.resolve_or_cancel("attempt").unwrap(),
+                FirstHostOutcome::Cancelled
+            );
+            assert_eq!(
+                Role::load(&dir.0)
+                    .apply_first_host("attempt", vec![])
+                    .unwrap(),
+                FirstHostOutcome::Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_initialization_base_stays_uncertain() {
+        let dir = Scratch::new();
+        let marker = r#"{"state":"initializing","generation":"0123456789abcdef","original":null}"#;
+        let sentinel = dir.0.join("first-host-format.json");
+        std::fs::write(&sentinel, marker).unwrap();
+        std::fs::create_dir(dir.0.join("machines.json")).unwrap();
+        let mut role = Role::load(&dir.0);
+        assert!(role.resolve_or_cancel("attempt").is_err());
+        assert!(role.make_host(vec![]).is_err());
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), marker);
+        assert!(dir.0.join("machines.json").is_dir());
+    }
+
+    #[test]
+    fn mismatched_initializing_preserves_both_files_across_reloads() {
+        let dir = Scratch::new();
+        let original = serde_json::json!({
+            "host": true, "hostMoved": null, "machines": [{"id": "original"}]
+        });
+        let changed = serde_json::json!({
+            "host": true, "hostMoved": null, "machines": [{"id": "changed"}]
+        });
+        let marker = serde_json::json!({
+            "state": "initializing", "generation": "0123456789abcdef",
+            "original": fingerprint(&original)
+        })
+        .to_string();
+        let marker_path = dir.0.join("first-host-format.json");
+        let data_path = dir.0.join("machines.json");
+        std::fs::write(&marker_path, &marker).unwrap();
+        std::fs::write(&data_path, changed.to_string()).unwrap();
+        let before = std::fs::read(&data_path).unwrap();
+        for _ in 0..2 {
+            let mut role = Role::load(&dir.0);
+            assert_eq!(
+                role.resolve_or_cancel("key").unwrap_err(),
+                "machine role state is unreadable or uncertain"
+            );
+            assert_eq!(
+                role.make_host(vec![]).unwrap_err(),
+                "machine role publication is uncertain; reload required"
+            );
+            assert_eq!(std::fs::read(&marker_path).unwrap(), marker.as_bytes());
+            assert_eq!(std::fs::read(&data_path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn malformed_legacy_machine_list_is_not_rewritten() {
+        let dir = Scratch::new();
+        let file = dir.0.join("machines.json");
+        let before = br#"{"host":true,"machines":"broken"}"#;
+        std::fs::write(&file, before).unwrap();
+        let mut role = Role::load(&dir.0);
+        assert!(role.resolve_or_cancel("attempt").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!dir.0.join("first-host-format.json").exists());
+    }
+
+    #[test]
+    fn initializing_rejects_changed_or_receipt_bearing_state() {
+        for value in [
+            serde_json::json!({"host":true,"machines":[]}),
+            serde_json::json!({"host":false,"machines":[],"firstHostGeneration":"0123456789abcdef","firstHostReceipts":{"attempt":false}}),
+        ] {
+            let dir = Scratch::new();
+            std::fs::write(
+                dir.0.join("first-host-format.json"),
+                r#"{"state":"initializing","generation":"0123456789abcdef","original":null}"#,
+            )
+            .unwrap();
+            let file = dir.0.join("machines.json");
+            std::fs::write(&file, value.to_string()).unwrap();
+            let before = std::fs::read(&file).unwrap();
+            let mut role = Role::load(&dir.0);
+            assert!(role.resolve_or_cancel("attempt").is_err());
+            assert!(role.apply_first_host("attempt", vec![]).is_err());
+            assert!(role.make_host(vec![]).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), before);
         }
     }
 
