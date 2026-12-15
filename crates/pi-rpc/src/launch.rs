@@ -1194,7 +1194,7 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     text.lines()
         .flat_map(|line| line.split('"').skip(1).step_by(2))
         .filter_map(move |quoted| {
-            let expanded = variables.iter().find_map(|(name, value)| {
+            let expanded = variables.iter().rev().find_map(|(name, value)| {
                 quoted
                     .strip_prefix(&format!("${name}/"))
                     .map(|rest| format!("{value}/{rest}"))
@@ -1222,7 +1222,8 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
 }
 
 /// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper, in
-/// order: a value that is absolute, with no space, `$` or parenthesis in it.
+/// order, so the last assignment of a name wins, as the shell runs it. A
+/// value counts when it is absolute, with no space, `$` or parenthesis in it.
 fn shell_variables(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
@@ -3314,6 +3315,18 @@ mod managed_tests {
         ]
         .join("\n");
         assert_eq!(shim_script(&relative, dir), None);
+        // The shell runs the last assignment of a name, so that one counts.
+        let reassigned = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"ROOT="/opt/new""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&reassigned, dir).as_deref(),
+            Some(Path::new("/opt/new/bin/gentle-shell.mjs"))
+        );
     }
 
     #[test]
