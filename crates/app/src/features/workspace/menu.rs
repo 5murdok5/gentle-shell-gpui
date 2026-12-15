@@ -669,16 +669,16 @@ impl Workspace {
             return;
         }
         if rename.project_group {
-            if !name.is_empty() {
-                // Joining a folded group unfolds it, so the workspace stays in sight.
-                self.assign_workspace_to_group(rename.index, &name, cx);
-                return;
-            }
             let Some(space) = self.spaces.get_mut(rename.index) else {
                 return;
             };
-            if space.project_group.take().is_some() {
-                self.schedule_save(cx);
+            if name.is_empty() {
+                if space.project_group.take().is_some() {
+                    self.schedule_save(cx);
+                }
+            } else if space.project_group.as_ref() != Some(&name) {
+                // Committing an unchanged field shouldn't reveal a folded group.
+                self.assign_workspace_to_group(rename.index, &name, cx);
             }
         } else if !name.is_empty() {
             self.rename_workspace(rename.index, name, cx);
@@ -833,11 +833,15 @@ impl Workspace {
         let Some(space) = self.spaces.get_mut(index) else {
             return;
         };
-        if space.project_group.as_deref() == Some(name) {
+        let joining = space.project_group.as_deref() != Some(name);
+        if joining {
+            space.project_group = Some(name.to_string());
+        }
+        let folded = self.collapsed_project_groups.len();
+        self.collapsed_project_groups.retain(|entry| entry != name);
+        if !joining && self.collapsed_project_groups.len() == folded {
             return;
         }
-        space.project_group = Some(name.to_string());
-        self.collapsed_project_groups.retain(|entry| entry != name);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -1077,6 +1081,64 @@ mod tests {
     // `super::*` brings gpui's `test` too.
     use core::prelude::v1::test;
     use gpui_kit::TestAppContext;
+
+    #[::gpui::test]
+    fn group_plus_reopens_an_existing_member_and_reveals_only_its_group(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        let folder = cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                // The fixture starts with both workspaces rooted at the temp directory.
+                ws.spaces[0].root = std::env::temp_dir().join("other-workspace");
+                ws.spaces[0].project_group = Some("Keep".into());
+                ws.spaces[1].project_group = Some("Open".into());
+                ws.collapsed_project_groups = vec!["Open".into(), "Keep".into()];
+                ws.add_workspace_to_group("Open".into(), window, cx);
+                ws.spaces[1].root.clone()
+            })
+        });
+        cx.simulate_path_prompt_response(|_| Some(vec![folder]));
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.current, 1);
+            assert_eq!(ws.spaces.len(), 2);
+            assert_eq!(ws.collapsed_project_groups, ["Keep"]);
+            let state = ws.snapshot(cx);
+            assert_eq!(state.workspaces.len(), 2);
+            assert_eq!(state.workspaces[state.current].name, "B");
+            assert_eq!(state.workspaces[1].project_group.as_deref(), Some("Open"));
+            assert_eq!(state.collapsed_project_groups, ["Keep"]);
+        });
+    }
+
+    #[::gpui::test]
+    fn revealing_a_member_schedules_a_save_only_when_folded(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update(&mut cx, |ws, cx| {
+            ws.spaces[0].project_group = Some("P".into());
+            ws.collapsed_project_groups = vec!["P".into()];
+            // Isolate the group change from the save scheduled by switching workspaces.
+            let inert = ws.save_task.take();
+            ws.assign_workspace_to_group(0, "P", cx);
+            assert!(ws.save_task.take().is_some());
+            ws.assign_workspace_to_group(0, "P", cx);
+            assert!(ws.save_task.is_none());
+            ws.save_task = inert;
+        });
+    }
+
+    #[::gpui::test]
+    fn committing_an_unchanged_project_field_keeps_the_group_folded(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[0].project_group = Some("P".into());
+                ws.start_workspace_edit(0, WorkspaceMenuSource::SidebarRow, true, window, cx);
+                ws.collapsed_project_groups = vec!["P".into()];
+                ws.finish_workspace_rename(true, window, cx);
+                assert_eq!(ws.collapsed_project_groups, ["P"]);
+            });
+        });
+    }
 
     #[::gpui::test]
     fn empty_project_group_forgets_its_fold(cx: &mut TestAppContext) {
