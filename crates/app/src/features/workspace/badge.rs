@@ -53,7 +53,10 @@ pub(super) fn group_logo_path(file: &str) -> Option<PathBuf> {
 #[derive(Default)]
 pub(super) struct GroupLogos {
     files: Vec<String>,
+    // Superseded imports still count until their copies are accounted for.
     importing: usize,
+    next_import: u64,
+    current: HashMap<String, u64>,
     cleanup: Option<async_channel::Receiver<()>>,
 }
 
@@ -338,6 +341,7 @@ impl Workspace {
         match target {
             BadgeTarget::Workspace(index) => self.set_space_badge(*index, Badge::default(), cx),
             BadgeTarget::Group(name) => {
+                self.group_logos.current.remove(name);
                 self.project_group_styles
                     .retain(|style| &style.name != name);
                 self.schedule_save(cx);
@@ -361,6 +365,7 @@ impl Workspace {
                 }
             }
             BadgeTarget::Group(name) => {
+                self.group_logos.current.remove(name);
                 self.project_group_style_mut(name).choose_glyph(icon);
                 self.schedule_save(cx);
                 cx.notify();
@@ -416,9 +421,12 @@ impl Workspace {
                 return;
             };
             let Some(path) = paths.pop() else { return };
-            let Ok(cleanup) = this.update(cx, |this, _| {
-                this.group_logos.importing += 1;
-                this.group_logos.cleanup.clone()
+            let Ok((id, cleanup)) = this.update(cx, |this, _| {
+                let logos = &mut this.group_logos;
+                logos.importing += 1;
+                logos.next_import += 1;
+                logos.current.insert(name.clone(), logos.next_import);
+                (logos.next_import, logos.cleanup.clone())
             }) else {
                 return;
             };
@@ -429,22 +437,32 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { save_group_logo(&path) })
                 .await;
-            let rejected = saved.is_err();
-            let _ = this.update(cx, |this, cx| {
-                this.group_logos.importing -= 1;
-                if let Ok(file) = saved {
-                    // Also collect copies replaced again before the debounce.
-                    if !this.group_logos.files.contains(&file) {
-                        this.group_logos.files.push(file.clone());
+            let rejected = this.update(cx, |this, cx| {
+                let logos = &mut this.group_logos;
+                logos.importing -= 1;
+                let current = logos.current.get(&name) == Some(&id);
+                if current {
+                    logos.current.remove(&name);
+                }
+                let Ok(file) = saved else {
+                    // A save during the import deferred cleanup until the last copy finished.
+                    if logos.importing == 0 && !logos.files.is_empty() {
+                        this.schedule_save(cx);
                     }
-                    if this.project_group_exists(&name) {
-                        this.project_group_style_mut(&name).logo = Some(file);
-                    }
-                    this.schedule_save(cx);
+                    return current;
+                };
+                // Even a stale copy needs cleanup after a successful save.
+                if !logos.files.contains(&file) {
+                    logos.files.push(file.clone());
+                }
+                if current && this.project_group_exists(&name) {
+                    this.project_group_style_mut(&name).logo = Some(file);
                     cx.notify();
                 }
+                this.schedule_save(cx);
+                false
             });
-            if rejected {
+            if matches!(rejected, Ok(true)) {
                 let _ = cx.update(|window, cx| {
                     let text = language::text(cx, "workspace.group.logo_rejected");
                     window.push_notification(Notification::error(text), cx);
@@ -707,7 +725,10 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::super::view::tests::{isolated, workspace_window};
-    use super::{BadgeTarget, group_logo_dir, group_logo_path, save_group_logo, workspaces};
+    use super::{
+        Badge, BadgeColor, BadgeIcon, BadgeTarget, group_logo_dir, group_logo_path,
+        save_group_logo, workspaces,
+    };
     use gpui_kit::TestAppContext;
     use std::fs;
 
@@ -802,6 +823,110 @@ mod tests {
         fs::write(&source, svg).unwrap();
         assert!(save_group_logo(&source).is_err());
         assert!(!group_logo_dir().unwrap().exists());
+    }
+
+    // Hold the real import at its cleanup wait until the caller drops the sender.
+    fn pending_import(
+        ws: &gpui_kit::Entity<super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+        width: u32,
+    ) -> async_channel::Sender<()> {
+        let source = fixture_dir().join(format!("{width}.svg"));
+        fs::write(
+            &source,
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="1"/>"#),
+        )
+        .unwrap();
+        let (release, wait) = async_channel::bounded(1);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.group_logos.cleanup = Some(wait);
+                ws.choose_group_logo("P".into(), window, cx);
+            });
+        });
+        cx.simulate_path_prompt_response(|_| Some(vec![source]));
+        cx.run_until_parked();
+        release
+    }
+
+    #[gpui::test]
+    fn later_badge_choices_win_over_pending_imports(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::badge::tests::later_badge_choices_win_over_pending_imports",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        let target = BadgeTarget::Group("P".into());
+        ws.update(&mut cx, |ws, cx| {
+            ws.assign_workspace_to_group(0, "P", cx);
+            ws.assign_workspace_to_group(1, "Q", cx);
+        });
+        // Initials are already selected. Re-selecting them is still a choice.
+        for choice in ["initials", "icon", "reset", "color"] {
+            let release = pending_import(&ws, &mut cx, 1);
+            ws.update(&mut cx, |ws, cx| {
+                assert_eq!(ws.group_logos.importing, 1);
+                match choice {
+                    "initials" => ws.choose_target_glyph(&target, None, cx),
+                    "icon" => ws.choose_target_glyph(&target, Some(BadgeIcon::Code), cx),
+                    "reset" => ws.reset_target_badge(&target, cx),
+                    "color" => {
+                        ws.set_target_badge(
+                            &target,
+                            Badge {
+                                color: Some(BadgeColor::Teal),
+                                icon: None,
+                            },
+                            cx,
+                        );
+                        ws.reset_target_badge(&BadgeTarget::Group("Q".into()), cx);
+                    }
+                    _ => unreachable!(),
+                }
+                ws.save_now(cx);
+            });
+            let before = workspaces::load().project_groups;
+            drop(release);
+            cx.run_until_parked();
+            ws.update(&mut cx, |ws, cx| ws.save_now(cx));
+            cx.run_until_parked();
+            let saved = workspaces::load().project_groups;
+            if choice == "color" {
+                assert_eq!(saved[0].badge.color, Some(BadgeColor::Teal));
+                assert!(
+                    group_logo_path(saved[0].logo.as_ref().unwrap())
+                        .unwrap()
+                        .is_file()
+                );
+            } else {
+                assert_eq!(saved, before, "{choice}");
+                assert_eq!(fs::read_dir(group_logo_dir().unwrap()).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn older_import_cannot_replace_a_newer_logo(cx: &mut TestAppContext) {
+        if isolated("features::workspace::badge::tests::older_import_cannot_replace_a_newer_logo") {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update(&mut cx, |ws, cx| ws.assign_workspace_to_group(0, "P", cx));
+        let first = pending_import(&ws, &mut cx, 1);
+        let second = pending_import(&ws, &mut cx, 2);
+        drop(second);
+        cx.run_until_parked();
+        ws.update(&mut cx, |ws, cx| ws.save_now(cx));
+        let newer = workspaces::load().project_groups;
+        let copy = group_logo_path(newer[0].logo.as_ref().unwrap()).unwrap();
+        drop(first);
+        cx.run_until_parked();
+        ws.update(&mut cx, |ws, cx| ws.save_now(cx));
+        cx.run_until_parked();
+        assert_eq!(workspaces::load().project_groups, newer);
+        assert!(copy.is_file());
+        assert_eq!(fs::read_dir(group_logo_dir().unwrap()).unwrap().count(), 1);
     }
 
     #[gpui::test]
