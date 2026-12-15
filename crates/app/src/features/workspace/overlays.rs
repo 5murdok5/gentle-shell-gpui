@@ -1014,10 +1014,18 @@ impl Workspace {
             .panes
             .values()
             .filter_map(|pane| match &pane.session {
-                Some(session) => session.read(cx).session_file().map(|file| OpenTab {
-                    file,
-                    session: Some(session.clone()),
-                }),
+                Some(session) => {
+                    let file = {
+                        let agent = session.read(cx);
+                        agent
+                            .session_file()
+                            .or_else(|| agent.launching_session().cloned())
+                    };
+                    file.map(|file| OpenTab {
+                        file,
+                        session: Some(session.clone()),
+                    })
+                }
                 None => pane.session_file.clone().map(|file| OpenTab {
                     file,
                     session: None,

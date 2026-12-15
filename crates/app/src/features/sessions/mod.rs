@@ -29,6 +29,7 @@
 //! files for it. When that Shell can't list (too old, its session gone) the
 //! screen says so, naming the machine.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -69,16 +70,32 @@ pub(crate) fn project_sessions(agent_home: &Path, cwd: &Path) -> Vec<SessionSumm
         .collect()
 }
 
+/// Resolves the raw session file paths of the open conversations off the UI
+/// thread: each raw path maps to its canonical file when it can be resolved,
+/// and to itself otherwise. Blocking: call off the UI thread.
+pub(crate) fn resolved_open_paths(open: &[PathBuf]) -> HashMap<PathBuf, PathBuf> {
+    open.iter()
+        .map(|path| {
+            let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.clone());
+            (path.clone(), resolved)
+        })
+        .collect()
+}
+
 /// The newest session in `sessions` (already newest first) whose file is not
-/// among `open`, the conversations the window's tabs show now. Resolves the
-/// open paths so a tab's spelling of a session file still matches. Call it
-/// right before opening, to skip a session another completion just opened.
+/// among `open`, the conversations the window's tabs show now. Uses the
+/// background-resolved path for tabs in `resolved`, and the pure lexical
+/// identity for tabs added since: never touches the disk, so it can run on the
+/// UI thread right before opening.
 pub(crate) fn newest_unopened(
     sessions: &[SessionSummary],
     open: &[PathBuf],
+    resolved: &HashMap<PathBuf, PathBuf>,
 ) -> Option<SessionSummary> {
-    let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let open: Vec<PathBuf> = open.iter().map(|path| resolved(path)).collect();
+    let open: Vec<PathBuf> = open
+        .iter()
+        .map(|path| resolved.get(path).cloned().unwrap_or_else(|| path.clone()))
+        .collect();
     gentle_core::sessions::newest_not_open(sessions, &open).cloned()
 }
 

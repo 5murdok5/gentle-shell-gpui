@@ -180,6 +180,7 @@ impl SessionView {
         self.cwd = cwd;
         // A conversation still waiting to be resumed belongs to the old folder.
         self.backend.pending_session = None;
+        self.backend.launching_session = None;
         self.restored_title = None;
         if self.backend.started {
             self.start(window, cx);
@@ -454,6 +455,7 @@ impl SessionView {
         self.shutdown_backend();
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
+        self.backend.launching_session = None;
         #[cfg(test)]
         if let Some(inert) = cx.try_global::<super::InertTestBackend>() {
             inert.0.set(inert.0.get() + 1);
@@ -514,6 +516,7 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         let launched = resume.clone();
+        self.backend.launching_session = launched.clone();
         match &resume {
             Some(path) => self.preload_session(path.clone(), cx),
             None => {
@@ -562,6 +565,7 @@ impl SessionView {
             if here && let Err(why) = this_machine_up(&this, cx).await {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
+                    this.backend.launching_session = None;
                     cx.notify();
                 });
                 return;
@@ -598,6 +602,7 @@ impl SessionView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        this.backend.launching_session = None;
                         cx.notify();
                     });
                     return;
@@ -639,6 +644,7 @@ impl SessionView {
                         Err(why) => {
                             let _ = this.update(cx, |this, cx| {
                                 this.backend.status = BackendStatus::Failed(why);
+                                this.backend.launching_session = None;
                                 cx.notify();
                             });
                             return;
@@ -680,6 +686,7 @@ impl SessionView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        this.backend.launching_session = None;
                         cx.notify();
                     });
                     return;
@@ -702,6 +709,7 @@ impl SessionView {
                 if let Some(path) = launched {
                     this.session_file = Some(path);
                 }
+                this.backend.launching_session = None;
                 this.refresh_state(cx);
                 // Kept until the switch lands, so the window saves this
                 // path rather than the blank session it replaces.
@@ -1471,6 +1479,72 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(starts(), 2, "one offer restarted the tab more than once");
         stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a resume is launching, the tab exposes the conversation it is
+    /// launching separately from `session_file` (which is still empty after
+    /// `pending_session` is taken); the launch identity clears once the launch
+    /// succeeds and `session_file` takes over.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_resuming_tab_keeps_its_launching_session_until_the_launch_ends(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = temp_dir("launch-session");
+        let program = args_launcher(&dir);
+        let conversation = dir.join("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+            assert_eq!(view.session_file(), None);
+            assert_eq!(view.launching_session(), Some(&conversation));
+        });
+        let started = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        assert!(started, "the resuming tab never started");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session_file(), Some(conversation.clone()));
+            assert_eq!(view.launching_session(), None);
+        });
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A failed startup clears the launch identity too, so a session that
+    /// failed to launch does not stay blocked as open in its tab.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_failed_resume_launch_clears_its_launching_session(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("launch-fail");
+        let program = dir.join("missing-gentle-shell");
+        let conversation = dir.join("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+            assert_eq!(view.launching_session(), Some(&conversation));
+        });
+        let failed = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                matches!(view.backend.status, BackendStatus::Failed(_))
+            })
+        });
+        assert!(failed, "the tab with a missing launcher did not fail");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.launching_session(), None);
+            assert_eq!(view.session_file(), None);
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

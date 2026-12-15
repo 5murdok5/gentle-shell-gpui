@@ -23,7 +23,7 @@ use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
 use super::view::{Row, choose_source, current_rows, opens_elsewhere, switch_scope};
 use super::{Scope, SessionsEvent, SessionsView, Source};
-use super::{newest_unopened, project_sessions};
+use super::{newest_unopened, project_sessions, resolved_open_paths};
 use crate::features::session::{ReadFailure, ReadSupport};
 
 fn read_summary(path: &Path) -> Option<SessionSummary> {
@@ -304,22 +304,42 @@ fn continue_last_session_skips_sessions_open_by_another_spelling() {
         sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["new", "old"]
     );
-    let first = newest_unopened(&sessions, &[]).unwrap();
+    let first = newest_unopened(&sessions, &[], &Default::default()).unwrap();
     assert_eq!(first.id, "new");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let spelled = dir.join("sub").join("..").join(new.file_name().unwrap());
     let old_path = dunce::canonicalize(&old).unwrap();
+    let snapshot = vec![spelled.clone()];
+    let resolved = resolved_open_paths(&snapshot);
+    assert_eq!(resolved.get(&spelled), Some(&first.path));
     assert_eq!(
-        newest_unopened(&sessions, &[spelled]).map(|s| s.path),
+        newest_unopened(&sessions, &snapshot, &resolved).map(|s| s.path),
         Some(old_path.clone())
+    );
+    // A tab added after the background snapshot is absent from the map: the
+    // pure lexical identity still matches the same file, with no disk call.
+    let late = first
+        .path
+        .parent()
+        .unwrap()
+        .join("sub")
+        .join("..")
+        .join(first.path.file_name().unwrap());
+    assert_eq!(
+        newest_unopened(&sessions, &[late], &resolved).map(|s| s.id),
+        Some("old".to_string())
     );
     // Re-applying the rule to the same candidates after the first request
     // finishes skips what it opened instead of selecting it again.
+    let first_open = std::slice::from_ref(&first.path);
+    let first_resolved = resolved_open_paths(first_open);
     assert_eq!(
-        newest_unopened(&sessions, std::slice::from_ref(&first.path)).map(|s| s.id),
+        newest_unopened(&sessions, first_open, &first_resolved).map(|s| s.id),
         Some("old".to_string())
     );
-    assert_eq!(newest_unopened(&sessions, &[first.path, old_path]), None);
+    let both = [first.path, old_path];
+    let both_resolved = resolved_open_paths(&both);
+    assert_eq!(newest_unopened(&sessions, &both, &both_resolved), None);
 }
 
 #[test]

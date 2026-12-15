@@ -1054,6 +1054,13 @@ impl SessionView {
             .or_else(|| self.session_file.clone())
     }
 
+    /// The conversation a start is launching to resume, while that launch is
+    /// in flight: kept after `pending_session` is taken so open-tab checks
+    /// still see it until `session_file` takes over (or the launch fails).
+    pub(crate) fn launching_session(&self) -> Option<&PathBuf> {
+        self.backend.launching_session.as_ref()
+    }
+
     /// The conversation file its running backend has open now: `None`
     /// while the backend is not up or is still switching to another one.
     /// Renaming that file goes through `set_session_name` ([`Self::rename`]),

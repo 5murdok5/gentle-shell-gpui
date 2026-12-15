@@ -2,7 +2,7 @@
 //! workspace's folder that no agent tab of the window already shows.
 
 use super::*;
-use crate::features::sessions::{newest_unopened, project_sessions};
+use crate::features::sessions::{newest_unopened, project_sessions, resolved_open_paths};
 use crate::shared::language;
 
 impl Workspace {
@@ -37,11 +37,20 @@ impl Workspace {
             window.push_notification(Notification::info(reason), cx);
             return;
         }
+        let open_snapshot: Vec<PathBuf> = self
+            .open_conversations(cx)
+            .into_iter()
+            .map(|tab| tab.file)
+            .collect();
         let agent = pi_rpc::resolve_homes().agent;
         cx.spawn_in(window, async move |this, cx| {
-            let sessions = cx
+            let (sessions, resolved) = cx
                 .background_executor()
-                .spawn(async move { project_sessions(&agent, &root) })
+                .spawn(async move {
+                    let sessions = project_sessions(&agent, &root);
+                    let resolved = resolved_open_paths(&open_snapshot);
+                    (sessions, resolved)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // The workspace may have moved, been renamed or removed since
@@ -51,12 +60,14 @@ impl Workspace {
                 };
                 // Another continuation may have opened the candidate meanwhile:
                 // choose again against the tabs open now, right before opening.
+                // No filesystem call here: tabs in `resolved` use their
+                // resolved file, tabs added since their pure lexical identity.
                 let open: Vec<PathBuf> = this
                     .open_conversations(cx)
                     .into_iter()
                     .map(|tab| tab.file)
                     .collect();
-                match newest_unopened(&sessions, &open) {
+                match newest_unopened(&sessions, &open, &resolved) {
                     Some(session) => this.open_continued_session(index, session, window, cx),
                     None => this.notice_no_session(window, cx),
                 }
