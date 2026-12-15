@@ -190,9 +190,7 @@ impl Book {
             };
             // Keep opaque references intact. Split on serialized bytes as well
             // as count, since escaped external keys can dwarf host keys.
-            let mime = block["mimeType"]
-                .as_str()
-                .filter(|mime| relay::compact_len(*mime, 448).is_some());
+            let mime = block["mimeType"].as_str();
             let image = json!({"type":"image","mimeType":mime,"ref":key});
             let size = relay::compact_len(&image, CHUNK - 2)
                 .ok_or_else(|| anyhow::anyhow!("history image reference exceeds chunk limit"))?;

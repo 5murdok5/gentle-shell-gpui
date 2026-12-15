@@ -2476,7 +2476,8 @@ fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
     blocks.extend(vec![inline.clone(); 7]);
     blocks.push(image.clone());
     let opaque = "q".repeat(600);
-    blocks.push(json!({"type":"image","ref":opaque,"mimeType":"image/png"}));
+    let mime = format!("image/png;meta={}", "b".repeat(450));
+    blocks.push(json!({"type":"image","ref":opaque,"mimeType":mime}));
     let messages = json!([{"role":"user","content":"u".repeat(1_100_000)}, {"role":"assistant","content":blocks}]);
     std::fs::write(
         scratch.project().join("project/pages"),
@@ -2490,6 +2491,7 @@ fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
     let images = giant["historyImages"].as_array().unwrap();
     assert_eq!(images.len(), 9);
     assert_eq!(images[8]["ref"], opaque);
+    assert_eq!(images[8]["mimeType"], mime);
     for block in &images[..7] {
         let command = json!({"type":"get_image","ref":block["ref"]});
         let fetched = history_request(&client, &session, command);
