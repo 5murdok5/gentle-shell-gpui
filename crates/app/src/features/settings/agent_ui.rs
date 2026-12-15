@@ -47,6 +47,7 @@ impl SettingsView {
             Some(language::text(cx, hint_key(mode)).into()),
             ui::segmented(
                 "agent-ui-mode",
+                language::text(cx, "settings.agents.agent_ui.shows"),
                 &labels,
                 Mode::ALL.iter().position(|m| *m == mode),
                 cx.listener(|_, index: &usize, _, cx| {

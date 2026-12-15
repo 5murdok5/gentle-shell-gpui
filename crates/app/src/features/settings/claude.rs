@@ -207,6 +207,7 @@ impl SettingsView {
                 },
                 ui::segmented(
                     "bridge-plan",
+                    language::text(cx, "settings.models.claude.plan"),
                     &plans,
                     plan,
                     cx.listener(|this, index: &usize, _, cx| {

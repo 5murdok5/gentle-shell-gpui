@@ -1032,15 +1032,21 @@ impl CanvasView {
                     language::text(cx, "canvas.style.tab_fill"),
                 ];
                 d.child(
-                    ui::segmented("canvas-style-tab", &tabs, Some(usize::from(fill_tab)), {
-                        let weak = cx.entity().downgrade();
-                        move |i, _, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.fill_tab = *i == 1;
-                                cx.notify();
-                            });
-                        }
-                    })
+                    ui::segmented(
+                        "canvas-style-tab",
+                        language::text(cx, "canvas.style.part"),
+                        &tabs,
+                        Some(usize::from(fill_tab)),
+                        {
+                            let weak = cx.entity().downgrade();
+                            move |i, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.fill_tab = *i == 1;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )
                     .w_full()
                     .justify_center(),
                 )

@@ -97,6 +97,7 @@ impl SettingsView {
             None,
             ui::segmented(
                 "bug-project",
+                language::text(cx, "settings.general.bug_report.project"),
                 &projects,
                 Project::REPORTS.iter().position(|p| *p == target),
                 cx.listener(|this, index: &usize, _, cx| {

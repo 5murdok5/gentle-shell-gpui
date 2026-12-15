@@ -1583,6 +1583,9 @@ impl RenderOnce for TrayTrigger {
             .role(Role::Button)
             .aria_label(language::text(cx, "workspace.browser.pages_opened"))
             .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .debug_selector(|| "pages-tray".into())
             .relative()
             .size(rems(28. / 16.))

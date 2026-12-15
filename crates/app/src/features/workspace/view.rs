@@ -3453,4 +3453,50 @@ exec /bin/cat >/dev/null
             assert!(prompt.is_focused(window));
         });
     }
+
+    /// What a screen reader gets from the window's chrome: every control it
+    /// can act on takes a click (GPUI offers one only to an element that
+    /// listens for clicks, so a menu opened on mouse down had none), and
+    /// every group of tabs has a name.
+    #[gpui::test]
+    fn every_control_takes_a_screen_readers_click_and_every_tab_list_is_named(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = workspace_window(cx);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.sidebar_visible = true;
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree: serde_json::Value = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .expect("an accessibility tree");
+        let mut controls = 0;
+        let mut problems = Vec::new();
+        for node in tree["nodes"].as_object().expect("nodes").values() {
+            let aria = &node["aria"];
+            let role = aria["role"].as_str().unwrap_or_default();
+            let what = || format!("{role} {} ({})", aria["label"], node["element_id"]);
+            match role {
+                "Button" | "Tab" | "ListBoxOption" | "TreeItem" | "CheckBox" | "Switch"
+                | "Link" => {
+                    controls += 1;
+                    let clicks = aria["on_action"]
+                        .as_array()
+                        .is_some_and(|actions| actions.iter().any(|action| action == "Click"));
+                    if !clicks {
+                        problems.push(format!("no click: {}", what()));
+                    }
+                }
+                "TabList" if aria["label"].as_str().is_none_or(str::is_empty) => {
+                    problems.push(format!("unnamed: {}", what()));
+                }
+                _ => {}
+            }
+        }
+        assert!(controls > 10, "only {controls} controls in the tree");
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
 }

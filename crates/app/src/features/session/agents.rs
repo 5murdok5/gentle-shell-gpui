@@ -1322,6 +1322,7 @@ impl SessionView {
         let view = cx.entity().downgrade();
         let tabs = ui::segmented(
             "agents-tab",
+            language::text(cx, "session.agents.tabs"),
             &[tab_agents, tab_activity, tab_jobs],
             TABS.iter().position(|t| *t == self.agents_panel.tab),
             move |ix, _, cx| {

@@ -1359,14 +1359,17 @@ impl PopoverKeys {
 /// are drawn as given, so a translated text fits: static ones pass as they
 /// are (`&["Off", "On"]`), owned ones as a slice of the texts (`&[String]`,
 /// `&Vec<String>`).
+/// `label` names the group for screen readers ("Theme, tab 2 of 3").
 pub fn segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &[impl Into<SharedString> + Clone],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         labels.iter().map(|label| (None, label.clone().into())),
         selected,
         on_select,
@@ -1375,14 +1378,17 @@ pub fn segmented(
 
 /// [`segmented`] with an icon before each label ("📁 This project",
 /// "🌐 All").
+/// `label` names the group for screen readers.
 pub fn segmented_icons(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: &[(IconName, impl Into<SharedString> + Clone)],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         options
             .iter()
             .map(|(icon, label)| (Some(*icon), label.clone().into())),
@@ -1393,6 +1399,7 @@ pub fn segmented_icons(
 
 fn segmented_options(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: impl Iterator<Item = (Option<IconName>, SharedString)>,
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
@@ -1402,6 +1409,7 @@ fn segmented_options(
     div()
         .id(id)
         .role(Role::TabList)
+        .aria_label(label)
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -1472,8 +1480,11 @@ pub fn header_actions() -> Div {
 
 /// A full segmented selector when space permits, otherwise an icon-only
 /// menu with the same options and current selection.
+/// `label` names the group for screen readers and heads the menu button's
+/// tooltip, which also names that button.
 pub fn adaptive_segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &'static [&'static str],
     selected: Option<usize>,
     compact: bool,
@@ -1481,12 +1492,12 @@ pub fn adaptive_segmented(
 ) -> impl IntoElement {
     use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 
+    let label: SharedString = label.into();
     if compact {
         let on_select = std::rc::Rc::new(on_select);
-        let tooltip = selected.and_then(|index| labels.get(index)).map_or_else(
-            || "View mode".to_string(),
-            |label| format!("View mode: {label}"),
-        );
+        let tooltip = selected
+            .and_then(|index| labels.get(index))
+            .map_or_else(|| label.to_string(), |choice| format!("{label}: {choice}"));
         ActionButton::new(id)
             .ghost()
             .xsmall()
@@ -1507,7 +1518,7 @@ pub fn adaptive_segmented(
             })
             .into_any_element()
     } else {
-        segmented(id, labels, selected, on_select).into_any_element()
+        segmented(id, label, labels, selected, on_select).into_any_element()
     }
 }
 

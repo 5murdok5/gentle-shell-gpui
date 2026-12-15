@@ -638,7 +638,7 @@ impl SettingsView {
         ))))
         .child(match columns {
             Some(columns) => stacked(
-                tabs_title,
+                tabs_title.clone(),
                 Some(tabs_hint),
                 self.choice_grid(
                     Group::Tabs,
@@ -668,10 +668,11 @@ impl SettingsView {
                 ),
             ),
             None => setting(
-                tabs_title,
+                tabs_title.clone(),
                 Some(tabs_hint),
                 ui::segmented(
                     "layout-tabs",
+                    tabs_title,
                     &tabs,
                     Some(tab_index),
                     cx.listener(|this, index: &usize, _, cx| {
@@ -688,7 +689,7 @@ impl SettingsView {
             let selected = usize::from(profile.navigation_compact());
             d.child(match columns {
                 Some(columns) => stacked(
-                    title,
+                    title.clone(),
                     None,
                     self.choice_grid(
                         Group::Navigator,
@@ -718,10 +719,11 @@ impl SettingsView {
                     ),
                 ),
                 None => control(
-                    title,
+                    title.clone(),
                     false,
                     ui::segmented(
                         "layout-navigator-style",
+                        title,
                         &navigator,
                         Some(selected),
                         cx.listener(|this, index: &usize, _, cx| {

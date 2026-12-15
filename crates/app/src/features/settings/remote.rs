@@ -242,6 +242,7 @@ impl SettingsView {
         )
         .child(div().pt_2().child(ui::segmented(
             "remote-close-tab",
+            language::text(cx, "settings.remote.close_tab.title"),
             &labels,
             RemoteTabClose::ALL.iter().position(|each| *each == choice),
             cx.listener(|_, index: &usize, _, cx| {
@@ -400,6 +401,7 @@ impl SettingsView {
             false,
             ui::segmented(
                 "remote-host",
+                language::text(cx, "settings.remote.host"),
                 &[
                     language::text(cx, "settings.toggle.off"),
                     language::text(cx, "settings.toggle.on"),
@@ -590,6 +592,7 @@ impl SettingsView {
                 on.is_none(),
                 ui::segmented(
                     "remote-tailnet",
+                    language::text(cx, "settings.remote.tailnet.switch"),
                     &[
                         language::text(cx, "settings.toggle.off"),
                         language::text(cx, "settings.toggle.on"),
@@ -720,6 +723,7 @@ impl SettingsView {
                 on.is_none(),
                 ui::segmented(
                     "remote-web",
+                    language::text(cx, "settings.remote.web.switch"),
                     &[
                         language::text(cx, "settings.toggle.off"),
                         language::text(cx, "settings.toggle.on"),
@@ -862,6 +866,7 @@ impl SettingsView {
             ntfy_on.is_none(),
             ui::segmented(
                 "remote-ntfy",
+                language::text(cx, "settings.remote.notify.ntfy"),
                 &[
                     language::text(cx, "settings.toggle.off"),
                     language::text(cx, "settings.toggle.on"),

@@ -2422,6 +2422,7 @@ impl Render for FileTreeView {
         let tabs = h_flex()
             .id("files-tree-tabs")
             .role(Role::TabList)
+            .aria_label(language::text(cx, "files.tree.tabs"))
             .flex_none()
             .px_2()
             .pb_1p5()

@@ -469,6 +469,7 @@ impl DevicePanel {
         h_flex()
             .id("device-tabs")
             .role(Role::TabList)
+            .aria_label(language::text(cx, "devices.tabs"))
             .gap_1()
             .flex_1()
             .min_w_0()

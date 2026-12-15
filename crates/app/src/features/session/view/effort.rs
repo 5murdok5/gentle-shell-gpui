@@ -530,6 +530,7 @@ fn thinking_switch(cx: &App) -> Div {
         )
         .child(ui::segmented(
             "effort-thinking-shown",
+            language::text(cx, "session.picker.effort.thinking.label"),
             &choices,
             Some(usize::from(shown)),
             |choice, _, cx| crate::features::session::thinking_view::set_shown(*choice == 1, cx),

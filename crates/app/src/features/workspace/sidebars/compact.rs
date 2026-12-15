@@ -372,6 +372,8 @@ impl Workspace {
                             this.open_workspace_add_menu(index, event.position, window, cx);
                         }),
                     )
+                    // Lets a screen reader click it (see `parts.rs`).
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(Icon::new(IconName::Plus).small().text_color(ui::muted()))
                     .test_support(),
             );

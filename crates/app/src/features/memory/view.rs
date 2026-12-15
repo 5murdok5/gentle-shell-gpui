@@ -532,6 +532,7 @@ impl Render for MemoryView {
                                 };
                                 ui::segmented(
                                     "memory-scope",
+                                    language::text(cx, "memory.scope"),
                                     &scope,
                                     selected,
                                     cx.listener(|this, index: &usize, _, cx| {

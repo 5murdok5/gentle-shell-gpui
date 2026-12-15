@@ -70,6 +70,9 @@ impl RenderOnce for BellTrigger {
             .role(Role::Button)
             .aria_label(language::text(cx, "notices.title"))
             .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .relative()
             .size(rems(28. / 16.))
             .flex()

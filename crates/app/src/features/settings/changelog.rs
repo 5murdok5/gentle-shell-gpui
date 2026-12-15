@@ -73,6 +73,7 @@ impl SettingsView {
         let names: Vec<&str> = Project::ALL.iter().map(|p| p.name()).collect();
         let header = ui::segmented(
             "changelog-project",
+            language::text(cx, "settings.updates.notes.section"),
             &names,
             Project::ALL.iter().position(|p| *p == project),
             cx.listener(|this, index: &usize, _, cx| {

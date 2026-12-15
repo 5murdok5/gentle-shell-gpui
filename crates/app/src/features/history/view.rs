@@ -308,6 +308,7 @@ impl HistoryView {
         h_flex()
             .id("history-git-sections")
             .role(Role::TabList)
+            .aria_label(language::text(cx, "history.git_sections"))
             .flex_none()
             .px_2()
             .pb_1p5()
@@ -2080,6 +2081,7 @@ impl HistoryView {
             )
             .child(ui::segmented(
                 "git-activity-source",
+                language::text(cx, "history.activity.source"),
                 &switcher,
                 Some(usize::from(source == Source::GitHub)),
                 move |choice, _, cx| {

@@ -353,7 +353,13 @@ impl SettingsView {
                 }
                 .into(),
             ),
-            ui::segmented("runs-on", &labels, selected, pick),
+            ui::segmented(
+                "runs-on",
+                language::text(cx, "settings.general.runs_on.control"),
+                &labels,
+                selected,
+                pick,
+            ),
         ))
         .child(detail)
         .child(self.render_runs_on_status(cx))

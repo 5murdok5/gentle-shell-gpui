@@ -60,6 +60,7 @@ impl SettingsView {
             None,
             ui::segmented(
                 "agent-pages",
+                language::text(cx, "settings.devices.browser.open_pages"),
                 &labels,
                 AgentPages::ALL.iter().position(|p| *p == pages),
                 cx.listener(|_, index: &usize, _, cx| {

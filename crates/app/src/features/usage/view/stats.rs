@@ -78,6 +78,7 @@ impl UsageView {
         const RANGES: [StatsRange; 3] = [StatsRange::All, StatsRange::Month, StatsRange::Week];
         let ranges = ui::segmented(
             "usage-range",
+            language::text(cx, "usage.stats.range"),
             &[range_all, range_month, range_week],
             RANGES.iter().position(|r| *r == self.range),
             cx.listener(|this, index: &usize, _, cx| this.set_range(RANGES[*index], cx)),
@@ -256,6 +257,7 @@ impl UsageView {
                         d.child(
                             ui::segmented(
                                 "usage-metric",
+                                language::text(cx, "usage.stats.metric"),
                                 &["Tokens", "Cost"],
                                 Some(if metric == Metric::Tokens { 0 } else { 1 }),
                                 cx.listener(|this, index: &usize, _, cx| {

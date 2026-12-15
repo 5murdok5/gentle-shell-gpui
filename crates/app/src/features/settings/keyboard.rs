@@ -120,6 +120,7 @@ fn command_key_setting(cx: &mut Context<SettingsView>) -> Div {
             Some(language::text(cx, "settings.keyboard.command_key.hint").into()),
             ui::segmented(
                 "command-key",
+                language::text(cx, "settings.keyboard.command_key"),
                 &labels,
                 CommandKey::ALL.iter().position(|key| *key == chosen),
                 cx.listener(|_, index: &usize, _, cx| {

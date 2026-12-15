@@ -372,6 +372,9 @@ impl RenderOnce for MusicTrigger {
             .role(Role::Button)
             .aria_label(language::text(cx, "music.title"))
             .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .size(rems(28. / 16.))
             .flex()
             .items_center()

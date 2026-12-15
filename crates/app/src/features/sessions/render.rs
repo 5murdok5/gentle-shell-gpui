@@ -469,6 +469,7 @@ impl Render for SessionsView {
             )
             .child(ui::segmented_icons(
                 "sessions-scope",
+                language::text(cx, "sessions.scope"),
                 &scope_labels.map(|(_, icon, label)| (icon, label)),
                 Some(if self.scope == Scope::Project { 0 } else { 1 }),
                 cx.listener(|this, index: &usize, _, cx| {
