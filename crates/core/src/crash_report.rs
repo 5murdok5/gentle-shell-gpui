@@ -446,16 +446,18 @@ impl CrashReport {
             }
         }
         // Even without frames it is too long (a huge panic message): cut it.
-        let mut body = encode(&self.body(Some(0)));
+        // Whole characters only, so the issue never shows half of one.
         let notice = encode(&format!("\n{TRIMMED}\n"));
-        let mut end = max
-            .saturating_sub(fixed.len() + notice.len())
-            .min(body.len());
-        // Not inside a `%XX`.
-        while end > 0 && body.as_bytes()[end.saturating_sub(2)..end].contains(&b'%') {
-            end -= 1;
+        let budget = max.saturating_sub(fixed.len() + notice.len());
+        let mut body = String::with_capacity(budget);
+        let mut buffer = [0; 4];
+        for character in self.body(Some(0)).chars() {
+            let encoded = encode(character.encode_utf8(&mut buffer));
+            if body.len() + encoded.len() > budget {
+                break;
+            }
+            body.push_str(&encoded);
         }
-        body.truncate(end);
         fixed + &body + &notice
     }
 }
@@ -481,6 +483,23 @@ mod tests {
 thread 'main' panicked at src/a.rs:1:1:\nold failure\nbacktrace:\n   0: 0x1\n\n\
 === 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 (macos aarch64)\n\
 thread 'main' panicked at src/b.rs:2:2:\nindex out of bounds\nsecond line\nbacktrace:\n   0: 0x2\n\n";
+
+    /// A percent-encoded query back to text; `None` when its bytes are not
+    /// UTF-8 (a character cut in half).
+    fn decode(url: &str) -> Option<String> {
+        let mut bytes = Vec::new();
+        let mut rest = url.as_bytes();
+        while let Some((&byte, tail)) = rest.split_first() {
+            if byte == b'%' {
+                bytes.push(u8::from_str_radix(std::str::from_utf8(&tail[..2]).ok()?, 16).ok()?);
+                rest = &tail[2..];
+            } else {
+                bytes.push(byte);
+                rest = tail;
+            }
+        }
+        String::from_utf8(bytes).ok()
+    }
 
     fn report(panics: Vec<String>, system: Option<&str>) -> CrashReport {
         CrashReport {
@@ -637,6 +656,11 @@ thread 'main' panicked at src/b.rs:2:2:\nfirst\nsecond\nimage base: 0x100000000\
             "=== 2026-12-02T09:49:33.042Z x 0.1.30 (m a)\nthread 'main' panicked at a:\n{}\nbacktrace:\n",
             "é".repeat(9000)
         );
-        assert!(report(vec![huge], None).issue_url(URL_MAX).len() <= URL_MAX);
+        // Every budget, so the cut falls at each offset of a `%C3%A9`.
+        for max in URL_MAX - 6..=URL_MAX {
+            let url = report(vec![huge.clone()], None).issue_url(max);
+            assert!(url.len() <= max);
+            assert!(decode(&url).is_some(), "a character cut in half at {max}");
+        }
     }
 }
