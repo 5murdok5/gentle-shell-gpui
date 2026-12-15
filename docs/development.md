@@ -6,7 +6,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 
 | Requirement | Details |
 | --- | --- |
-| Rust | Stable, 1.88 or newer ([install](install.md#requirements)). The workspace uses `edition = "2024"` and the code uses `if let … && …` (let chains). There is no `rust-toolchain` or `rust-version`: CI installs `dtolnay/rust-toolchain@stable`. |
+| Rust | Current stable ([install](install.md#requirements)); CI selects the stable toolchain. The workspace uses `edition = "2024"`, with no `rust-toolchain` or `rust-version`. The exact workspace minimum is unverified: the current locked Linux dependency graph includes `kstring`, which declares Rust 1.96; 1.96 is a candidate, not a verified global minimum. `File::try_lock` is a standard-library API stabilized in 1.89, not a new dependency. |
 | Components | `clippy` (CI installs it explicitly) and `rustfmt`. |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. |
 | Node.js | On the PATH (or the one the app installs in `<data dir>/gentle-shell-gpui/toolchain`). |
