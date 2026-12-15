@@ -294,6 +294,13 @@ impl ImageCache {
         }
     }
 
+    /// Hand out again the images still decoding or fetching: their fetch was
+    /// lost with the connection, and one that lands after is dropped.
+    pub fn retry_pending(&mut self) {
+        self.images
+            .retain(|_, slot| !matches!(slot, Slot::Decoding));
+    }
+
     /// File decoded images; ones pruned meanwhile stay forgotten.
     pub fn finish(&mut self, decoded: Vec<(u64, Option<Arc<Image>>)>) {
         for (key, image) in decoded {
@@ -600,6 +607,21 @@ mod tests {
         assert!(cache.request([], true).is_empty());
         assert!(cache.get(&jpeg).is_none());
         assert_eq!(cache.evicted.len(), 2);
+    }
+
+    #[test]
+    fn images_still_pending_are_asked_again_after_a_reconnect() {
+        let jpeg = UserImage::new("image/jpeg", STANDARD.encode(JPEG).into());
+        let fetched = UserImage::new("image/png", STANDARD.encode(PNG).into());
+        let mut cache = ImageCache::default();
+        let _lost = cache.request([&jpeg], false);
+        let jobs = cache.request([&fetched], false);
+        cache.finish(decode_all(jobs));
+        // Its fetch was lost with the connection: handed out again once.
+        cache.retry_pending();
+        assert_eq!(cache.request([&jpeg, &fetched], false).len(), 1);
+        assert!(cache.get(&fetched).is_some(), "a fetched image stays");
+        assert!(cache.request([&jpeg], false).is_empty());
     }
 
     #[test]

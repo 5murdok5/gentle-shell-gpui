@@ -22,7 +22,7 @@ use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::voice::Applied as VoiceApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, Link, ModelInfo, Preload, Provisional};
+use super::state::{BackendStatus, Link, ModelInfo, Preload, Preloaded, Provisional};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -80,12 +80,13 @@ fn parse_commands(data: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A remote snapshot's conversation, as one hash: its session id and
+/// A remote snapshot's conversation, as one hash: its session id, offset and
 /// `messages`, so a later snapshot can tell whether it starts with them.
-fn conversation_key(session: &Value, messages: &[Value]) -> u64 {
+fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     let mut hasher = DefaultHasher::new();
     session.to_string().hash(&mut hasher);
+    omitted.hash(&mut hasher);
     for message in messages {
         message.to_string().hash(&mut hasher);
     }
@@ -1059,19 +1060,54 @@ impl SessionView {
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
-        self.request(json!({"type": "get_messages"}), cx, |this, result, _| {
-            // The backend's answer is the conversation: a read of the session
-            // file still on its way stays out.
-            let shown = std::mem::replace(&mut this.backend.preload, Preload::Off);
-            if let Some(data) = this.report(result) {
-                if let Some(messages) = data["messages"].as_array() {
-                    this.conversation_answered(shown, messages);
-                }
-                this.backend.startup.messages_answered();
-            }
-        });
+        self.refresh_history(cx);
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
+    }
+
+    pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.defer_refresh() {
+            return;
+        }
+        let epoch = self.history.begin_refresh();
+        if self.history.renewing_tail() {
+            self.renewal_status(cx);
+        }
+        self.request(
+            json!({"type": "get_messages"}),
+            cx,
+            move |this, result, cx| {
+                if !this.history.finish_refresh(epoch) {
+                    return;
+                }
+                let data = result.as_ref().ok();
+                let page = data.and_then(super::history::Page::parse);
+                let omitted = data.and_then(|data| {
+                    let messages = data["messages"].as_array()?;
+                    (data["omittedMessages"].as_u64()? > 0).then_some(messages.is_empty())
+                });
+                if this.history.renewing_tail() {
+                    this.stage_checkpoint(page, data, cx);
+                    return;
+                }
+                let answered = data.and_then(|d| d["messages"].as_array()).map(Vec::len);
+                let complete = answered.filter(|_| {
+                    omitted.is_none() && data.is_some_and(|d| d["historyError"].is_null())
+                });
+                let warning = if data.is_some_and(|d| d["historyError"] == "paging_unavailable") {
+                    Some("session.history.unavailable")
+                } else {
+                    omitted.map(|_| "session.history.omitted")
+                };
+                this.messages_answered(result);
+                if answered.is_some()
+                    && !this.install_history(page, complete, cx)
+                    && let Some(key) = warning
+                {
+                    this.note_incomplete_history(answered == Some(0), language::text(cx, key));
+                }
+            },
+        );
     }
 
     /// What `get_state` says of the model, thinking, name and compaction.
@@ -1085,7 +1121,8 @@ impl SessionView {
     /// A remote session's snapshot, on attaching or attaching again: its
     /// conversation and state replace the tab's (its open questions follow
     /// as UI requests), and the rest is asked through the session. Its
-    /// session file is its host's, so the tab keeps none. A snapshot that
+    /// session file belongs to the host: only a Workspace tab on this
+    /// computer's own server uses it. A snapshot that
     /// continues the conversation the tab shows (brought up to date after it
     /// fell behind, or reconnected: the same session, starting with the
     /// previous snapshot's messages) continues its view: the items are
@@ -1094,35 +1131,87 @@ impl SessionView {
     /// the view over. Whether a turn runs comes from the snapshot's state:
     /// the events that said so may never have reached the tab.
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
+        // The relay can lose the connection before the UI drains its queue.
+        // Leave startup actions for the attachment that can accept them.
+        if let Some(Link::Remote(session)) = self.link()
+            && (self.awaiting_workspace_snapshot || snapshot["attachment"].is_u64())
+            && !session.current_snapshot(snapshot)
+        {
+            return;
+        }
         self.reconnecting = false;
         self.waking = None;
+        // Image fetches sent before it may have been lost on the way.
+        self.image_cache.retry_pending();
         let all = snapshot["messages"].as_array();
-        let messages = all.filter(|messages| !messages.is_empty());
+        let omitted = snapshot["omittedMessages"].as_u64().unwrap_or_default();
+        let messages = all.filter(|messages| !messages.is_empty() || omitted > 0);
         let session = &snapshot["state"]["sessionId"];
         // An empty conversation is the start of any one of the same session.
         // The previous snapshot's last message is left out: taken mid-turn,
         // it was still being written and comes back finished.
         let settled = |messages: &[Value]| messages.len().saturating_sub(1);
-        let continues = !self.transcript.items.is_empty()
-            && all
-                .zip(self.remote_shown)
-                .is_some_and(|(messages, (count, key))| {
-                    messages.len() >= count && conversation_key(session, &messages[..count]) == key
-                });
+        // Startup compares the file in conversation_answered below. Otherwise
+        // keep a matching preload for an outstanding get_messages reply.
+        let starting = std::mem::take(&mut self.awaiting_workspace_snapshot);
+        let preloaded = !starting
+            && matches!(&self.backend.preload,
+                Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
+        let continues = preloaded
+            || !self.transcript.items.is_empty()
+                && all
+                    .zip(self.remote_shown)
+                    .is_some_and(|(messages, (count, key))| {
+                        messages.len() >= count
+                            && conversation_key(session, omitted, &messages[..count]) == key
+                    });
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
-            (count, conversation_key(session, &messages[..count]))
+            (
+                count,
+                conversation_key(session, omitted, &messages[..count]),
+            )
         });
-        if !continues {
+        if !starting && !continues {
+            // Another conversation than the file's: the prompt history goes
+            // back to before the file seeded it, for the snapshot's to seed.
+            if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
+            {
+                self.unseed_history(file);
+            }
             self.reset_conversation();
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);
-        if let Some(messages) = messages {
+        if starting {
+            self.models.provisional = Provisional::Off;
+            self.backend.startup.state_answered(None);
+            self.session_file = snapshot["state"]["sessionFile"].as_str().map(PathBuf::from);
+            let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
+            if let Some(messages) = all {
+                self.conversation_answered(shown, messages);
+            }
+            self.backend.startup.messages_answered();
+            self.sync_genui_mode(cx);
+        } else if let Some(messages) = messages {
             self.apply_messages(messages);
             if continues {
                 self.transcript.take_dirty();
                 self.transcript.touch_all();
+            }
+        }
+        let complete = all
+            .filter(|_| omitted == 0 && snapshot["historyError"].is_null())
+            .map(Vec::len);
+        if !self.install_history(super::history::Page::parse(snapshot), complete, cx) {
+            let empty = all.is_none_or(Vec::is_empty);
+            if snapshot["historyError"] == "paging_unavailable" {
+                self.note_incomplete_history(
+                    empty,
+                    language::text(cx, "session.history.unavailable"),
+                );
+            } else if omitted > 0 {
+                self.note_incomplete_history(empty, language::text(cx, "session.history.omitted"));
             }
         }
         self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
@@ -1130,6 +1219,45 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.refresh_stats(cx);
+        if starting {
+            self.refresh_model_default(cx);
+            self.run_pending_actions(cx);
+        }
+    }
+
+    fn note_incomplete_history(&mut self, empty: bool, warning: String) {
+        // An ordinary empty reply leaves the previous view alone.
+        if empty {
+            self.transcript.load_messages(&[]);
+        }
+        self.transcript.notice(NoticeLevel::Warning, warning);
+    }
+
+    /// The backend's `get_messages` `result`. Its answer is the
+    /// conversation: a read of the session file still on its way stays out.
+    /// A server session's first snapshot is still to come and compares with
+    /// the file too: an answer with the file's conversation, or none, leaves
+    /// the file shown for it.
+    pub(super) fn messages_answered(&mut self, result: Result<Value>) {
+        let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
+        let snapshot_due = self.served.is_some() && self.remote_shown.is_none();
+        let Some(data) = self.report(result) else {
+            if snapshot_due && matches!(shown, Preload::Shown(_)) {
+                self.backend.preload = shown;
+            }
+            return;
+        };
+        if let Some(messages) = data["messages"].as_array() {
+            match shown {
+                Preload::Shown(file)
+                    if snapshot_due && same_conversation(&file.messages, messages) =>
+                {
+                    self.backend.preload = Preload::Shown(file);
+                }
+                shown => self.conversation_answered(shown, messages),
+            }
+        }
+        self.backend.startup.messages_answered();
     }
 
     /// The backend answered `get_messages` with `messages`, while `shown`
@@ -1139,16 +1267,24 @@ impl SessionView {
     /// task list go back to what they were before the file seeded them.
     pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
         match shown {
-            Preload::Shown(file) if file.messages == messages => {}
+            Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
             Preload::Shown(file) => {
-                self.prompt_history = file.history;
-                self.todo.load(file.todo);
+                self.todo.load(file.todo.clone());
+                self.unseed_history(file);
                 if messages.is_empty() {
                     self.transcript.load_messages(&[]);
                 }
                 self.apply_messages(messages);
             }
             Preload::Off | Preload::Reading => self.apply_messages(messages),
+        }
+    }
+
+    /// The prompt history back to before `file` seeded it, unless a prompt
+    /// was recorded since: that one stays.
+    fn unseed_history(&mut self, file: Preloaded) {
+        if self.prompt_history.same_prompts(&file.seeded) {
+            self.prompt_history = file.history;
         }
     }
 
@@ -1753,7 +1889,11 @@ impl SessionView {
     pub(super) fn sync_genui_mode(&mut self, cx: &mut Context<Self>) {
         let mode = crate::features::genui::mode::mode(cx);
         // A remote session keeps its host's mode.
-        if mode == self.genui_mode || self.link().is_none() || self.remote.is_some() {
+        if mode == self.genui_mode
+            || self.awaiting_workspace_snapshot
+            || self.link().is_none()
+            || self.remote.is_some()
+        {
             return;
         }
         self.genui_mode = mode;
@@ -1812,6 +1952,19 @@ fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Optio
         .stderr(std::process::Stdio::null());
     let (ok, out) = pi_rpc::output_within(&mut command, TITLE_TIMEOUT)?;
     ok.then_some(out)
+}
+
+/// Whether `file`, a conversation read with its images inline, is the one
+/// `sent`, whose large images a server may send by reference.
+fn same_conversation(file: &[Value], sent: &[Value]) -> bool {
+    file.len() == sent.len()
+        && file.iter().zip(sent).all(|(read, sent)| {
+            read == sent || {
+                let mut read = read.clone();
+                pi_rpc::remote::images::by_reference(&mut read, &mut |_, _, _| {});
+                read == *sent
+            }
+        })
 }
 
 #[cfg(test)]

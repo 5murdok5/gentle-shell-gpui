@@ -10,6 +10,7 @@
 //! machine; `--diagnostics-report [FILE]` ranks a recording.
 
 pub mod crash;
+pub mod report;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

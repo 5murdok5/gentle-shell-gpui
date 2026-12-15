@@ -60,8 +60,28 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces(cx) {
-            let index = space.index;
+        let spaces = self.sidebar_spaces(cx);
+        let sections = self.sidebar_project_sections();
+        let entries = sections.iter().flat_map(|section| {
+            let members = section.visible_members(&self.collapsed_project_groups, false);
+            let header = match section {
+                ProjectSection::Workspace(_) => None,
+                ProjectSection::Group { name, members: all } => {
+                    Some(Err((*name, all.as_slice(), !members.is_empty())))
+                }
+            };
+            header.into_iter().chain(members.iter().copied().map(Ok))
+        });
+        for entry in entries {
+            let index = match entry {
+                Ok(index) => index,
+                Err((name, members, expanded)) => {
+                    list = list
+                        .child(self.project_group_row(name, members, &spaces, expanded, true, cx));
+                    continue;
+                }
+            };
+            let space = &spaces[index];
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);

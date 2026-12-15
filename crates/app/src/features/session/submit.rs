@@ -307,24 +307,25 @@ impl SessionView {
         if command.is_empty() {
             return;
         }
-        let index = self.transcript.start_shell(command.clone());
+        let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
-            move |this, result, _| {
+            move |this, result, cx| {
                 this.active_shell = None;
                 match result {
-                    Ok(data) => this.transcript.finish_shell(
+                    Ok(data) => this.live_transcript().finish_shell(
                         index,
                         data["exitCode"].as_i64(),
                         data["output"].as_str().map(str::to_string),
                     ),
                     Err(error) => {
-                        this.transcript
-                            .finish_shell(index, None, Some(format!("{error:#}")))
+                        let error = format!("{error:#}");
+                        this.live_transcript().reject_shell(index, error)
                     }
                 }
+                this.bound_live_history(cx);
             },
         );
     }

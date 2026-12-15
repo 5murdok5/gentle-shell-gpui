@@ -163,6 +163,9 @@ pub(super) struct Preloaded {
     /// file seeded is not the backend's.
     pub(super) history: gentle_core::prompt_history::PromptHistory,
     pub(super) todo: Vec<TodoTask>,
+    /// The prompt history as the file left it: one that changed since (a
+    /// prompt sent meanwhile) is not put back.
+    pub(super) seeded: gentle_core::prompt_history::PromptHistory,
 }
 
 impl Backend {

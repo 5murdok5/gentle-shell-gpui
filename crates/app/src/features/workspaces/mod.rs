@@ -75,6 +75,8 @@ pub struct SavedWorkspace {
     /// Older layouts show all workspaces expanded by default.
     #[serde(default = "shown")]
     pub sidebar_expanded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_group: Option<String>,
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
@@ -98,6 +100,38 @@ pub struct Badge {
 impl Badge {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// How a project group looks in the sidebar: a badge like a workspace's, or
+/// an image logo copied into the app's folder (`group-logos/`, by file name).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGroupStyle {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+}
+
+/// The logo files `styles` show, in order.
+pub fn group_logos(styles: &[ProjectGroupStyle]) -> Vec<String> {
+    styles
+        .iter()
+        .filter_map(|style| style.logo.clone())
+        .collect()
+}
+
+impl ProjectGroupStyle {
+    pub fn is_default(&self) -> bool {
+        self.badge.is_default() && self.logo.is_none()
+    }
+
+    /// Show an icon, or the initials with `None`, in place of the logo. The
+    /// chosen color stays.
+    pub fn choose_glyph(&mut self, icon: Option<BadgeIcon>) {
+        self.badge.icon = icon;
+        self.logo = None;
     }
 }
 
@@ -321,6 +355,10 @@ pub struct SavedState {
     /// recent first: the explorer's and the palette's recent folders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_folders: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_project_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_groups: Vec<ProjectGroupStyle>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -349,6 +387,10 @@ struct SavedStateOnDisk {
     presentation: Option<LayoutProfiles>,
     #[serde(default)]
     recent_folders: Vec<PathBuf>,
+    #[serde(default)]
+    collapsed_project_groups: Vec<String>,
+    #[serde(default)]
+    project_groups: Vec<ProjectGroupStyle>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -368,6 +410,8 @@ impl From<SavedStateOnDisk> for SavedState {
             tabs_sidebar_hidden: state.tabs_sidebar_hidden,
             presentation: state.presentation,
             recent_folders: state.recent_folders,
+            collapsed_project_groups: state.collapsed_project_groups,
+            project_groups: state.project_groups,
         }
     }
 }
@@ -395,6 +439,8 @@ impl Default for SavedState {
             tabs_sidebar_hidden: false,
             presentation: None,
             recent_folders: Vec::new(),
+            collapsed_project_groups: Vec::new(),
+            project_groups: Vec::new(),
         }
     }
 }

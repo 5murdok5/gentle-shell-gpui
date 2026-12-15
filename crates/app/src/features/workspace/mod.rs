@@ -447,6 +447,7 @@ struct Space {
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
+    project_group: Option<String>,
 }
 
 impl Space {
@@ -460,6 +461,7 @@ impl Space {
             previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
+            project_group: None,
         }
     }
 }
@@ -610,7 +612,7 @@ pub struct Workspace {
     /// Width of the right Files sidebar (px at 100 % interface size).
     files_sidebar_width: f32,
     /// The workspace whose badge picker is open, and where it opened.
-    badge_picker: Option<(usize, Point<Pixels>)>,
+    badge_picker: Option<(badge::BadgeTarget, Point<Pixels>)>,
     /// The sidebar's bots: which show their assignments, what is being
     /// typed or started, and their sheets.
     bots: crate::features::bots::Bots,
@@ -685,6 +687,12 @@ pub struct Workspace {
     /// Folders last opened or closed as workspaces (canonical), most recent
     /// first; saved with the workspaces.
     recent_folders: Vec<PathBuf>,
+    collapsed_project_groups: Vec<String>,
+    /// Each project group's badge or logo, by group name.
+    project_group_styles: Vec<workspaces::ProjectGroupStyle>,
+    group_logos: badge::GroupLogos,
+    /// The inline rename field of a project group being renamed.
+    group_rename: Option<menu::GroupRename>,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -752,6 +760,7 @@ impl Workspace {
                     previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
+                    project_group: w.project_group,
                 }
             })
             .collect();
@@ -902,6 +911,10 @@ impl Workspace {
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
+            collapsed_project_groups: saved.collapsed_project_groups,
+            group_logos: badge::GroupLogos::restored(&saved.project_groups),
+            project_group_styles: saved.project_groups,
+            group_rename: None,
             music,
             devices,
             focus: cx.focus_handle(),

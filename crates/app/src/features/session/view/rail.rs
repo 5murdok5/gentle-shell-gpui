@@ -16,6 +16,16 @@ use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::scroll;
 
+/// Ask only in the direction of travel. A short page (especially a folded
+/// message) may fit entirely; either edge must still be reachable by wheel.
+fn history_edges(offset: f32, max: f32, viewport: f32, dy: f32) -> (bool, bool) {
+    let margin = viewport / 4.;
+    (
+        dy > 0. && offset <= margin,
+        dy < 0. && max - offset <= margin,
+    )
+}
+
 /// Where a glide goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -97,10 +107,23 @@ impl SessionView {
         }));
     }
 
+    pub(super) fn page_on_scroll(&mut self, dy: Pixels, cx: &mut Context<Self>) {
+        let state = self.list.state();
+        let (top, bottom) = history_edges(
+            -f32::from(state.scroll_px_offset_for_scrollbar().y),
+            f32::from(state.max_offset_for_scrollbar().y),
+            f32::from(state.viewport_bounds().size.height),
+            f32::from(dy),
+        );
+        if top || bottom {
+            self.history_scroll(top, bottom, cx);
+        }
+    }
+
     /// One frame of the glide in progress; asks for the next frame until it
     /// lands. A target the list has measured eases in; one it hasn't is
     /// approached at cruise speed (rows get measured as they near the pane).
-    pub(super) fn step_glide(&mut self, window: &mut Window) {
+    pub(super) fn step_glide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(glide) = self.live.glide.as_ref() else {
             return;
         };
@@ -157,7 +180,11 @@ impl SessionView {
             }
         };
         if done {
+            let end = glide.target == Target::End;
             self.live.glide = None;
+            if end {
+                self.history_scroll(false, true, cx);
+            }
         }
         ui::request_animation_frame(window);
     }
@@ -194,7 +221,11 @@ impl SessionView {
     }
 
     fn end_rail_drag(&mut self, cx: &mut Context<Self>) {
-        if self.live.rail_drag.take().is_some() {
+        if let Some(drag) = self.live.rail_drag.take() {
+            // Wait for release so a new page cannot move the track mid-drag.
+            if let Some((_, top)) = self.live.rail_thumb {
+                self.page_on_scroll(px(drag.thumb_top - top), cx);
+            }
             // The thumb lingers like after a wheel scroll.
             self.on_user_scroll(cx);
             cx.notify();
@@ -488,5 +519,21 @@ impl SessionView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_edges;
+
+    #[test]
+    fn history_viewport_pages_only_toward_the_approached_edge() {
+        assert_eq!(history_edges(100., 500., 400., 1.), (true, false));
+        assert_eq!(history_edges(400., 500., 400., -1.), (false, true));
+        assert_eq!(history_edges(250., 500., 400., -1.), (false, false));
+        assert_eq!(history_edges(0., 500., 400., -1.), (false, false));
+        assert_eq!(history_edges(0., 0., 400., 1.), (true, false));
+        assert_eq!(history_edges(0., 0., 400., -1.), (false, true));
+        assert_eq!(history_edges(0., 0., 400., 0.), (false, false));
     }
 }

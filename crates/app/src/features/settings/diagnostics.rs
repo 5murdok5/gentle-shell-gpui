@@ -115,17 +115,43 @@ impl SettingsView {
                         "settings.general.diagnostics.crash_hint",
                     )))
                     .child(
-                        h_flex().child(
-                            ActionButton::new("diagnostics-crash-log")
-                                .secondary()
-                                .small()
-                                .icon(Icon::new(IconName::FileText))
-                                .label(language::text(
-                                    cx,
-                                    "settings.general.diagnostics.show_crash_log",
-                                ))
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                        ),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                ActionButton::new("diagnostics-crash-log")
+                                    .secondary()
+                                    .small()
+                                    .icon(Icon::new(IconName::FileText))
+                                    .label(language::text(
+                                        cx,
+                                        "settings.general.diagnostics.show_crash_log",
+                                    ))
+                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                            )
+                            .child(
+                                ActionButton::new("diagnostics-crash-report")
+                                    .secondary()
+                                    .small()
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .label(language::text(
+                                        cx,
+                                        "settings.general.diagnostics.report_crash",
+                                    ))
+                                    .on_click(|_, window, cx| {
+                                        match diagnostics::report::latest() {
+                                            Some(report) => {
+                                                diagnostics::report::review(&report, window, cx)
+                                            }
+                                            None => window.push_notification(
+                                                Notification::info(language::text(
+                                                    cx,
+                                                    "diagnostics.crash_report.none",
+                                                )),
+                                                cx,
+                                            ),
+                                        }
+                                    }),
+                            ),
                     ),
             )
         })

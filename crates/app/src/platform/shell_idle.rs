@@ -10,7 +10,7 @@
 //!   has no child processes. Something started with `start` from `cmd` is a
 //!   child too, so it keeps the pane open until it ends.
 
-use alacritty_terminal::tty::Pty;
+use rio_vt::teletypewriter::Pty;
 
 /// Asks the operating system about one terminal's shell.
 pub struct ShellIdle(imp::Probe);
@@ -18,7 +18,7 @@ pub struct ShellIdle(imp::Probe);
 impl ShellIdle {
     /// For the shell `pty` runs, started as `program`. `None` when the
     /// shell's process can't be followed.
-    pub fn new(pty: &Pty, program: &str) -> Option<Self> {
+    pub fn new(pty: &mut Pty, program: &str) -> Option<Self> {
         imp::Probe::new(pty, program).map(Self)
     }
 
@@ -36,7 +36,7 @@ mod imp {
     use std::os::fd::AsRawFd;
     use std::path::Path;
 
-    use alacritty_terminal::tty::Pty;
+    use rio_vt::teletypewriter::{ProcessReadWrite, Pty};
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     unsafe extern "C" {
@@ -53,10 +53,11 @@ mod imp {
     }
 
     impl Probe {
-        pub fn new(pty: &Pty, program: &str) -> Option<Self> {
+        pub fn new(pty: &mut Pty, program: &str) -> Option<Self> {
             Some(Self {
-                master: pty.file().try_clone().ok()?,
-                pid: pty.child().id(),
+                // A duplicate of the PTY's master side, owned here.
+                master: pty.reader().try_clone().ok()?,
+                pid: u32::try_from(*pty.child.pid).ok()?,
                 name: Path::new(program).file_name()?.to_os_string(),
             })
         }
@@ -82,7 +83,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use alacritty_terminal::tty::Pty;
+    use rio_vt::teletypewriter::Pty;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -94,7 +95,7 @@ mod imp {
     }
 
     impl Probe {
-        pub fn new(pty: &Pty, _program: &str) -> Option<Self> {
+        pub fn new(pty: &mut Pty, _program: &str) -> Option<Self> {
             let pid = pty.child_watcher().pid()?.get();
             Some(Self { pid })
         }
