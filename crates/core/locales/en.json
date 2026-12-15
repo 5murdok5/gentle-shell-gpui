@@ -2009,7 +2009,7 @@
   "workspace.layout.restore_split_why": "Show all panes",
   "workspace.group.badge": "Icon or logo…",
   "workspace.group.choose_logo": "Choose image…",
-  "workspace.group.logo_rejected": "That image can’t be used as a logo. Choose a PNG, JPEG, GIF, WebP, ICO or SVG file of up to 1 MB.",
+  "workspace.group.logo_rejected": "Choose a static PNG, JPEG, GIF, WebP, ICO or SVG logo up to 1 MiB. Except for SVG, each side must be at most 4096 pixels.",
   "workspace.group.logo_label": "Logo image",
   "workspace.group.menu": "Group options",
   "workspace.group.new_workspace": "Open folder in group…",

@@ -114,37 +114,38 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         resvg::usvg::Tree::from_data(&bytes, &options)?;
     } else {
-        // Bound the dimensions before decoding any pixel data: the header
-        // alone gives the size, so an oversized image is rejected without an
-        // allocation of its own.
-        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()?
-            .into_dimensions()?;
-        anyhow::ensure!(
-            width <= gentle_core::workspaces::LOGO_MAX_SIDE
-                && height <= gentle_core::workspaces::LOGO_MAX_SIDE,
-            "logo is too large"
-        );
-        // An animated GIF or WebP renders one decoded frame per frame, so
-        // its total decoded size is width × height × frames. Count the
-        // frames from the block structure (no frame is decoded here) and
-        // reject an animation that would exceed the budget; static images
-        // stay.
-        let frames = match extension {
-            "gif" => gentle_core::workspaces::gif_frames(&bytes)
-                .ok_or_else(|| anyhow::anyhow!("not a valid gif"))?,
-            "webp" => gentle_core::workspaces::webp_frames(&bytes)
-                .ok_or_else(|| anyhow::anyhow!("not a valid webp"))?,
-            _ => 1,
-        };
-        anyhow::ensure!(
-            u64::from(width) * u64::from(height) * u64::from(frames)
-                <= gentle_core::workspaces::LOGO_MAX_PIXELS,
-            "animated logo is too large"
-        );
-        image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()?
-            .decode()?;
+        use image::{AnimationDecoder as _, ImageDecoder as _};
+
+        let input = std::io::Cursor::new(&bytes);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(gentle_core::workspaces::LOGO_MAX_SIDE);
+        limits.max_image_height = Some(gentle_core::workspaces::LOGO_MAX_SIDE);
+        match extension {
+            "gif" => {
+                let mut decoder = image::codecs::gif::GifDecoder::new(input)?;
+                decoder.set_limits(limits)?;
+                // Decode exactly one frame and probe only for a second, never the rest.
+                let mut frames = decoder.into_frames();
+                anyhow::ensure!(frames.next().transpose()?.is_some(), "empty GIF");
+                anyhow::ensure!(frames.next().is_none(), "animated GIF");
+            }
+            "webp" => {
+                let mut decoder = image::codecs::webp::WebPDecoder::new(input)?;
+                decoder.set_limits(limits)?;
+                anyhow::ensure!(!decoder.has_animation(), "animated WebP");
+                image::DynamicImage::from_decoder(decoder)?;
+            }
+            "png" => {
+                let decoder = image::codecs::png::PngDecoder::with_limits(input, limits)?;
+                anyhow::ensure!(!decoder.is_apng()?, "animated PNG");
+                image::DynamicImage::from_decoder(decoder)?;
+            }
+            _ => {
+                let mut reader = image::ImageReader::new(input).with_guessed_format()?;
+                reader.limits(limits);
+                reader.decode()?;
+            }
+        }
     }
     let hash: String = Sha256::digest(&bytes)[..12]
         .iter()
@@ -503,10 +504,11 @@ impl Workspace {
                     }
                 })
         };
+        let initials_selected = !has_logo && badge.icon.is_none();
         let mut icons = h_flex().flex_wrap().gap_1().child(
             cell(
                 "badge-initials".into(),
-                badge.icon.is_none(),
+                initials_selected,
                 language::text(cx, "workspace.badge.initials").into(),
             )
             .on_click(cx.listener({
@@ -518,16 +520,12 @@ impl Workspace {
                     .text_size(rems(11. / 16.))
                     .font_weight(FontWeight::BOLD)
                     .line_height(relative(1.))
-                    .text_color(if badge.icon.is_none() {
-                        hue
-                    } else {
-                        ui::muted()
-                    })
+                    .text_color(if initials_selected { hue } else { ui::muted() })
                     .child(initials(&mark.name, 2)),
             ),
         );
         for (i, icon) in BadgeIcon::ALL.into_iter().enumerate() {
-            let selected = badge.icon == Some(icon);
+            let selected = !has_logo && badge.icon == Some(icon);
             icons = icons.child(
                 cell(
                     ("badge-icon", i).into(),
@@ -824,65 +822,56 @@ mod tests {
         dir
     }
 
-    /// A decodable animated GIF: `frames` full-canvas frames of `width` ×
-    /// `height` (the logical screen), each with real pixel data.
-    fn animated_gif(frames: usize, width: u32, height: u32) -> Vec<u8> {
-        let mut data = std::io::Cursor::new(Vec::new());
+    #[test]
+    fn animated_logos_are_rejected() {
+        if isolated("features::workspace::badge::tests::animated_logos_are_rejected") {
+            return;
+        }
+        use base64::Engine as _;
+        use image::AnimationDecoder as _;
+        use std::io::Cursor;
+
+        let mut gif = Vec::new();
         {
-            let mut encoder = image::codecs::gif::GifEncoder::new(&mut data);
-            for _ in 0..frames {
-                let buffer =
-                    image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
-                encoder.encode_frame(image::Frame::new(buffer)).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for red in [0, 255] {
+                let pixel = image::RgbaImage::from_pixel(1, 1, image::Rgba([red, 0, 0, 255]));
+                encoder.encode_frame(image::Frame::new(pixel)).unwrap();
             }
         }
-        data.into_inner()
-    }
-
-    /// A decodable animated WebP: `frames` full-canvas frames of `width` ×
-    /// `height` (the canvas), each carrying the same lossless VP8L bitstream.
-    /// The image crate's encoder only writes static lossless WebP, so the
-    /// animation container is assembled around one encoded frame.
-    fn animated_webp(frames: usize, width: u32, height: u32) -> Vec<u8> {
-        let vp8l = {
-            let mut data = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::new_rgb8(width, height)
-                .write_to(&mut data, image::ImageFormat::WebP)
-                .unwrap();
-            // "RIFF"(4) size(4) "WEBP"(4), then the whole VP8L chunk.
-            data.into_inner()[12..].to_vec()
+        // Two 1×1 frames each. The image crate only encodes static WebP and PNG.
+        let decode = |data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap()
         };
-        let mut body = Vec::new();
-        body.extend_from_slice(b"WEBP");
-        // VP8X: the animation flag, then the canvas size minus one (24-bit LE).
-        body.extend_from_slice(b"VP8X");
-        body.extend_from_slice(&10u32.to_le_bytes());
-        body.push(0b0000_0010);
-        body.extend_from_slice(&[0, 0, 0]);
-        body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
-        body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
-        // ANIM: background color, then loop count.
-        body.extend_from_slice(b"ANIM");
-        body.extend_from_slice(&6u32.to_le_bytes());
-        body.extend_from_slice(&[0, 0, 0, 0, 1, 0]);
-        for _ in 0..frames {
-            let mut frame = Vec::new();
-            frame.extend_from_slice(&[0, 0, 0]); // x
-            frame.extend_from_slice(&[0, 0, 0]); // y
-            frame.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
-            frame.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
-            frame.extend_from_slice(&[100, 0, 0]); // duration
-            frame.push(0); // frame flags
-            frame.extend_from_slice(&vp8l);
-            body.extend_from_slice(b"ANMF");
-            body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-            body.extend_from_slice(&frame);
+        let webp = decode(
+            "UklGRngAAABXRUJQVlA4WAoAAAACAAAAAAAAAAAAQU5JTQYAAAAAAAAAAABBTk1GIgAAAAAAAAAA\
+             AAAAAAAAAGQAAABWUDhMCQAAAC8AAAAAiIj+BwBBTk1GIgAAAAAAAAAAAAAAAAAAAGQAAABWUDhM\
+             CgAAAC8AAAAAiP5H/wM=",
+        );
+        let png = decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACGFjVEwAAAACAAAAAPONk3AAAAAa\
+             ZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEACgAAWn8w0AAAAA1JREFUeAEBAgD9/wAAAAIAAX4F\
+             DdIAAAAaZmNUTAAAAAEAAAABAAAAAQAAAAAAAAAAAAEACgAAwQzaBAAAABFmZEFUAAAAAngBAQIA\
+             /f8A/wEBAQBzi7zMAAAAAElFTkSuQmCC",
+        );
+        let webp_decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(&webp)).unwrap();
+        let png_decoder = image::codecs::png::PngDecoder::new(Cursor::new(&png)).unwrap();
+        for frames in [
+            webp_decoder.into_frames(),
+            png_decoder.apng().unwrap().into_frames(),
+        ] {
+            assert_eq!(frames.collect_frames().unwrap().len(), 2);
         }
-        let mut out = Vec::with_capacity(body.len() + 8);
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&body);
-        out
+
+        let source = fixture_dir().join("logo");
+        let accepted = [gif, webp, png].map(|bytes| {
+            fs::write(&source, bytes).unwrap();
+            save_group_logo(&source).is_ok()
+        });
+        assert_eq!(accepted, [false; 3], "GIF, WebP, APNG");
+        assert!(!group_logo_dir().unwrap().exists());
     }
 
     #[test]
@@ -951,14 +940,6 @@ mod tests {
         }
         let source = fixture_dir().join("logo");
 
-        // A static (single-frame) GIF still imports.
-        fs::write(&source, animated_gif(1, 8, 8)).unwrap();
-        assert!(save_group_logo(&source).is_ok());
-
-        // An animated GIF within the decoded-pixel budget still imports.
-        fs::write(&source, animated_gif(2, 64, 64)).unwrap();
-        assert!(save_group_logo(&source).is_ok());
-
         // A side beyond the cap is rejected before its pixels are decoded.
         let mut data = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(1, gentle_core::workspaces::LOGO_MAX_SIDE + 1)
@@ -967,65 +948,12 @@ mod tests {
         fs::write(&source, data.into_inner()).unwrap();
         assert!(save_group_logo(&source).is_err());
 
-        // An animation whose total decoded pixels exceed the budget is
-        // rejected with the budget error, not a decode failure.
-        fs::write(&source, animated_gif(257, 256, 256)).unwrap();
-        assert_eq!(
-            save_group_logo(&source).unwrap_err().to_string(),
-            "animated logo is too large"
-        );
-    }
-
-    #[test]
-    fn animated_webp_fixture_is_a_real_animation() {
-        if isolated("features::workspace::badge::tests::animated_webp_fixture_is_a_real_animation")
-        {
-            return;
-        }
-        use image::AnimationDecoder as _;
-        let bytes = animated_webp(3, 8, 8);
-        let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
-        assert!(decoder.has_animation());
-        let frames = decoder
-            .into_frames()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(frames.len(), 3);
-    }
-
-    #[test]
-    fn animated_webp_is_bounded_before_decoding() {
-        if isolated("features::workspace::badge::tests::animated_webp_is_bounded_before_decoding") {
-            return;
-        }
-        let source = fixture_dir().join("logo.webp");
-
-        // A static (single-frame) WebP still imports.
+        // A truncated static WebP must still fail to decode.
         let mut data = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(8, 8)
             .write_to(&mut data, image::ImageFormat::WebP)
             .unwrap();
-        fs::write(&source, data.into_inner()).unwrap();
-        assert!(save_group_logo(&source).is_ok());
-
-        // An animated WebP within the decoded-pixel budget still imports.
-        fs::write(&source, animated_webp(2, 64, 64)).unwrap();
-        assert!(save_group_logo(&source).is_ok());
-
-        // At the exact budget the animation still imports.
-        fs::write(&source, animated_webp(256, 256, 256)).unwrap();
-        assert!(save_group_logo(&source).is_ok());
-
-        // An animation whose total decoded pixels exceed the budget is
-        // rejected with the budget error, not a decode failure.
-        fs::write(&source, animated_webp(257, 256, 256)).unwrap();
-        assert_eq!(
-            save_group_logo(&source).unwrap_err().to_string(),
-            "animated logo is too large"
-        );
-
-        // Malformed or truncated WebP bytes fail closed.
-        let whole = animated_webp(2, 64, 64);
+        let whole = data.into_inner();
         fs::write(&source, &whole[..whole.len() - 4]).unwrap();
         assert!(save_group_logo(&source).is_err());
     }
