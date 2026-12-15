@@ -6436,7 +6436,6 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     );
 }
 
-#[cfg(unix)]
 fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |view, _| {
         view.transcript
