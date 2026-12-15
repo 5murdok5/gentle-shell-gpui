@@ -382,6 +382,26 @@ fn continue_last_session_sees_a_wsl_tab_through_its_linux_path() {
         newest_unopened(&sessions, &open, &Default::default(), &wsl).map(|s| s.id),
         Some("old".to_string())
     );
+    // A tab opened from the listing names its file as this computer does
+    // until its Pi reports the Linux path: that spelling counts as open too,
+    // with either separator, never mapped again.
+    for host in [
+        r"\\wsl.localhost\Ubuntu\home\me\s\new.jsonl",
+        "//wsl.localhost/Ubuntu/home/me/s/new.jsonl",
+    ] {
+        let open = vec![PathBuf::from(host)];
+        let resolved = resolved_open_paths(&open, &wsl);
+        assert_eq!(
+            newest_unopened(&sessions, &open, &resolved, &wsl).map(|s| s.id),
+            Some("old".to_string()),
+            "{host}"
+        );
+        assert_eq!(
+            newest_unopened(&sessions, &open, &Default::default(), &wsl).map(|s| s.id),
+            Some("old".to_string()),
+            "{host}"
+        );
+    }
     // On this computer a Linux-looking path is just a path: nothing maps it.
     assert_eq!(
         newest_unopened(&sessions, &open, &Default::default(), &Backend::Local).map(|s| s.id),
