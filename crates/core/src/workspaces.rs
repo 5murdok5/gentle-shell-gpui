@@ -704,7 +704,11 @@ pub fn webp_frames(bytes: &[u8]) -> Option<u32> {
         b"VP8 " | b"VP8L" => Some(1),
         b"VP8X" => {
             let (_, riff_size) = webp_chunk(bytes, 0)?;
-            let mut chunks = bytes.get(12..8usize.checked_add(riff_size as usize)?)?;
+            // The decoder can read trailing frames beyond the declared RIFF size.
+            if riff_size as usize != bytes.len() - 8 {
+                return None;
+            }
+            let mut chunks = &bytes[12..];
             let (_, header) = webp_next_chunk(&mut chunks)?;
             let header = header.get(..10)?;
             let animated = header[0] & 0b0000_0010 != 0;
@@ -741,9 +745,18 @@ pub fn webp_frames(bytes: &[u8]) -> Option<u32> {
                     let mut subchunks = &frame[16..];
                     while !subchunks.is_empty() {
                         let (kind, data) = webp_next_chunk(&mut subchunks)?;
-                        if kind == *b"VP8 " {
-                            check_vp8_dimensions(data, w, h)?;
-                        }
+                        let vp8 = match &kind {
+                            b"VP8 " => data,
+                            b"ALPH" => {
+                                let (next, data) = webp_next_chunk(&mut subchunks)?;
+                                if next != *b"VP8 " {
+                                    return None;
+                                }
+                                data
+                            }
+                            _ => continue,
+                        };
+                        check_vp8_dimensions(vp8, w, h)?;
                     }
                 }
             }
@@ -1086,6 +1099,35 @@ mod tests {
     fn webp_frames_checks_vp8_after_padded_alpha() {
         assert_eq!(webp_frames(&extended_webp(true, true, 3, 2)), Some(1));
         assert_eq!(webp_frames(&extended_webp(true, true, 3, 1)), None);
+    }
+
+    #[test]
+    fn webp_frames_rejects_frames_beyond_declared_riff_size() {
+        let mut bytes = extended_webp(true, false, 3, 2);
+        let frame = bytes.windows(4).position(|w| w == b"ANMF").unwrap();
+        bytes.extend_from_within(frame..);
+        assert_eq!(webp_frames(&bytes), None);
+
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(webp_frames(&bytes), Some(2));
+    }
+
+    #[test]
+    fn webp_frames_rejects_unknown_chunk_after_alpha() {
+        let mut bytes = extended_webp(true, true, 3, 2);
+        let vp8 = bytes.windows(4).position(|w| w == b"VP8 ").unwrap();
+        bytes[vp8..vp8 + 4].copy_from_slice(b"TEST");
+        assert_eq!(webp_frames(&bytes), None);
+    }
+
+    #[test]
+    fn webp_frames_requires_vp8_after_alpha_inside_same_frame() {
+        let mut bytes = extended_webp(true, true, 3, 2);
+        let frame = bytes.windows(4).position(|w| w == b"ANMF").unwrap();
+        // End the frame after its 16-byte header and padded 10-byte ALPH chunk.
+        bytes[frame + 4..frame + 8].copy_from_slice(&26u32.to_le_bytes());
+        assert_eq!(webp_frames(&bytes), None);
     }
 
     #[test]
