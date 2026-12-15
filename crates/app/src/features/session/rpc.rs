@@ -177,8 +177,15 @@ impl SessionView {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                self.transcript
-                    .notice(NoticeLevel::Error, format!("{error:#}"));
+                let disconnected = matches!(self.link(), Some(Link::Remote(_)))
+                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        error.kind() == std::io::ErrorKind::ConnectionAborted
+                            && error.to_string() == "the connection to the other machine was lost"
+                    });
+                if !disconnected {
+                    self.transcript
+                        .notice(NoticeLevel::Error, format!("{error:#}"));
+                }
                 None
             }
         }

@@ -159,10 +159,15 @@ impl RemoteSession {
             Some("event") => self.record(&mut link, &message["record"]),
             Some("response") => {
                 let id = message["id"].as_str().unwrap_or_default();
-                let waiting = link.pending.remove(id);
-                if let (Some(waiting), Ok(response)) =
-                    (waiting, serde_json::from_value(message["record"].clone()))
-                {
+                if let Some(waiting) = link.pending.remove(id) {
+                    let response = serde_json::from_value(message["record"].clone())
+                        .unwrap_or_else(|_| Response {
+                            id: Some(id.to_string()),
+                            command: String::new(),
+                            success: false,
+                            data: Value::Null,
+                            error: Some("the connection to the other machine was lost".into()),
+                        });
                     let _ = waiting.try_send(response);
                 }
             }
@@ -279,10 +284,12 @@ impl RemoteSession {
     pub fn request(&self, command: Value) -> impl Future<Output = Result<Response>> + use<> {
         let sent = self.send_request(command);
         async move {
-            let response = sent?
-                .recv()
-                .await
-                .map_err(|_| anyhow!("the connection to the other machine was lost"))?;
+            let response = sent?.recv().await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "the connection to the other machine was lost",
+                )
+            })?;
             if response.success {
                 Ok(response)
             } else {
