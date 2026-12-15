@@ -590,10 +590,10 @@ Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color
 
 Everything a person clicks is also a named control for screen readers (AccessKit) and for GPUI Kit's driver, which finds elements by the same data ([Driving the app](development.md#driving-the-app)). `ActionButton` and the kit's inputs already are. A hand-drawn clickable (`div` or `h_flex` with `.on_click`) needs:
 
-- `.role(..)`: `Role::Button` for an action, `Role::Tab` for a tab or a navigation row, `Role::ListBoxOption` for a row of a pick list.
-- `.aria_label(..)`: the text the control shows or its tooltip, from the catalogs; an icon-only control uses its tooltip's text, without the shortcut.
-- Its state: `.aria_selected(..)` for the current tab, row or tool, and `.aria_expanded(..)` for something that folds or opens a popover.
-- `.test_support()` last, after the rest of the chain: it registers the element with the driver in builds that have it, and is nothing otherwise.
+- `.role(..)`: `Role::Button` for an action, `Role::Tab` for a tab or a navigation row, `Role::ListBoxOption` for a row of a pick list. The row or strip that holds tabs is a `Role::TabList`, so a screen reader can say "tab 2 of 5".
+- `.aria_label(..)`: the text the control shows or its tooltip, from the catalogs; an icon-only control uses its tooltip's text, without the shortcut. On an `ActionButton`, `.action_tooltip(text, &Action, context, cx)` shows "text (keys)" and names the button `text`.
+- Its state: `.aria_selected(..)` for the current tab, option or row, `.aria_toggled(..)` for a button that stays on (a rail tool, the current workspace), and `.aria_expanded(..)` for something that folds or opens a popover.
+- `.test_support()` last, after the rest of the chain: it registers the element with the driver in builds that have it, and is nothing otherwise. The one call after it is the Kit's `.a11y_disabled(..)`, which wraps the observed element so the driver reports the disabled state too.
 
 A function that hands back a `Stateful<Div>` for its caller to extend sets the role and label, and the caller adds `.test_support()`. Labels name what the control shows and never hold secrets (tokens, keys, passwords): other programs on the machine can read them.
 

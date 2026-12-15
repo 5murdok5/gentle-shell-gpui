@@ -110,15 +110,17 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = if space.is_some() {
-            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        // Named as its tooltip reads, without the keys.
+        let (label, tip): (SharedString, SharedString) = if space.is_some() {
+            let keyed = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
+            (tip.into(), keyed)
         } else {
-            name.clone().into()
+            (name.clone().into(), name.clone().into())
         };
         h_flex()
             .id("workspace-chip")
             .role(Role::Button)
-            .aria_label(tip.clone())
+            .aria_label(label)
             .debug_selector(|| "workspace-chip".into())
             .h(rems(TITLE_ITEM / 16.))
             .pl(rems(5. / 16.))
@@ -216,6 +218,7 @@ impl Workspace {
         let close_label: SharedString = language::text(cx, "workspace.tabs.close").into();
         let strip = h_flex()
             .id("horizontal-tab-scroll")
+            .role(Role::TabList)
             .track_scroll(&self.tab_list.strip)
             .gap(px(2.))
             .min_w_0()
@@ -487,12 +490,12 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         title_button("new-tab", IconName::Plus)
-                            .tooltip(ui::with_action_keys(
-                                &language::text(cx, "workspace.tabs.new"),
+                            .action_tooltip(
+                                language::text(cx, "workspace.tabs.new"),
                                 &NewTab,
                                 None,
                                 cx,
-                            ))
+                            )
                             .dropdown_menu(move |menu, window, cx| {
                                 new_tab_menu(menu, weak.clone(), window, cx)
                             })
@@ -722,12 +725,12 @@ impl Workspace {
             .child(
                 title_button("title-screens", IconName::Settings)
                     .selected(open_screen)
-                    .tooltip(ui::with_action_keys(
-                        &language::text(cx, "workspace.screens.tooltip"),
+                    .action_tooltip(
+                        language::text(cx, "workspace.screens.tooltip"),
                         &OpenSettings,
                         None,
                         cx,
-                    ))
+                    )
                     .dropdown_menu(move |menu, window, cx| {
                         type Open = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
                         let entry = |icon: IconName,

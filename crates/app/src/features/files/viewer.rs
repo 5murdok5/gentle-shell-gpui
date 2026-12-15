@@ -1480,7 +1480,7 @@ impl FileView {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Save))
-                        .tooltip(ui::with_action_keys(&save_label, &Save, Some(CONTEXT), cx))
+                        .action_tooltip(save_label.clone(), &Save, Some(CONTEXT), cx)
                         .loading(saving)
                         .disabled(!dirty || saving)
                         .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),

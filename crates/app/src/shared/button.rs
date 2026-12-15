@@ -16,8 +16,9 @@
 //! open a popover.
 //!
 //! Like the kit's, it is a button to assistive technology and to GPUI Kit's
-//! driver: named by its label, or its tooltip when it shows only an icon;
-//! selected and disabled as drawn.
+//! driver: named by its label, or its tooltip when it shows only an icon
+//! (without the keys [`ActionButton::action_tooltip`] adds); pressed while
+//! selected, and disabled as drawn.
 
 use std::rc::Rc;
 
@@ -78,6 +79,9 @@ pub struct ActionButton {
     label: Option<SharedString>,
     label_color: Option<Hsla>,
     tooltip: Option<SharedString>,
+    /// What an icon-only button is called when its tooltip carries more
+    /// than its name (the keys that run it).
+    name: Option<SharedString>,
     on_click: Option<OnClick>,
     selector: Option<Selector>,
 }
@@ -98,6 +102,7 @@ impl ActionButton {
             label: None,
             label_color: None,
             tooltip: None,
+            name: None,
             on_click: None,
             selector: None,
         }
@@ -184,6 +189,21 @@ impl ActionButton {
 
     pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    /// A tooltip of `text` and the keys that run `action` right now
+    /// ([`ui::with_action_keys`]); the button is called `text` alone.
+    pub fn action_tooltip(
+        mut self,
+        text: impl Into<SharedString>,
+        action: &dyn Action,
+        context: Option<&str>,
+        cx: &App,
+    ) -> Self {
+        let text = text.into();
+        self.tooltip = Some(ui::with_action_keys(&text, action, context, cx));
+        self.name = Some(text);
         self
     }
 
@@ -276,14 +296,18 @@ impl RenderOnce for ActionButton {
             _ => ui::fg(),
         });
         let tooltip = self.tooltip.clone();
-        let name = self.label.clone().or_else(|| tooltip.clone());
+        let name = self
+            .label
+            .clone()
+            .or_else(|| self.name.clone())
+            .or_else(|| tooltip.clone());
         let on_click = self.on_click.clone();
         let selector = self.selector;
 
         self.base
             .role(Role::Button)
             .when_some(name, |d, name| d.aria_label(name))
-            .when(self.selected, |d| d.aria_selected(true))
+            .when(self.selected, |d| d.aria_toggled(Toggled::True))
             .flex()
             .flex_row()
             .h(rems(height / 16.))
@@ -386,7 +410,91 @@ impl RenderOnce for ActionButton {
                 d.child(Icon::new(IconName::ChevronDown).xsmall().text_color(accent))
             })
             .refine_style(&caller)
+            // After `test_support()`, as the Kit's own controls do: the
+            // driver's snapshot then reports the disabled state too.
             .test_support()
             .a11y_disabled(!interactive)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::assets::IconName;
+    use gpui_kit::component::{Icon, Selectable as _};
+    use gpui_kit::{
+        Context, IntoElement, KeyBinding, ParentElement as _, Render, TestAppContext, Window,
+        actions, div,
+    };
+    use serde_json::{Value, json};
+
+    use super::ActionButton;
+
+    actions!(action_button_test, [Run]);
+
+    struct Host;
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(
+                    ActionButton::new("labeled")
+                        .label("Save")
+                        .tooltip("Save the file"),
+                )
+                .child(
+                    ActionButton::new("keyed")
+                        .icon(Icon::new(IconName::Command))
+                        .action_tooltip("Commands", &Run, None, cx),
+                )
+                .child(
+                    ActionButton::new("on")
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip("Files")
+                        .selected(true),
+                )
+                .child(
+                    ActionButton::new("off")
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip("Git")
+                        .disabled(true),
+                )
+        }
+    }
+
+    /// What a screen reader and the driver get for each button: its label,
+    /// else its tooltip without the keys `action_tooltip` adds; pressed
+    /// only while selected.
+    #[gpui::test]
+    fn a_button_is_named_by_its_label_or_its_tooltip_without_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([KeyBinding::new("ctrl-alt-k", Run, None)]);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host);
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree: Value = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .expect("an accessibility tree");
+        let aria = |id: &str| {
+            let element = format!("Name(\"{id}\")");
+            tree["nodes"]
+                .as_object()
+                .and_then(|nodes| nodes.values().find(|node| node["element_id"] == *element))
+                .map(|node| node["aria"].clone())
+                .unwrap_or_else(|| panic!("no node for {id}"))
+        };
+        assert_eq!(aria("labeled"), json!({"role": "Button", "label": "Save"}));
+        assert_eq!(
+            aria("keyed"),
+            json!({"role": "Button", "label": "Commands"})
+        );
+        assert_eq!(
+            aria("on"),
+            json!({"role": "Button", "label": "Files", "toggled": "True"})
+        );
+        assert_eq!(aria("off")["label"], "Git");
+        assert_eq!(aria("off").get("toggled"), None);
     }
 }

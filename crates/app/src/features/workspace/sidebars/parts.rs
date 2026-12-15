@@ -454,7 +454,7 @@ impl Workspace {
                     .id(("workspace-select", index))
                     .role(Role::Button)
                     .aria_label(name.clone())
-                    .aria_selected(space.current)
+                    .aria_toggled(space.current.into())
                     .flex_1()
                     .min_w_0()
                     .h_full()

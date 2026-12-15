@@ -704,12 +704,12 @@ impl Workspace {
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))
-            .tooltip(ui::with_action_keys(
-                &language::text(cx, "workspace.menu.new_workspace"),
+            .action_tooltip(
+                language::text(cx, "workspace.menu.new_workspace"),
                 &OpenWorkspaces,
                 None,
                 cx,
-            ))
+            )
             .on_click(cx.listener(|this, _, window, cx| this.open_workspace_switcher(window, cx)))
     }
 

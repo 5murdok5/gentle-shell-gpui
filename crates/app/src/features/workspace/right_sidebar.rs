@@ -726,7 +726,7 @@ impl Workspace {
             .id(("layout-shortcut", tool as usize))
             .role(Role::Button)
             .aria_label(language::text(cx, tool.label_key()))
-            .aria_selected(selected)
+            .aria_toggled(selected.into())
             .size(rems(size / 16.))
             .flex_none()
             .items_center()

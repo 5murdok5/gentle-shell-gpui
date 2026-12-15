@@ -17,6 +17,8 @@ use super::{Activity, CATEGORIES, Category, Line, PaletteAction, PaletteEvent, P
 impl PaletteView {
     fn render_categories(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
+            .id("palette-categories")
+            .role(Role::TabList)
             .px_4()
             .py_2()
             .gap_1()

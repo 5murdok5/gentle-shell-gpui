@@ -798,15 +798,15 @@ impl Render for Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::SquareTerminal))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(
+                                            .action_tooltip(
+                                                language::text(
                                                     cx,
                                                     "workspace.floating_terminal.open",
                                                 ),
                                                 &ToggleFloatingTerminal,
                                                 None,
                                                 cx,
-                                            ))
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_toggle_floating_terminal(
                                                     &ToggleFloatingTerminal,
@@ -820,12 +820,12 @@ impl Render for Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::Command))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(cx, "workspace.palette.commands"),
+                                            .action_tooltip(
+                                                language::text(cx, "workspace.palette.commands"),
                                                 &OpenPalette,
                                                 None,
                                                 cx,
-                                            ))
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_open_palette(&OpenPalette, window, cx)
                                             })),
@@ -849,8 +849,8 @@ impl Render for Workspace {
                                                         IconName::PanelRightOpen
                                                     },
                                                 ))
-                                                .tooltip(ui::with_action_keys(
-                                                    &language::text(
+                                                .action_tooltip(
+                                                    language::text(
                                                         cx,
                                                         if self.sidebar_visible
                                                             && !self.files_sidebar_motion.suspended
@@ -863,7 +863,7 @@ impl Render for Workspace {
                                                     &ToggleSidebar,
                                                     None,
                                                     cx,
-                                                ))
+                                                )
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.request_sidebar(window, cx)
                                                 })),

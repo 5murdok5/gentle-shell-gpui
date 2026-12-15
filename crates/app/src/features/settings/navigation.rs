@@ -685,6 +685,7 @@ pub(super) fn sidebar(
         .child(
             v_flex()
                 .id("settings-navigation-scroll")
+                .role(Role::TabList)
                 .flex_1()
                 .min_h_0()
                 .scroll_y()
