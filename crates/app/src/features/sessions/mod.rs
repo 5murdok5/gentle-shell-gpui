@@ -57,26 +57,43 @@ pub fn file_title(path: &Path) -> Option<String> {
 }
 
 /// The saved sessions of `cwd`'s project, newest first, with their files
-/// resolved so a tab's spelling of one still matches. Blocking: call off the
-/// UI thread.
-pub(crate) fn project_sessions(agent_home: &Path, cwd: &Path) -> Vec<SessionSummary> {
+/// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
+/// agents run on (whose own spelling of an open tab's file
+/// [`newest_unopened`] maps back). Blocking: call off the UI thread.
+pub(crate) fn project_sessions(
+    agent_home: &Path,
+    cwd: &Path,
+) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    discovery::list_sessions(agent_home, cwd, Scope::Project)
+    let sessions = discovery::list_sessions(agent_home, cwd, Scope::Project)
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);
             session
         })
-        .collect()
+        .collect();
+    (sessions, crate::features::backend::for_tab(cwd))
+}
+
+/// An open tab's session file as this computer spells it: a tab on
+/// `backend` may name it as its agent sees it (a WSL distro's Linux path,
+/// which `get_state` reports); this computer's own paths stay as they are.
+fn on_host(path: &Path, backend: &gentle_core::backend::Backend) -> PathBuf {
+    PathBuf::from(backend.host_path(&path.to_string_lossy()))
 }
 
 /// Resolves the raw session file paths of the open conversations off the UI
-/// thread: each raw path maps to its canonical file when it can be resolved,
-/// and to itself otherwise. Blocking: call off the UI thread.
-pub(crate) fn resolved_open_paths(open: &[PathBuf]) -> HashMap<PathBuf, PathBuf> {
+/// thread: each raw path maps to its canonical file (spelled on this
+/// computer, see [`on_host`]) when it can be resolved, and to that host
+/// spelling otherwise. Blocking: call off the UI thread.
+pub(crate) fn resolved_open_paths(
+    open: &[PathBuf],
+    backend: &gentle_core::backend::Backend,
+) -> HashMap<PathBuf, PathBuf> {
     open.iter()
         .map(|path| {
-            let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let host = on_host(path, backend);
+            let resolved = dunce::canonicalize(&host).unwrap_or(host);
             (path.clone(), resolved)
         })
         .collect()
@@ -84,17 +101,23 @@ pub(crate) fn resolved_open_paths(open: &[PathBuf]) -> HashMap<PathBuf, PathBuf>
 
 /// The newest session in `sessions` (already newest first) whose file is not
 /// among `open`, the conversations the window's tabs show now. Uses the
-/// background-resolved path for tabs in `resolved`, and the pure lexical
-/// identity for tabs added since: never touches the disk, so it can run on the
-/// UI thread right before opening.
+/// background-resolved path for tabs in `resolved`, and for tabs added since
+/// their host spelling's pure lexical identity: never touches the disk, so it
+/// can run on the UI thread right before opening.
 pub(crate) fn newest_unopened(
     sessions: &[SessionSummary],
     open: &[PathBuf],
     resolved: &HashMap<PathBuf, PathBuf>,
+    backend: &gentle_core::backend::Backend,
 ) -> Option<SessionSummary> {
     let open: Vec<PathBuf> = open
         .iter()
-        .map(|path| resolved.get(path).cloned().unwrap_or_else(|| path.clone()))
+        .map(|path| {
+            resolved
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| on_host(path, backend))
+        })
         .collect();
     gentle_core::sessions::newest_not_open(sessions, &open).cloned()
 }

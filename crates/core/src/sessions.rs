@@ -85,6 +85,59 @@ pub fn session_dir_name(cwd: &Path) -> String {
     format!("--{safe}--")
 }
 
+/// The folder of a project as this computer and as the backend its agents
+/// run on spell it. Pi names the project's session directory and writes the
+/// header's `cwd` from the path it runs in: in a WSL distro opened through
+/// `\\wsl.localhost`, the Linux path, not this computer's. Elsewhere both are
+/// the same and nothing changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectCwds {
+    host: PathBuf,
+    /// The backend's spelling, when it differs from `host`.
+    backend: Option<PathBuf>,
+}
+
+impl ProjectCwds {
+    pub fn new(host: &Path, backend: &crate::backend::Backend) -> Self {
+        let there = backend
+            .path(&host.to_string_lossy())
+            .map(PathBuf::from)
+            .filter(|there| there != host);
+        Self {
+            host: host.to_path_buf(),
+            backend: there,
+        }
+    }
+
+    /// The session directories (under `<agent>/sessions`) the project's
+    /// sessions may be in: this computer's spelling's first.
+    pub fn dir_names(&self) -> Vec<String> {
+        let mut names = vec![session_dir_name(&self.host)];
+        if let Some(there) = &self.backend {
+            let name = session_dir_name(there);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Whether a session header's `cwd` is this project's.
+    pub fn holds(&self, cwd: &Path) -> bool {
+        cwd == self.host || self.backend.as_deref() == Some(cwd)
+    }
+
+    /// `cwd` as this computer opens it: the project's backend spelling
+    /// becomes its host folder; any other path is kept as recorded.
+    pub fn on_host(&self, cwd: PathBuf) -> PathBuf {
+        if self.backend.as_deref() == Some(cwd.as_path()) {
+            self.host.clone()
+        } else {
+            cwd
+        }
+    }
+}
+
 pub fn sort_newest_first(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|a, b| {
         b.modified_ms
@@ -312,9 +365,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        SessionSummary, file_session_id, listed_matches, listed_title, newest_not_open,
-        parse_iso_ms, project_name, relative_time, session_dir_name,
+        ProjectCwds, SessionSummary, file_session_id, listed_matches, listed_title,
+        newest_not_open, parse_iso_ms, project_name, relative_time, session_dir_name,
     };
+    use crate::backend::Backend;
 
     /// A session whose only content is its first message.
     fn session(first_message: Option<&str>) -> SessionSummary {
@@ -418,6 +472,52 @@ mod tests {
         assert_eq!(
             newest_not_open(&windows, &[PathBuf::from("c:/w/new.jsonl")]),
             None
+        );
+    }
+
+    /// A folder on this computer whose agents run here (or through a
+    /// command, which sees the same path) has one project directory, the one
+    /// Pi names from that path: listing stays exactly as it was.
+    #[test]
+    fn a_native_project_keeps_its_one_directory() {
+        let host = Path::new("/work/proj");
+        for backend in [
+            Backend::Local,
+            Backend::Command {
+                prefix: vec!["orb".into()],
+            },
+        ] {
+            let project = ProjectCwds::new(host, &backend);
+            assert_eq!(project.dir_names(), [session_dir_name(host)]);
+            assert!(project.holds(host));
+            assert!(!project.holds(Path::new("/work/other")));
+            assert_eq!(project.on_host(host.to_path_buf()), host);
+        }
+    }
+
+    /// A WSL folder opened through `\\wsl.localhost`: Pi runs in the distro,
+    /// so it names the project and writes the header from the Linux path.
+    /// Both spellings are listed and matched, and a session recorded with the
+    /// Linux path reads back as the host folder the app opens tabs in.
+    #[test]
+    fn a_wsl_project_is_found_under_the_path_pi_sees_there() {
+        let host = Path::new(r"\\wsl.localhost\Ubuntu\home\me\proj");
+        let backend = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let project = ProjectCwds::new(host, &backend);
+        assert_eq!(
+            project.dir_names(),
+            [session_dir_name(host), "--home-me-proj--".to_string()]
+        );
+        assert!(project.holds(host));
+        assert!(project.holds(Path::new("/home/me/proj")));
+        assert!(!project.holds(Path::new("/home/me/other")));
+        assert_eq!(project.on_host(PathBuf::from("/home/me/proj")), host);
+        // A session of another folder keeps the cwd it was recorded with.
+        assert_eq!(
+            project.on_host(PathBuf::from("/home/me/other")),
+            Path::new("/home/me/other")
         );
     }
 

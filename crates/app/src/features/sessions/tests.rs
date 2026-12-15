@@ -17,7 +17,7 @@ use gpui_kit::{
 use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
-use super::discovery::{find_session, list_sessions};
+use super::discovery::{find_session, list_project_sessions, list_sessions};
 use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -277,8 +277,122 @@ fn custom_session_dir_filters_by_header_cwd() {
     );
 }
 
+/// A workspace under `\\wsl.localhost` lists the sessions its distro's Pi
+/// wrote, named and headed with the Linux path (and, with `sessionDir`, kept
+/// flat and matched by that header), and reads them back as the host folder
+/// the app opens tabs in. Sessions of another folder stay out.
+#[test]
+fn a_wsl_project_lists_the_sessions_its_distro_wrote() {
+    use gentle_core::backend::Backend;
+    use gentle_core::sessions::ProjectCwds;
+
+    let tmp = TempDir::new("wsl");
+    let agent = tmp.0.join("agent");
+    let host = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\proj");
+    let project = ProjectCwds::new(
+        &host,
+        &Backend::Wsl {
+            distro: "Ubuntu".into(),
+        },
+    );
+    let pi = agent.join("sessions").join("--home-me-proj--");
+    write_session(
+        &pi,
+        "a.jsonl",
+        &[header("mine", "/home/me/proj", "2024-01-01T00:00:00Z")],
+    );
+    write_session(
+        &agent.join("sessions").join("--home-me-other--"),
+        "b.jsonl",
+        &[header("theirs", "/home/me/other", "2024-01-02T00:00:00Z")],
+    );
+    let listed = list_project_sessions(&agent, &project, Scope::Project);
+    assert_eq!(
+        listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["mine"]
+    );
+    assert_eq!(listed[0].cwd, host);
+
+    // With a flat `sessionDir`, the header's Linux path matches too.
+    let flat = tmp.0.join("flat");
+    std::fs::write(
+        agent.join("settings.json"),
+        format!(
+            "{{\"sessionDir\": {}}}",
+            serde_json::to_string(&flat.to_string_lossy()).unwrap()
+        ),
+    )
+    .unwrap();
+    write_session(
+        &flat,
+        "c.jsonl",
+        &[header("flat-mine", "/home/me/proj", "2024-01-03T00:00:00Z")],
+    );
+    write_session(
+        &flat,
+        "d.jsonl",
+        &[header(
+            "flat-theirs",
+            "/home/me/other",
+            "2024-01-04T00:00:00Z",
+        )],
+    );
+    let listed = list_project_sessions(&agent, &project, Scope::Project);
+    assert_eq!(
+        listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["flat-mine"]
+    );
+    assert_eq!(listed[0].cwd, host);
+}
+
+/// A WSL tab names its open conversation with the Linux path its Pi
+/// reports, while the listing names it from this computer: Continue last
+/// session still counts it as open, whether the tab was there when the
+/// listing began (resolved in the background) or opened since (compared by
+/// spelling only, nothing read on the UI thread).
+#[test]
+fn continue_last_session_sees_a_wsl_tab_through_its_linux_path() {
+    use gentle_core::backend::Backend;
+
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let summary = |path: &str, id: &str| SessionSummary {
+        path: PathBuf::from(path),
+        id: id.into(),
+        cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\proj"),
+        name: None,
+        first_message: Some(id.into()),
+        modified_ms: 0,
+        message_count: 1,
+        truncated: false,
+        model: None,
+    };
+    let sessions = vec![
+        summary(r"\\wsl.localhost\Ubuntu\home\me\s\new.jsonl", "new"),
+        summary(r"\\wsl.localhost\Ubuntu\home\me\s\old.jsonl", "old"),
+    ];
+    let open = vec![PathBuf::from("/home/me/s/new.jsonl")];
+    let resolved = resolved_open_paths(&open, &wsl);
+    assert_eq!(
+        newest_unopened(&sessions, &open, &resolved, &wsl).map(|s| s.id),
+        Some("old".to_string())
+    );
+    assert_eq!(
+        newest_unopened(&sessions, &open, &Default::default(), &wsl).map(|s| s.id),
+        Some("old".to_string())
+    );
+    // On this computer a Linux-looking path is just a path: nothing maps it.
+    assert_eq!(
+        newest_unopened(&sessions, &open, &Default::default(), &Backend::Local).map(|s| s.id),
+        Some("new".to_string())
+    );
+}
+
 #[test]
 fn continue_last_session_skips_sessions_open_by_another_spelling() {
+    use gentle_core::backend::Backend;
+
     let tmp = TempDir::new("continue");
     let agent = tmp.0.join("agent");
     let cwd = tmp.0.join("project");
@@ -299,21 +413,21 @@ fn continue_last_session_skips_sessions_open_by_another_spelling() {
             user("u", "newer", 2_000_000),
         ],
     );
-    let sessions = project_sessions(&agent, &cwd);
+    let (sessions, _) = project_sessions(&agent, &cwd);
     assert_eq!(
         sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["new", "old"]
     );
-    let first = newest_unopened(&sessions, &[], &Default::default()).unwrap();
+    let first = newest_unopened(&sessions, &[], &Default::default(), &Backend::Local).unwrap();
     assert_eq!(first.id, "new");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let spelled = dir.join("sub").join("..").join(new.file_name().unwrap());
     let old_path = dunce::canonicalize(&old).unwrap();
     let snapshot = vec![spelled.clone()];
-    let resolved = resolved_open_paths(&snapshot);
+    let resolved = resolved_open_paths(&snapshot, &Backend::Local);
     assert_eq!(resolved.get(&spelled), Some(&first.path));
     assert_eq!(
-        newest_unopened(&sessions, &snapshot, &resolved).map(|s| s.path),
+        newest_unopened(&sessions, &snapshot, &resolved, &Backend::Local).map(|s| s.path),
         Some(old_path.clone())
     );
     // A tab added after the background snapshot is absent from the map: the
@@ -326,20 +440,23 @@ fn continue_last_session_skips_sessions_open_by_another_spelling() {
         .join("..")
         .join(first.path.file_name().unwrap());
     assert_eq!(
-        newest_unopened(&sessions, &[late], &resolved).map(|s| s.id),
+        newest_unopened(&sessions, &[late], &resolved, &Backend::Local).map(|s| s.id),
         Some("old".to_string())
     );
     // Re-applying the rule to the same candidates after the first request
     // finishes skips what it opened instead of selecting it again.
     let first_open = std::slice::from_ref(&first.path);
-    let first_resolved = resolved_open_paths(first_open);
+    let first_resolved = resolved_open_paths(first_open, &Backend::Local);
     assert_eq!(
-        newest_unopened(&sessions, first_open, &first_resolved).map(|s| s.id),
+        newest_unopened(&sessions, first_open, &first_resolved, &Backend::Local).map(|s| s.id),
         Some("old".to_string())
     );
     let both = [first.path, old_path];
-    let both_resolved = resolved_open_paths(&both);
-    assert_eq!(newest_unopened(&sessions, &both, &both_resolved), None);
+    let both_resolved = resolved_open_paths(&both, &Backend::Local);
+    assert_eq!(
+        newest_unopened(&sessions, &both, &both_resolved, &Backend::Local),
+        None
+    );
 }
 
 #[test]

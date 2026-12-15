@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gentle_core::sessions::{SessionSummary, file_session_id, session_dir_name, sort_newest_first};
+use gentle_core::sessions::{ProjectCwds, SessionSummary, file_session_id, sort_newest_first};
 use serde_json::Value;
 
 use super::Scope;
@@ -38,14 +38,22 @@ fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Session files to inspect for `scope`, plus whether headers must match `cwd`.
-fn candidate_files(agent_home: &Path, cwd: &Path, scope: Scope) -> (Vec<PathBuf>, bool) {
+/// Session files to inspect for `scope`, plus whether headers must match
+/// `project`.
+fn candidate_files(agent_home: &Path, project: &ProjectCwds, scope: Scope) -> (Vec<PathBuf>, bool) {
     if let Some(custom) = configured_session_dir(agent_home) {
         return (jsonl_files(&custom), scope == Scope::Project);
     }
     let root = agent_home.join("sessions");
     match scope {
-        Scope::Project => (jsonl_files(&root.join(session_dir_name(cwd))), false),
+        Scope::Project => {
+            let files = project
+                .dir_names()
+                .iter()
+                .flat_map(|name| jsonl_files(&root.join(name)))
+                .collect();
+            (files, false)
+        }
         Scope::All => {
             let Ok(entries) = std::fs::read_dir(&root) else {
                 return (Vec::new(), false);
@@ -61,12 +69,31 @@ fn candidate_files(agent_home: &Path, cwd: &Path, scope: Scope) -> (Vec<PathBuf>
     }
 }
 
-/// Sessions for `scope`, newest first. Blocking: call off the UI thread.
+/// Sessions for `scope`, newest first, for the folder `cwd` as this computer
+/// spells it: its agents' backend may spell it otherwise (a WSL distro reached
+/// through `\\wsl.localhost`), and Pi records its sessions with that path.
+/// Blocking: call off the UI thread.
 pub(super) fn list_sessions(agent_home: &Path, cwd: &Path, scope: Scope) -> Vec<SessionSummary> {
-    let (files, filter_cwd) = candidate_files(agent_home, cwd, scope);
+    let project = ProjectCwds::new(cwd, &crate::features::backend::for_tab(cwd));
+    list_project_sessions(agent_home, &project, scope)
+}
+
+/// [`list_sessions`] for a folder whose backend spelling is known: a session
+/// recorded with that spelling reads back as this computer's folder, the one
+/// tabs open in (and resume from, `--session` converting it again).
+pub(super) fn list_project_sessions(
+    agent_home: &Path,
+    project: &ProjectCwds,
+    scope: Scope,
+) -> Vec<SessionSummary> {
+    let (files, filter_cwd) = candidate_files(agent_home, project, scope);
     let mut sessions: Vec<SessionSummary> = read_summaries(&files)
         .into_iter()
-        .filter(|s| !filter_cwd || s.cwd == cwd)
+        .filter(|s| !filter_cwd || project.holds(&s.cwd))
+        .map(|mut s| {
+            s.cwd = project.on_host(s.cwd);
+            s
+        })
         .collect();
     sort_newest_first(&mut sessions);
     sessions
@@ -78,7 +105,8 @@ pub(super) fn list_sessions(agent_home: &Path, cwd: &Path, scope: Scope) -> Vec<
 /// id; headers are read only when no name does. Blocking: call off the UI
 /// thread.
 pub(super) fn find_session(agent_home: &Path, id: &str) -> Option<SessionSummary> {
-    let (files, _) = candidate_files(agent_home, Path::new(""), Scope::All);
+    let everywhere = ProjectCwds::new(Path::new(""), &gentle_core::backend::Backend::Local);
+    let (files, _) = candidate_files(agent_home, &everywhere, Scope::All);
     let named: Vec<PathBuf> = files
         .iter()
         .filter(|f| file_session_id(f) == Some(id))

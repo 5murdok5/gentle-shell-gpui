@@ -44,12 +44,12 @@ impl Workspace {
             .collect();
         let agent = pi_rpc::resolve_homes().agent;
         cx.spawn_in(window, async move |this, cx| {
-            let (sessions, resolved) = cx
+            let (sessions, resolved, backend) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sessions = project_sessions(&agent, &root);
-                    let resolved = resolved_open_paths(&open_snapshot);
-                    (sessions, resolved)
+                    let (sessions, backend) = project_sessions(&agent, &root);
+                    let resolved = resolved_open_paths(&open_snapshot, &backend);
+                    (sessions, resolved, backend)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -70,7 +70,7 @@ impl Workspace {
                     .into_iter()
                     .map(|tab| tab.file)
                     .collect();
-                match newest_unopened(&sessions, &open, &resolved) {
+                match newest_unopened(&sessions, &open, &resolved, &backend) {
                     Some(session) => this.open_continued_session(index, session, window, cx),
                     None => this.notice_no_session(window, cx),
                 }
