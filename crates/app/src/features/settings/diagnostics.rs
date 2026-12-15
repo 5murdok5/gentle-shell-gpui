@@ -137,9 +137,9 @@ impl SettingsView {
                                         cx,
                                         "settings.general.diagnostics.report_crash",
                                     ))
-                                    .on_click(|_, _, cx| {
+                                    .on_click(|_, window, cx| {
                                         if let Some(report) = diagnostics::report::latest() {
-                                            diagnostics::report::publish(&report, cx);
+                                            diagnostics::report::review(&report, window, cx);
                                         }
                                     }),
                             ),

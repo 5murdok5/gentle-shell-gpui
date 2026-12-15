@@ -16,7 +16,7 @@ pub const URL_MAX: usize = 7_500;
 /// Frames kept from a thread of the system's report.
 const FRAMES: usize = 40;
 const TITLE_MAX: usize = 80;
-const TRIMMED: &str = "… (trimmed: the full report is in the clipboard)";
+const TRIMMED: &str = "… (trimmed to fit the link: the app's \"Copy full report\" has the rest)";
 
 /// The crash log's entries, oldest first: each starts at a `=== ` line.
 pub fn entries(log: &str) -> Vec<&str> {
@@ -33,8 +33,10 @@ pub fn entries(log: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The entries written at or after `since` (a `diagnostics::utc_stamp`).
-pub fn entries_since<'a>(log: &'a str, since: &str) -> Vec<&'a str> {
+/// The entries one run of the app wrote: process `pid`, at or after
+/// `since` (a `diagnostics::utc_stamp`). Its agents' commands run the same
+/// executable and write to the same log, under their own pids.
+pub fn run_entries<'a>(log: &'a str, since: &str, pid: u32) -> Vec<&'a str> {
     entries(log)
         .into_iter()
         .filter(|entry| {
@@ -42,8 +44,31 @@ pub fn entries_since<'a>(log: &'a str, since: &str) -> Vec<&'a str> {
                 .strip_prefix("=== ")
                 .and_then(|rest| rest.split(' ').next())
                 .is_some_and(|stamp| stamp >= since)
+                && entry_pid(entry) == Some(pid)
         })
         .collect()
+}
+
+/// The process an entry records (`… pid <n>` ending its first line);
+/// `None` for entries written before the log recorded it.
+pub fn entry_pid(entry: &str) -> Option<u32> {
+    entry.lines().next()?.rsplit_once(" pid ")?.1.parse().ok()
+}
+
+/// The process a Windows Error Reporting file (`Report.wer`, decoded) is
+/// about: the first part of its `AppSessionGuid` is the pid in hex.
+pub fn wer_pid(text: &str) -> Option<u32> {
+    let guid = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("AppSessionGuid="))?;
+    u32::from_str_radix(guid.split('-').next()?, 16).ok()
+}
+
+/// The process a macOS crash report (`.ips`) is about.
+pub fn ips_pid(text: &str) -> Option<u32> {
+    let (_, body) = text.split_once('\n')?;
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok())
 }
 
 /// The app's version an entry records (`=== <time> gentle-shell-gpui <version> …`).
@@ -360,7 +385,7 @@ impl CrashReport {
             let mut text = lines[..keep].join("\n");
             if keep < lines.len() {
                 text.push_str(&format!(
-                    "\n… {} more lines (in the clipboard)",
+                    "\n… {} more lines (in the full report)",
                     lines.len() - keep
                 ));
             }
@@ -421,45 +446,56 @@ impl CrashReport {
         out
     }
 
-    /// The "new issue" link with the title and body filled in. Backtraces
-    /// and the system's report are cut until the link fits in `max` bytes;
-    /// the rest of the report always goes.
-    pub fn issue_url(&self, max: usize) -> String {
-        let fixed = format!("{ISSUES}?title={}&body=", encode(&self.title()));
-        for frames in [
-            None,
-            Some(60),
-            Some(40),
-            Some(25),
-            Some(15),
-            Some(8),
-            Some(4),
-            Some(0),
-        ] {
-            let mut body = self.body(frames);
-            if frames.is_some() {
-                body.push_str(&format!("\n{TRIMMED}\n"));
-            }
-            let body = encode(&body);
-            if fixed.len() + body.len() <= max {
-                return fixed + &body;
-            }
+    /// The body to review before it goes in the "new issue" link: the
+    /// whole report when the link fits in `max` bytes with `title`, else
+    /// with backtraces and the system's report cut until it does (the rest
+    /// of the report always goes).
+    pub fn issue_body(&self, title: &str, max: usize) -> String {
+        let fixed = issue_prefix(title).len();
+        let fits = |body: &str| fixed + encode(body).len() <= max;
+        let whole = self.body(None);
+        if fits(&whole) {
+            return whole;
         }
-        // Even without frames it is too long (a huge panic message): cut it.
-        // Whole characters only, so the issue never shows half of one.
-        let notice = encode(&format!("\n{TRIMMED}\n"));
-        let budget = max.saturating_sub(fixed.len() + notice.len());
-        let mut body = String::with_capacity(budget);
-        let mut buffer = [0; 4];
-        for character in self.body(Some(0)).chars() {
-            let encoded = encode(character.encode_utf8(&mut buffer));
-            if body.len() + encoded.len() > budget {
+        let mut body = String::new();
+        for frames in [60, 40, 25, 15, 8, 4, 0] {
+            body = self.body(Some(frames));
+            body.push_str(&format!("\n{TRIMMED}\n"));
+            if fits(&body) {
                 break;
             }
-            body.push_str(&encoded);
         }
-        fixed + &body + &notice
+        // Still too long (a huge panic message): `issue_link` cuts it.
+        body
     }
+}
+
+/// The start of a "new issue" link with `title`, up to its body.
+fn issue_prefix(title: &str) -> String {
+    format!("{ISSUES}?title={}&body=", encode(title))
+}
+
+/// The "new issue" link with `title` and `body`: exactly what the person
+/// reviewed. A body that doesn't fit in `max` bytes is cut, on whole
+/// characters, and says so; nothing is added that they didn't see.
+pub fn issue_link(title: &str, body: &str, max: usize) -> String {
+    let fixed = issue_prefix(title);
+    let whole = encode(body);
+    if fixed.len() + whole.len() <= max {
+        return fixed + &whole;
+    }
+    let notice = encode(&format!("\n{TRIMMED}\n"));
+    let budget = max.saturating_sub(fixed.len() + notice.len());
+    let mut cut = String::with_capacity(budget);
+    let mut buffer = [0; 4];
+    for character in body.chars() {
+        let encoded = encode(character.encode_utf8(&mut buffer));
+        if cut.len() + encoded.len() > budget {
+            break;
+        }
+        cut.push_str(&encoded);
+    }
+    fixed + &cut + &notice
 }
 
 /// `text` percent-encoded for a URL's query.
@@ -512,15 +548,13 @@ thread 'main' panicked at src/b.rs:2:2:\nindex out of bounds\nsecond line\nbackt
     }
 
     #[test]
-    fn only_the_crashed_runs_entries_are_reported() {
-        assert_eq!(entries(LOG).len(), 2);
-        let since = entries_since(LOG, "2026-12-02T00:00:00.000Z");
-        assert_eq!(since.len(), 1);
-        assert!(since[0].starts_with("=== 2026-12-02T09:49:33.042Z"));
-        assert!(since[0].ends_with("   0: 0x2"));
-        assert!(entries_since(LOG, "2026-12-03T00:00:00.000Z").is_empty());
+    fn the_log_splits_into_its_entries() {
+        let all = entries(LOG);
+        assert_eq!(all.len(), 2);
+        assert!(all[1].starts_with("=== 2026-12-02T09:49:33.042Z"));
+        assert!(all[1].ends_with("   0: 0x2"));
         assert!(entries("").is_empty());
-        assert_eq!(entry_version(since[0]), Some("0.1.30"));
+        assert_eq!(entry_version(all[1]), Some("0.1.30"));
     }
 
     #[test]
@@ -632,35 +666,71 @@ thread 'main' panicked at src/b.rs:2:2:\nfirst\nsecond\nimage base: 0x100000000\
     }
 
     #[test]
+    fn only_the_crashed_process_entries_count() {
+        let log = "=== 2026-12-02T09:00:00.000Z gentle-shell-gpui 0.1.30 (macos aarch64) pid 10\n\
+thread 'main' panicked at a.rs:1:1:\napp\nbacktrace:\n\n\
+=== 2026-12-02T09:10:00.000Z gentle-shell-gpui 0.1.30 (macos aarch64) pid 22\n\
+thread 'main' panicked at src/features/devices/cli.rs:1:1:\nhelper\nbacktrace:\n\n\
+=== 2026-12-02T09:20:00.000Z gentle-shell-gpui 0.1.29 (macos aarch64)\n\
+thread 'main' panicked at a.rs:1:1:\nwithout a pid\nbacktrace:\n\n";
+        let run = run_entries(log, "2026-12-02T08:00:00.000Z", 10);
+        assert_eq!(run.len(), 1);
+        assert_eq!(panic_message(run[0]), Some("app"));
+        assert_eq!(entry_pid(entries(log)[1]), Some(22));
+        assert_eq!(entry_pid(entries(log)[2]), None);
+        assert!(run_entries(log, "2026-12-02T09:05:00.000Z", 10).is_empty());
+        assert_eq!(ips_pid("{}\n{\"pid\":10,\"exception\":{}}"), Some(10));
+        assert_eq!(ips_pid("{}\n{}"), None);
+        assert_eq!(
+            wer_pid(
+                "EventType=APPCRASH\r\nAppSessionGuid=00003a2c-0001-0019-6f7a-1b2c3d4e5f60\r\n"
+            ),
+            Some(0x3a2c)
+        );
+        assert_eq!(wer_pid("EventType=APPCRASH\r\n"), None);
+    }
+
+    #[test]
     fn a_long_report_is_cut_to_fit_and_keeps_its_facts() {
         let backtrace: String = (0..2000).map(|n| format!("  {n}: 0x{n:x}\n")).collect();
         let panic = format!(
             "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 (macos aarch64)\nthread 'main' panicked at a.rs:1:1:\nboom\nbacktrace:\n{backtrace}"
         );
         let crash = report(vec![panic], Some("exception: EXC_BAD_ACCESS (SIGSEGV)\n"));
-        let url = crash.issue_url(URL_MAX);
+        let title = crash.title();
+        let body = crash.issue_body(&title, URL_MAX);
+        assert!(body.contains("EXC_BAD_ACCESS"));
+        assert!(body.contains("- **Location:** `a.rs:1:1`"));
+        assert!(body.contains("  0: 0x0\n"));
+        assert!(body.contains("more lines (in the full report)"));
+        assert!(body.ends_with(&format!("\n{TRIMMED}\n")));
+        // The reviewed body goes as it is: it fits.
+        let url = issue_link(&title, &body, URL_MAX);
         assert!(url.len() <= URL_MAX, "{}", url.len());
-        assert!(url.starts_with(&format!("{ISSUES}?title=bug%28crash%29%3A%20boom&body=")));
-        assert!(url.contains(&encode("EXC_BAD_ACCESS")));
-        assert!(url.contains(&encode("- **Location:** `a.rs:1:1`")));
-        assert!(url.contains(&encode("  0: 0x0\n")));
-        assert!(url.contains(&encode("more lines (in the clipboard)")));
-        assert!(url.ends_with(&encode(&format!("\n{TRIMMED}\n"))));
-        // The clipboard keeps every frame.
+        assert_eq!(
+            url,
+            format!(
+                "{ISSUES}?title=bug%28crash%29%3A%20boom&body={}",
+                encode(&body)
+            )
+        );
+        // The full report keeps every frame.
         assert!(crash.text().contains("  1999: 0x7cf\n"));
         // A short one goes whole.
         let short = report(vec![], Some("exception: X\n"));
-        assert!(short.issue_url(URL_MAX).ends_with(&encode(&short.text())));
-        // A message too long for any link is cut, never past the limit.
-        let huge = format!(
-            "=== 2026-12-02T09:49:33.042Z x 0.1.30 (m a)\nthread 'main' panicked at a:\n{}\nbacktrace:\n",
-            "é".repeat(9000)
-        );
+        assert_eq!(short.issue_body("t", URL_MAX), short.text());
+    }
+
+    #[test]
+    fn an_edited_body_too_long_is_cut_on_whole_characters() {
+        let body = "é".repeat(9000);
         // Every budget, so the cut falls at each offset of a `%C3%A9`.
         for max in URL_MAX - 6..=URL_MAX {
-            let url = report(vec![huge.clone()], None).issue_url(max);
+            let url = issue_link("bug(crash): x", &body, max);
             assert!(url.len() <= max);
-            assert!(decode(&url).is_some(), "a character cut in half at {max}");
+            let decoded =
+                decode(&url).unwrap_or_else(|| panic!("a character cut in half at {max}"));
+            assert!(decoded.ends_with(&format!("\n{TRIMMED}\n")));
         }
     }
 }

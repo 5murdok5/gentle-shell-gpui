@@ -3,19 +3,21 @@
 //! that finds it knows the last run didn't quit: it ended in a crash, or was
 //! killed. When that run left evidence (its panics in `crash.log`, or the
 //! system's own crash report: macOS' `.ips`, Windows Error Reporting), the
-//! window offers to report it as a GitHub issue, prefilled and read by the
-//! person in their browser before anything is sent. Nothing leaves the
-//! machine on its own.
+//! window shows the report to review and edit. Nothing leaves the machine
+//! until the person chooses to open it on GitHub, and then only the title
+//! and text they reviewed, as a draft issue for them to submit.
 
-use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gentle_core::crash_report::{self, CrashReport};
 use gentle_core::diagnostics::utc_stamp;
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
 const MARKER: &str = "running.json";
@@ -27,6 +29,11 @@ const PANICS: usize = 3;
 struct Run {
     started_ms: u64,
     version: String,
+    /// The app's process: the crash log and the system's reports also hold
+    /// its agents' commands, which run the same executable. Absent in a
+    /// marker from before it was recorded.
+    #[serde(default)]
+    pid: Option<u32>,
 }
 
 /// The last run, when it didn't quit; taken by [`offer`].
@@ -47,6 +54,7 @@ pub fn init(cx: &mut App) {
     let run = Run {
         started_ms: super::now_ms(),
         version: env!("CARGO_PKG_VERSION").into(),
+        pid: Some(std::process::id()),
     };
     // Without the marker a crash goes unnoticed, and nothing else breaks.
     let _ = std::fs::create_dir_all(&dir)
@@ -79,7 +87,7 @@ pub fn offer(window: AnyWindowHandle, cx: &mut App) {
             return;
         };
         cx.update(|cx| {
-            let _ = window.update(cx, |_, window, cx| ask(report, window, cx));
+            let _ = window.update(cx, |_, window, cx| review(&report, window, cx));
         });
     })
     .detach();
@@ -94,29 +102,24 @@ pub fn latest() -> Option<CrashReport> {
     Some(build(version.into(), None, vec![entry.into()], None))
 }
 
-/// Copy the whole report and open the prefilled issue in the browser.
-pub fn publish(report: &CrashReport, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(report.text()));
-    cx.open_url(&report.issue_url(crash_report::URL_MAX));
-}
-
 /// What the run that started at `last` left: its panics and the system's
 /// report of its crash. `None` when it left nothing.
 fn gather(last: &Run) -> Option<CrashReport> {
+    let pid = last.pid?;
     let since = utc_stamp(last.started_ms);
     let mut panics: Vec<String> = [super::crash::old_path(), super::crash::path()]
         .into_iter()
         .flatten()
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .flat_map(|log| {
-            crash_report::entries_since(&log, &since)
+            crash_report::run_entries(&log, &since, pid)
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()
         })
         .collect();
     panics.drain(..panics.len().saturating_sub(PANICS));
-    let system = system_report(UNIX_EPOCH + Duration::from_millis(last.started_ms));
+    let system = system_report(UNIX_EPOCH + Duration::from_millis(last.started_ms), pid);
     if panics.is_empty() && system.is_none() {
         return None;
     }
@@ -155,70 +158,110 @@ fn build(
     }
 }
 
-fn ask(report: CrashReport, window: &mut Window, cx: &mut App) {
-    let title = language::text(cx, "diagnostics.crash_report.title");
+/// Show `report` to review and edit. Only the title and text as the person
+/// leaves them go to GitHub, and only when they choose to open the issue.
+pub fn review(report: &CrashReport, window: &mut Window, cx: &mut App) {
+    let heading = language::text(cx, "diagnostics.crash_report.title");
     let description = language::text(cx, "diagnostics.crash_report.description");
-    let summary = format!(
-        "{}\nGentle Shell GPUI {} · {}",
-        report.title(),
-        report.version,
-        report.os
-    );
-    let report = Rc::new(report);
+    let title = report.title();
+    let body = report.issue_body(&title, crash_report::URL_MAX);
+    let full = SharedString::from(report.text());
+    let title_input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+    let body_input = cx.new(|cx| TextareaState::new(window, cx));
+    body_input.update(cx, |state, cx| state.set_value(body, window, cx));
+    let field = || {
+        div()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(ui::well())
+            .border_1()
+            .border_color(ui::input())
+    };
     window.open_alert_dialog(cx, move |alert, _, cx| {
-        let report = report.clone();
+        let (title_input, body_input) = (title_input.clone(), body_input.clone());
+        let full = full.clone();
         alert
             .bg(ui::popover_bg())
-            .title(title.clone())
+            .width(px(720.))
+            .title(heading.clone())
             .description(description.clone())
             .child(
-                div()
+                v_flex()
                     .mt_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(ui::well())
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
-                    .text_color(ui::muted())
-                    .child(summary.clone()),
+                    .gap_2()
+                    .child(field().child(Input::new(&title_input).appearance(false)))
+                    .child(
+                        field()
+                            .font_family(ui::mono())
+                            .text_size(ui::code_rems(12.))
+                            .child(Textarea::new(&body_input).appearance(false).h(px(300.))),
+                    )
+                    .child(
+                        h_flex().child(
+                            ActionButton::new("crash-report-copy")
+                                .secondary()
+                                .small()
+                                .icon(Icon::new(IconName::Copy))
+                                .label(language::text(cx, "diagnostics.crash_report.copy_full"))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        full.to_string(),
+                                    ))
+                                }),
+                        ),
+                    ),
             )
             .ok_text(language::text(cx, "diagnostics.crash_report.report"))
             .cancel_text(language::text(cx, "diagnostics.crash_report.not_now"))
             .show_cancel(true)
             .on_ok(move |_, _, cx| {
-                publish(&report, cx);
+                let title = title_input.read(cx).value().to_string();
+                let body = body_input.read(cx).value().to_string();
+                cx.open_url(&crash_report::issue_link(
+                    &title,
+                    &body,
+                    crash_report::URL_MAX,
+                ));
                 true
             })
     });
 }
 
 /// The system's report of a crash of this app since `since`, summarized.
+/// Reports of the app's agents' commands (the same executable, another
+/// pid) are skipped.
 #[cfg(target_os = "macos")]
-fn system_report(since: SystemTime) -> Option<String> {
+fn system_report(since: SystemTime, pid: u32) -> Option<String> {
     let dir = dirs::home_dir()?.join("Library/Logs/DiagnosticReports");
-    let path = newest(&[dir.join("Retired"), dir], since, |name| {
+    recent(&[dir.join("Retired"), dir], since, |name| {
         name.starts_with("gentle-shell-gpui") && name.ends_with(".ips")
-    })?;
-    crash_report::summarize_ips(&std::fs::read_to_string(path).ok()?)
+    })
+    .into_iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .find(|text| crash_report::ips_pid(text) == Some(pid))
+    .and_then(|text| crash_report::summarize_ips(&text))
 }
 
 /// The system's report of a crash of this app since `since`, summarized.
 #[cfg(windows)]
-fn system_report(since: SystemTime) -> Option<String> {
+fn system_report(since: SystemTime, pid: u32) -> Option<String> {
     let wer = dirs::data_local_dir()?.join(r"Microsoft\Windows\WER");
     // Windows cuts the executable's name in the folder's.
-    let folder = newest(
+    recent(
         &[wer.join("ReportArchive"), wer.join("ReportQueue")],
         since,
         |name| {
             name.to_ascii_lowercase()
                 .starts_with("appcrash_gentle-shell-g")
         },
-    )?;
-    let bytes = std::fs::read(folder.join("Report.wer")).ok()?;
-    // Usually UTF-16 with a byte order mark.
-    let text = match bytes.strip_prefix(&[0xFF, 0xFE]) {
+    )
+    .into_iter()
+    .filter_map(|folder| std::fs::read(folder.join("Report.wer")).ok())
+    .map(|bytes| match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        // Usually UTF-16 with a byte order mark.
         Some(wide) => String::from_utf16_lossy(
             &wide
                 .as_chunks::<2>()
@@ -228,26 +271,29 @@ fn system_report(since: SystemTime) -> Option<String> {
                 .collect::<Vec<_>>(),
         ),
         None => String::from_utf8_lossy(&bytes).into_owned(),
-    };
-    crash_report::summarize_wer(&text)
+    })
+    // A report that doesn't say its process can't be told apart: kept.
+    .find(|text| crash_report::wer_pid(text).is_none_or(|of| of == pid))
+    .and_then(|text| crash_report::summarize_wer(&text))
 }
 
 /// Linux keeps no report the app can read (systemd-coredump needs its own
 /// tool): the crash log is the evidence.
 #[cfg(not(any(target_os = "macos", windows)))]
-fn system_report(_since: SystemTime) -> Option<String> {
+fn system_report(_since: SystemTime, _pid: u32) -> Option<String> {
     None
 }
 
-/// The newest entry of `dirs` whose name passes `matches`, changed at or
-/// after `since`.
+/// The entries of `dirs` whose name passes `matches`, changed at or after
+/// `since`, newest first.
 #[cfg(any(target_os = "macos", windows))]
-fn newest(
+fn recent(
     dirs: &[std::path::PathBuf],
     since: SystemTime,
     matches: impl Fn(&str) -> bool,
-) -> Option<std::path::PathBuf> {
-    dirs.iter()
+) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<(SystemTime, std::path::PathBuf)> = dirs
+        .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .flatten()
@@ -256,6 +302,7 @@ fn newest(
             let modified = entry.metadata().ok()?.modified().ok()?;
             (modified >= since).then(|| (modified, entry.path()))
         })
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path)
+        .collect();
+    found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    found.into_iter().map(|(_, path)| path).collect()
 }

@@ -278,6 +278,9 @@ pub const CRASH_MESSAGE_MAX: usize = 4096;
 #[derive(Debug, Clone, Copy)]
 pub struct Crash<'a> {
     pub unix_ms: u64,
+    /// The process that panicked: the app's agents run the same executable
+    /// (`gentle-device`, `gentle-browser`…), so the pid tells them apart.
+    pub pid: u32,
     pub version: &'a str,
     pub thread: &'a str,
     /// `file:line:column` of the panic.
@@ -290,7 +293,7 @@ pub struct Crash<'a> {
     pub backtrace: &'a str,
 }
 
-/// A crash log entry: a `===` line with the time (UTC), version and system,
+/// A crash log entry: a `===` line with the time (UTC), version, system and pid,
 /// then where it panicked and why, and the backtrace; a blank line ends it.
 pub fn crash_entry(crash: &Crash) -> String {
     let message = if crash.message.len() > CRASH_MESSAGE_MAX {
@@ -300,12 +303,13 @@ pub fn crash_entry(crash: &Crash) -> String {
         crash.message.to_string()
     };
     let mut entry = format!(
-        "=== {} gentle-shell-gpui {} ({} {})\n\
+        "=== {} gentle-shell-gpui {} ({} {}) pid {}\n\
          thread '{}' panicked at {}:\n{message}\n",
         utc_stamp(crash.unix_ms),
         crash.version,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        crash.pid,
         crash.thread,
         crash.location,
     );
@@ -906,6 +910,7 @@ mod tests {
                 * 1000
                 + 42,
             version: "0.1.30",
+            pid: 4321,
             thread: "main",
             location: "crates/app/src/main.rs:12:5",
             message,
@@ -921,7 +926,7 @@ mod tests {
         assert_eq!(
             entry,
             format!(
-                "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 {platform}\n\
+                "=== 2026-12-02T09:49:33.042Z gentle-shell-gpui 0.1.30 {platform} pid 4321\n\
                  thread 'main' panicked at crates/app/src/main.rs:12:5:\n\
                  index out of bounds\n\
                  backtrace:\n   0: std::backtrace::Backtrace::force_capture\n\n"

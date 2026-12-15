@@ -44,6 +44,7 @@ pub fn install() {
         let entry = crash_entry(&Crash {
             unix_ms: super::now_ms(),
             version: env!("CARGO_PKG_VERSION"),
+            pid: std::process::id(),
             thread: thread.name().unwrap_or("unnamed"),
             location: &location,
             message: info
