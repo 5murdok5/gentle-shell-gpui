@@ -125,19 +125,22 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
                 && height <= gentle_core::workspaces::LOGO_MAX_SIDE,
             "logo is too large"
         );
-        // An animated GIF renders one decoded frame per frame, so its total
-        // decoded size is width × height × frames. Count the frames from the
-        // block structure (no frame is decoded here) and reject an animation
-        // that would exceed the budget; static GIFs stay.
-        if extension == "gif" {
-            let frames = gentle_core::workspaces::gif_frames(&bytes)
-                .ok_or_else(|| anyhow::anyhow!("not a valid gif"))?;
-            anyhow::ensure!(
-                u64::from(width) * u64::from(height) * u64::from(frames)
-                    <= gentle_core::workspaces::LOGO_MAX_PIXELS,
-                "animated logo is too large"
-            );
-        }
+        // An animated GIF or WebP renders one decoded frame per frame, so
+        // its total decoded size is width × height × frames. Count the
+        // frames from the block structure (no frame is decoded here) and
+        // reject an animation that would exceed the budget; static images
+        // stay.
+        let frames = match extension {
+            "gif" => gentle_core::workspaces::gif_frames(&bytes)
+                .ok_or_else(|| anyhow::anyhow!("not a valid gif"))?,
+            "webp" => webp_frames(&bytes).ok_or_else(|| anyhow::anyhow!("not a valid webp"))?,
+            _ => 1,
+        };
+        anyhow::ensure!(
+            u64::from(width) * u64::from(height) * u64::from(frames)
+                <= gentle_core::workspaces::LOGO_MAX_PIXELS,
+            "animated logo is too large"
+        );
         image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()?
             .decode()?;
@@ -176,6 +179,95 @@ pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
         return Err(err.into());
     }
     Ok(file)
+}
+
+/// The number of frames a WebP declares, counted from its RIFF chunk
+/// structure without decoding any pixel data, like
+/// [`gentle_core::workspaces::gif_frames`] for GIF: an import bounds an
+/// animation's total decoded size this way before it is ever rendered.
+/// `Some(1)` for a static WebP, `Some(n)` for an animated one with `n`
+/// frames, and `None` when the bytes are not a well-formed WebP.
+fn webp_frames(bytes: &[u8]) -> Option<u32> {
+    // A WebP opens with `RIFF`, the file size, `WEBP`, then chunks.
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let (kind, size) = webp_chunk(bytes, 12)?;
+    match &kind {
+        // VP8 (lossy) and VP8L (lossless) are single-frame; only VP8X can
+        // carry an animation.
+        b"VP8 " | b"VP8L" => Some(1),
+        b"VP8X" => {
+            if size < 10 {
+                return None;
+            }
+            let header = bytes.get(20..30)?;
+            if header[0] & 0b0000_0010 == 0 {
+                return Some(1); // extended, but not animated
+            }
+            // The canvas, from the extended header (24-bit little-endian,
+            // each stored as size minus one).
+            let canvas_width = webp_u24(&header[4..7])?.checked_add(1)?;
+            let canvas_height = webp_u24(&header[7..10])?.checked_add(1)?;
+            let mut frames = 0u32;
+            let mut at = 20 + webp_padded(size);
+            while at < bytes.len() {
+                let (kind, size) = webp_chunk(bytes, at)?;
+                let data = at + 8;
+                let next = data.checked_add(webp_padded(size))?;
+                if next > bytes.len() {
+                    return None;
+                }
+                if kind == *b"ANMF" {
+                    frames = frames.checked_add(1)?;
+                    // The decoder rejects an ANMF shorter than its frame
+                    // header plus one sub-chunk; treat it as malformed too.
+                    if size < 24 {
+                        return None;
+                    }
+                    // A frame's rectangle must stay inside the canvas, or
+                    // the decoder rejects it; count only what would decode.
+                    let frame = bytes.get(data..data + 24)?;
+                    let x = webp_u24(&frame[0..3])? * 2;
+                    let y = webp_u24(&frame[3..6])? * 2;
+                    let w = webp_u24(&frame[6..9])?.checked_add(1)?;
+                    let h = webp_u24(&frame[9..12])?.checked_add(1)?;
+                    if x > canvas_width
+                        || w > canvas_width - x
+                        || y > canvas_height
+                        || h > canvas_height - y
+                    {
+                        return None;
+                    }
+                }
+                at = next;
+            }
+            // An animation flagged but with no frames is not decodable.
+            (frames > 0).then_some(frames)
+        }
+        _ => None,
+    }
+}
+
+/// The kind and data length of the RIFF chunk whose header starts at `at`,
+/// or `None` when the 8-byte header would run past the bytes.
+fn webp_chunk(bytes: &[u8], at: usize) -> Option<([u8; 4], u32)> {
+    let header = bytes.get(at..at.checked_add(8)?)?;
+    Some((
+        [header[0], header[1], header[2], header[3]],
+        u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
+    ))
+}
+
+/// A chunk's data length rounded up to the RIFF even boundary.
+fn webp_padded(size: u32) -> usize {
+    size as usize + (size as usize & 1)
+}
+
+/// A 24-bit little-endian integer from three bytes.
+fn webp_u24(bytes: &[u8]) -> Option<u32> {
+    let bytes = bytes.get(..3)?;
+    Some(u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16))
 }
 
 impl Mark {
@@ -700,7 +792,9 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::super::view::tests::{isolated, workspace_window};
-    use super::{BadgeTarget, group_logo_dir, group_logo_path, save_group_logo, workspaces};
+    use super::{
+        BadgeTarget, group_logo_dir, group_logo_path, save_group_logo, webp_frames, workspaces,
+    };
     use gpui_kit::TestAppContext;
     use std::fs;
 
@@ -835,6 +929,52 @@ mod tests {
         data.into_inner()
     }
 
+    /// A decodable animated WebP: `frames` full-canvas frames of `width` ×
+    /// `height` (the canvas), each carrying the same lossless VP8L bitstream.
+    /// The image crate's encoder only writes static lossless WebP, so the
+    /// animation container is assembled around one encoded frame.
+    fn animated_webp(frames: usize, width: u32, height: u32) -> Vec<u8> {
+        let vp8l = {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(width, height)
+                .write_to(&mut data, image::ImageFormat::WebP)
+                .unwrap();
+            // "RIFF"(4) size(4) "WEBP"(4), then the whole VP8L chunk.
+            data.into_inner()[12..].to_vec()
+        };
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        // VP8X: the animation flag, then the canvas size minus one (24-bit LE).
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.push(0b0000_0010);
+        body.extend_from_slice(&[0, 0, 0]);
+        body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+        body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+        // ANIM: background color, then loop count.
+        body.extend_from_slice(b"ANIM");
+        body.extend_from_slice(&6u32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0, 1, 0]);
+        for _ in 0..frames {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&[0, 0, 0]); // x
+            frame.extend_from_slice(&[0, 0, 0]); // y
+            frame.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+            frame.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+            frame.extend_from_slice(&[100, 0, 0]); // duration
+            frame.push(0); // frame flags
+            frame.extend_from_slice(&vp8l);
+            body.extend_from_slice(b"ANMF");
+            body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            body.extend_from_slice(&frame);
+        }
+        let mut out = Vec::with_capacity(body.len() + 8);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
     #[test]
     fn a_truncated_logo_copy_is_repaired_on_reimport() {
         if isolated(
@@ -924,5 +1064,93 @@ mod tests {
             save_group_logo(&source).unwrap_err().to_string(),
             "animated logo is too large"
         );
+    }
+
+    #[test]
+    fn animated_webp_fixture_is_a_real_animation() {
+        if isolated("features::workspace::badge::tests::animated_webp_fixture_is_a_real_animation")
+        {
+            return;
+        }
+        use image::AnimationDecoder as _;
+        let bytes = animated_webp(3, 8, 8);
+        let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(decoder.has_animation());
+        let frames = decoder
+            .into_frames()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(frames.len(), 3);
+    }
+
+    #[test]
+    fn animated_webp_is_bounded_before_decoding() {
+        if isolated("features::workspace::badge::tests::animated_webp_is_bounded_before_decoding") {
+            return;
+        }
+        let source = fixture_dir().join("logo.webp");
+
+        // A static (single-frame) WebP still imports.
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut data, image::ImageFormat::WebP)
+            .unwrap();
+        fs::write(&source, data.into_inner()).unwrap();
+        assert!(save_group_logo(&source).is_ok());
+
+        // An animated WebP within the decoded-pixel budget still imports.
+        fs::write(&source, animated_webp(2, 64, 64)).unwrap();
+        assert!(save_group_logo(&source).is_ok());
+
+        // At the exact budget the animation still imports.
+        fs::write(&source, animated_webp(256, 256, 256)).unwrap();
+        assert!(save_group_logo(&source).is_ok());
+
+        // An animation whose total decoded pixels exceed the budget is
+        // rejected with the budget error, not a decode failure.
+        fs::write(&source, animated_webp(257, 256, 256)).unwrap();
+        assert_eq!(
+            save_group_logo(&source).unwrap_err().to_string(),
+            "animated logo is too large"
+        );
+
+        // Malformed or truncated WebP bytes fail closed.
+        let whole = animated_webp(2, 64, 64);
+        fs::write(&source, &whole[..whole.len() - 4]).unwrap();
+        assert!(save_group_logo(&source).is_err());
+    }
+
+    #[test]
+    fn webp_frames_skips_odd_length_chunks_and_fails_closed() {
+        if isolated(
+            "features::workspace::badge::tests::webp_frames_skips_odd_length_chunks_and_fails_closed",
+        ) {
+            return;
+        }
+        // A static WebP is a single frame.
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut data, image::ImageFormat::WebP)
+            .unwrap();
+        assert_eq!(webp_frames(&data.into_inner()), Some(1));
+
+        let bytes = animated_webp(3, 8, 8);
+        assert_eq!(webp_frames(&bytes), Some(3));
+
+        // An odd-length chunk (3 bytes of data, 1 pad byte) before the
+        // frames is skipped with its padding; the frame count is unchanged.
+        let anmf = bytes.windows(4).position(|w| w == b"ANMF").unwrap();
+        let mut patched = Vec::with_capacity(bytes.len() + 12);
+        patched.extend_from_slice(&bytes[..anmf]);
+        patched.extend_from_slice(b"TEST");
+        patched.extend_from_slice(&3u32.to_le_bytes());
+        patched.extend_from_slice(&[1, 2, 3, 0]);
+        patched.extend_from_slice(&bytes[anmf..]);
+        let size = (patched.len() - 8) as u32;
+        patched[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(webp_frames(&patched), Some(3));
+
+        // A truncation inside any chunk fails closed.
+        assert_eq!(webp_frames(&bytes[..bytes.len() - 4]), None);
     }
 }
