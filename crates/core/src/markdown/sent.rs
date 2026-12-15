@@ -365,12 +365,31 @@ mod tests {
         };
         assert_eq!(head(3), "\\<div\\>  \na");
         assert_eq!(head(4), "\\<div\\>  \na  \n\\\nb");
-        // A blank line with spaces keeps them as character references.
+        // A blank line with spaces keeps them as no-break spaces.
         let markdown = sent_message("<div>\na\n  \nb\n</div>");
         let end = markdown.find("\nb").unwrap();
         assert_eq!(trim_folded(&markdown[..end]), "\\<div\\>  \na");
         // An authored hard break at the end stays.
         assert_eq!(trim_folded("one\\"), "one\\");
+    }
+
+    #[test]
+    fn a_literal_lines_indent_shows_as_no_break_spaces() {
+        // Inside a literal fragment a space of the indent is one no-break
+        // space and a tab four: the bubble drops a line's leading spaces.
+        assert_eq!(
+            literal_html("<div>\n  <p>a</p>\n\t<p>b</p>\n</div>"),
+            "\\<div\\>\n\u{a0}\u{a0}\\<p\\>a\\<\\/p\\>\n\u{a0}\u{a0}\u{a0}\u{a0}\\<p\\>b\\<\\/p\\>\n\\<\\/div\\>"
+        );
+        // Outside one, an indent stays as typed.
+        assert_eq!(
+            sent_message("def f():\n    return 1"),
+            "def f():  \n    return 1"
+        );
+        // A folded start drops a last line that holds only indent.
+        let markdown = sent_message("<div>\na\n \t\nb\n</div>");
+        let end = markdown.find("\nb").unwrap();
+        assert_eq!(trim_folded(&markdown[..end]), "\\<div\\>  \na");
     }
 
     #[test]
