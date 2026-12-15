@@ -2475,6 +2475,8 @@ fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
     ];
     blocks.extend(vec![inline.clone(); 7]);
     blocks.push(image.clone());
+    let opaque = "q".repeat(600);
+    blocks.push(json!({"type":"image","ref":opaque,"mimeType":"image/png"}));
     let messages = json!([{"role":"user","content":"u".repeat(1_100_000)}, {"role":"assistant","content":blocks}]);
     std::fs::write(
         scratch.project().join("project/pages"),
@@ -2486,7 +2488,8 @@ fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
     assert_eq!(giant["role"], "assistant");
     assert!(serde_json::to_vec(&snap["messages"]).unwrap().len() <= 1024 * 1024);
     let images = giant["historyImages"].as_array().unwrap();
-    assert_eq!(images.len(), 8);
+    assert_eq!(images.len(), 9);
+    assert_eq!(images[8]["ref"], opaque);
     for block in &images[..7] {
         let command = json!({"type":"get_image","ref":block["ref"]});
         let fetched = history_request(&client, &session, command);
@@ -2526,6 +2529,86 @@ fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
     let user = &older["data"]["messages"][0];
     assert_eq!(user["role"], "user");
     assert!(user.get("historyImages").is_none());
+}
+
+#[test]
+fn paged_history_windows_twenty_thousand_inline_images() {
+    let (scratch, client, session, _) = oversized_fixture("many-images");
+    let mut blocks = vec![json!({"type":"text","text":"界"})];
+    // A one-pixel PNG with a distinct synthetic suffix after IEND.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII";
+    for i in 0..20_000 {
+        blocks.push(json!({"type":"image","mimeType":"image/png","data":format!("{png}A{i:08}")}));
+    }
+    let messages = json!([{"role":"user","content":"older"},
+        {"role":"toolResult","toolCallId":"c","toolName":"read","content":blocks}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "toolResult");
+    assert_eq!(giant["historyBytes"], 3);
+    assert!(giant.get("historyImages").is_none());
+    assert!(serde_json::to_vec(giant).unwrap().len() < 1024);
+    let chunk = |offset: u64| {
+        history_request(
+            &client,
+            &session,
+            json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":offset}),
+        )
+    };
+    let mut offset = 0;
+    let mut refs = Vec::new();
+    let mut starts = Vec::new();
+    loop {
+        let data = &chunk(offset)["data"];
+        assert_eq!(data["start"], offset);
+        assert_eq!(data["previous"], json!(starts.last()));
+        assert_eq!(data["text"], if offset == 0 { "界" } else { "" });
+        let images = data["historyImages"].as_array().unwrap();
+        assert!((1..=64).contains(&images.len()));
+        assert!(serde_json::to_vec(images).unwrap().len() <= 65536);
+        for image in images {
+            assert!(image.get("data").is_none());
+            assert_eq!(image["mimeType"], "image/png");
+            let reference = image["ref"].as_str().unwrap();
+            assert!(!reference.is_empty());
+            refs.push(reference.to_owned());
+        }
+        starts.push(offset);
+        let Some(next) = data["next"].as_u64() else {
+            break;
+        };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(refs.len(), 20_000);
+    assert_eq!(giant["historyLast"], offset);
+    for (i, start) in starts.iter().enumerate().rev() {
+        let data = &chunk(*start)["data"];
+        assert_eq!(data["next"], json!(starts.get(i + 1)));
+        assert_eq!(data["previous"], json!(i.checked_sub(1).map(|p| starts[p])));
+        for image in data["historyImages"].as_array().unwrap().iter().rev() {
+            assert_eq!(image["ref"], refs.pop().unwrap());
+            let fetched = history_request(
+                &client,
+                &session,
+                json!({"type":"get_image","ref":image["ref"]}),
+            );
+            assert_eq!(fetched["data"]["data"], blocks[refs.len() + 1]["data"]);
+        }
+    }
+    assert!(refs.is_empty());
+    assert_eq!(chunk(offset + 1)["success"], false);
+    let older = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]}),
+    );
+    assert_eq!(older["data"]["messages"][0]["content"], "older");
 }
 
 #[test]

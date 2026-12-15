@@ -26,6 +26,7 @@ struct Bounds {
 struct Fragment {
     reference: String,
     bytes: u64,
+    limit: u64,
     last: Option<u64>,
     start: Option<u64>,
     images: Vec<Value>,
@@ -58,7 +59,9 @@ impl Page {
             && let Some(reference) = message["historyRef"].as_str()
         {
             let last = message["historyLast"].as_u64();
-            if last.is_some_and(|offset| offset >= bytes) {
+            let tail = message["historyImageTail"].as_u64().unwrap_or(0);
+            let limit = bytes.checked_add(tail)?;
+            if last.is_some_and(|offset| offset >= limit) || (tail > 0 && last != Some(limit - 1)) {
                 return None;
             }
             let images = message["historyImages"]
@@ -72,6 +75,7 @@ impl Page {
             Some(Box::new(Fragment {
                 reference: reference.to_owned(),
                 bytes,
+                limit,
                 last,
                 start: None,
                 images,
@@ -126,11 +130,31 @@ impl Page {
         let fragment = self.fragment.as_mut()?;
         fragment.previous = data["previous"].as_u64();
         fragment.next = data["next"].as_u64();
-        let end = offset.checked_add(text.len() as u64)?;
-        if text.is_empty()
-            || text.len() > 64 * 1024
-            || end > fragment.bytes
-            || fragment.next != (end < fragment.bytes).then_some(end)
+        let images = data["historyImages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if images.len() > 64
+            || images
+                .iter()
+                .any(|b| b["type"] != "image" || !b["ref"].is_string())
+        {
+            return None;
+        }
+        // Only advertised image-only slots advance past the last UTF-8 byte.
+        let end = if offset >= fragment.bytes {
+            if !text.is_empty() || images.is_empty() {
+                return None;
+            }
+            offset.checked_add(1)?
+        } else {
+            let end = offset.checked_add(text.len() as u64)?;
+            if text.is_empty() || text.len() > 64 * 1024 || end > fragment.bytes {
+                return None;
+            }
+            end
+        };
+        if end > fragment.limit
+            || fragment.next != (end < fragment.limit).then_some(end)
             || fragment
                 .last
                 .is_some_and(|last| offset > last || (offset == last) != fragment.next.is_none())
@@ -153,6 +177,7 @@ impl Page {
         if offset == 0 {
             content.extend(fragment.images.iter().cloned());
         }
+        content.extend(images.iter().cloned());
         if self.messages[0]["role"] == "bashExecution" {
             self.messages[0]["output"] = json!(text);
         } else {

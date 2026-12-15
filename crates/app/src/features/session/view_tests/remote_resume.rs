@@ -816,6 +816,74 @@ fn paged_history_round_trip_preserves_live_messages(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn paged_history_tool_image_windows_survive_eviction(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["historyPage"] =
+                json!({"generation":"a","total":1,"start":0,"before":null,"after":null});
+            replies[0]["messages"] = json!([{"role":"toolResult","toolName":"read","toolCallId":"c",
+                "historyRef":"r","historyBytes":3,"historyImageTail":4,"historyLast":6,"content":"…"}]);
+        } else if message["command"]["type"] == "get_history_chunk" {
+            let start = message["command"]["offset"].as_u64().unwrap();
+            let previous = match start {
+                0 => None,
+                3 => Some(0),
+                4..=6 => Some(start - 1),
+                _ => panic!("bad offset"),
+            };
+            let next = match start {
+                0 => Some(3),
+                6 => None,
+                _ => Some(start + 1),
+            };
+            replies[0]["record"]["data"] = json!({"start":start,"previous":previous,"next":next,
+                "text":if start == 0 { "界" } else { "" },
+                "historyImages":[{"type":"image","mimeType":"image/png","ref":start.to_string()}]});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| {
+        probed(&view, cx) && view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let visible = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            v.transcript
+                .items
+                .iter()
+                .map(|item| {
+                    let Item::Tool { images, output, .. } = item else {
+                        panic!("expected tool")
+                    };
+                    assert_eq!(images.len(), 1);
+                    let id = images[0].reference.as_deref().unwrap();
+                    assert_eq!(output, if id == "0" { "界" } else { "" });
+                    id.to_string()
+                })
+                .collect::<String>()
+        })
+    };
+    assert_eq!(visible(cx), "6");
+    for (older, expected) in [
+        (true, "56"),
+        (true, "456"),
+        (true, "345"),
+        (true, "034"),
+        (false, "345"),
+        (false, "456"),
+    ] {
+        view.update(cx, |v, cx| v.history_scroll(older, !older, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        assert_eq!(visible(cx), expected);
+    }
+}
+
+#[gpui::test]
 fn paged_history_newest_giant_preserves_mixed_images(cx: &mut TestAppContext) {
     use gentle_core::transcript::Item;
     let (view, cx) = remote_tab(cx);

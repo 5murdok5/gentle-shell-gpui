@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 const COUNT: usize = 50;
 const BYTES: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
+const IMAGE_WINDOW: usize = 64;
 
 #[derive(Clone, Default)]
 pub struct History(Arc<Mutex<Current>>);
@@ -85,6 +86,8 @@ struct Fragment {
     position: u64,
     // Includes an end sentinel, never accepted as a start.
     offsets: Vec<u64>,
+    text_bytes: u64,
+    image_windows: Vec<(u64, usize)>,
 }
 
 struct Book {
@@ -163,8 +166,51 @@ impl Book {
 
     fn fragment(&mut self, message: &Value) -> Result<Value> {
         let reference = format!("{}:f{}", self.generation, self.fragments.len());
-        let position = self.file.stream_position()?;
         let content = message.get("content").unwrap_or(&message["output"]);
+        let mut images = Vec::new();
+        let mut window_bytes = 2; // JSON array brackets
+        let mut image_windows = Vec::new();
+        for block in content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "image")
+        {
+            let key = if block["data"].is_string() {
+                let key = format!("history:{}:{}", self.generation, self.images.len());
+                let bytes = serde_json::to_vec(block)?;
+                let location = (self.file.stream_position()?, bytes.len());
+                self.images.insert(key.clone(), location);
+                self.file.write_all(&bytes)?;
+                key
+            } else if let Some(key) = block["ref"].as_str() {
+                key.to_owned()
+            } else {
+                continue;
+            };
+            // Keep opaque references intact. Split on serialized bytes as well
+            // as count, since escaped external keys can dwarf host keys.
+            let mime = block["mimeType"]
+                .as_str()
+                .filter(|mime| relay::compact_len(*mime, 448).is_some());
+            let image = json!({"type":"image","mimeType":mime,"ref":key});
+            let size = relay::compact_len(&image, CHUNK - 2)
+                .ok_or_else(|| anyhow::anyhow!("history image reference exceeds chunk limit"))?;
+            if images.len() == IMAGE_WINDOW
+                || window_bytes + size + usize::from(!images.is_empty()) > CHUNK
+            {
+                image_windows.push(self.write_images(&images)?);
+                images.clear();
+                window_bytes = 2;
+            }
+            window_bytes += size + usize::from(!images.is_empty());
+            images.push(image);
+        }
+        if !image_windows.is_empty() {
+            image_windows.push(self.write_images(&images)?);
+            images.clear();
+        }
+        let position = self.file.stream_position()?;
         let text = match content.as_str().filter(|s| !s.is_empty()) {
             Some(text) => std::borrow::Cow::Borrowed(text),
             None => {
@@ -187,7 +233,7 @@ impl Book {
                         text.push_str(&readable_json(block)?);
                     }
                 }
-                if text.is_empty() {
+                if text.is_empty() && image_windows.is_empty() {
                     text = readable_json(message)?;
                 }
                 std::borrow::Cow::Owned(text)
@@ -200,34 +246,41 @@ impl Book {
             offset = text.floor_char_boundary((offset + CHUNK).min(text.len()));
             offsets.push(offset as u64);
         }
+        // Pair each image window with a text chunk. Beyond EOF, one logical
+        // offset per remaining window keeps both directions independently seekable.
+        let tail = image_windows.len().saturating_sub(offsets.len() - 1);
+        offsets.extend((1..=tail).map(|i| (text.len() + i) as u64));
         let last = offsets[offsets.len() - 2];
-        self.fragments
-            .insert(reference.clone(), Fragment { position, offsets });
+        self.fragments.insert(
+            reference.clone(),
+            Fragment {
+                position,
+                offsets,
+                text_bytes: text.len() as u64,
+                image_windows,
+            },
+        );
         let role = message["role"].as_str().unwrap_or("user");
         let mut placeholder = json!({"role":role,"content":"…","historyRef":reference,
             "toolCallId":message["toolCallId"],"toolName":message["toolName"],"isError":message["isError"],
             "customType":message["customType"],"display":message["display"],
             "command":message["command"],"exitCode":message["exitCode"],
             "historyBytes":text.len(),"historyLast":last});
-        if let Some(blocks) = content.as_array() {
-            let mut images = Vec::new();
-            for block in blocks.iter().filter(|b| b["type"] == "image") {
-                if block["data"].is_string() {
-                    let key = format!("history:{}:{}", self.generation, self.images.len());
-                    let bytes = serde_json::to_vec(block)?;
-                    let location = (self.file.stream_position()?, bytes.len());
-                    self.images.insert(key.clone(), location);
-                    self.file.write_all(&bytes)?;
-                    images.push(json!({"type":"image","mimeType":block["mimeType"],"ref":key}));
-                } else {
-                    images.push(block.clone());
-                }
-            }
-            if !images.is_empty() {
-                placeholder["historyImages"] = Value::Array(images);
-            }
+        if tail > 0 {
+            placeholder["historyImageTail"] = json!(tail);
+        }
+        if !images.is_empty() {
+            placeholder["historyImages"] = Value::Array(images);
         }
         Ok(placeholder)
+    }
+
+    fn write_images(&mut self, images: &[Value]) -> Result<(u64, usize)> {
+        let bytes = serde_json::to_vec(images)?;
+        ensure!(bytes.len() <= CHUNK, "history image window too large");
+        let position = self.file.stream_position()?;
+        self.file.write_all(&bytes)?;
+        Ok((position, bytes.len()))
     }
 
     fn page(&mut self, index: usize) -> Result<Value> {
@@ -256,12 +309,19 @@ impl Book {
             .map_err(|_| anyhow::anyhow!("invalid fragment start"))?;
         ensure!(index + 1 < offsets.len(), "past end of fragment");
         let end = offsets[index + 1];
-        let mut bytes = vec![0; (end - start) as usize];
-        self.file.seek(SeekFrom::Start(fragment.position + start))?;
-        self.file.read_exact(&mut bytes)?;
-        Ok(
-            json!({"text":String::from_utf8(bytes)?,"start":start,"next":(index+2<offsets.len()).then_some(end),"previous":index.checked_sub(1).map(|i|offsets[i])}),
-        )
+        let mut bytes = vec![0; (end.min(fragment.text_bytes).saturating_sub(start)) as usize];
+        if !bytes.is_empty() {
+            self.file.seek(SeekFrom::Start(fragment.position + start))?;
+            self.file.read_exact(&mut bytes)?;
+        }
+        let mut data = json!({"text":String::from_utf8(bytes)?,"start":start,"next":(index+2<offsets.len()).then_some(end),"previous":index.checked_sub(1).map(|i|offsets[i])});
+        if let Some(&(position, len)) = fragment.image_windows.get(index) {
+            let mut bytes = vec![0; len];
+            self.file.seek(SeekFrom::Start(position))?;
+            self.file.read_exact(&mut bytes)?;
+            data["historyImages"] = serde_json::from_slice(&bytes)?;
+        }
+        Ok(data)
     }
 }
 
