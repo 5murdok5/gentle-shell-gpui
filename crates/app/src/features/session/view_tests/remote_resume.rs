@@ -843,7 +843,7 @@ fn checkpoint_fragment(cx: &mut TestAppContext, first: usize) {
                 replies[0]["record"]["data"] = if attempt == 0 {
                     json!({"messages":[],"omittedMessages":53,"historyError":"paging_unavailable"})
                 } else {
-                    json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":2,"historyLast":0}],"historyPage":{"generation":attempt.to_string(),"total":53,"start":52,"before":"older","after":null}})
+                    json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":2,"historyLast":0}],"historyPage":{"generation":"same","total":53,"start":52,"before":"older","after":null}})
                 };
             } else if command == "get_history_chunk" && attempt == 2 {
                 replies[0]["record"]["data"] =
@@ -870,6 +870,225 @@ fn checkpoint_fragment(cx: &mut TestAppContext, first: usize) {
                     [Item::User {text,..}, Item::Notice {text:a,..}, Item::Notice {text:b,..}]
                     if text=="52" && a=="Extension error (test): late" && b=="late retry"));
             }
+        });
+    }
+}
+
+#[gpui::test]
+fn current_legacy_checkpoint_settles(cx: &mut TestAppContext) {
+    legacy_checkpoint(cx, 0);
+}
+
+#[gpui::test]
+fn stale_legacy_checkpoint_recovers_on_legacy_host(cx: &mut TestAppContext) {
+    legacy_checkpoint(cx, 2);
+}
+
+fn legacy_checkpoint(cx: &mut TestAppContext, failures: usize) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    let row = |i: usize| json!({"role":"user","content":i.to_string()});
+    let start = |i| Incoming::Event(json!({"type":"message_start","message":row(i)}));
+    view.update_in(cx, |v, window, cx| {
+        v.handle_batch((0..51).map(start), window, cx);
+        v.bound_live_history(cx);
+    });
+    for remaining in (0..=failures).rev() {
+        if remaining < failures {
+            view.update(cx, |v, cx| v.history_retry(cx));
+        }
+        let mut rows = (0..51).map(row).collect::<Vec<_>>();
+        if remaining == 2 {
+            rows[50] = json!({"role":"custom","display":false,"content":"hidden"});
+        } else if remaining == 1 {
+            rows.swap(1, 2);
+        }
+        let answer = |message: &Value| {
+            let mut replies = studio(message);
+            if message["command"]["type"] == "get_messages" {
+                replies[0]["record"]["command"] = json!("get_messages");
+                replies[0]["record"]["data"] = json!({"messages":rows});
+            }
+            replies
+        };
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| {
+                v.history_status().as_deref() != Some("Loading conversation…")
+            })
+        });
+        view.update_in(cx, |v, window, cx| {
+            assert_eq!(v.transcript.items.len(), 51);
+            for (i, item) in v.transcript.items.iter().enumerate() {
+                assert!(matches!(item, Item::User{text,..} if text == &i.to_string()));
+            }
+            if remaining == 0 {
+                v.handle_batch([start(51)], window, cx);
+            }
+            v.bound_live_history(cx);
+            assert_eq!(
+                v.history_status().as_deref(),
+                (remaining > 0).then_some("Couldn’t load messages. Click to retry.")
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn checkpoint_rejects_unversioned_replay(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    let hidden = json!({"role":"custom","display":false,"customType":"note","content":"hidden"});
+    let row = |i: usize| json!({"role":"user","content":i.to_string()});
+    let start = |i| Incoming::Event(json!({"type":"message_start","message":row(i)}));
+    view.update_in(cx, |v, window, cx| {
+        let event = Incoming::Event(json!({"type":"message_end","message":hidden}));
+        v.handle_batch(std::iter::once(event).chain((0..53).map(start)), window, cx);
+        v.bound_live_history(cx);
+        v.handle_batch([start(53)], window, cx);
+    });
+    for attempt in 0..3 {
+        if attempt > 0 {
+            view.update(cx, |v, cx| v.history_retry(cx));
+        }
+        let fresh = attempt == 2;
+        let answer = |message: &Value| {
+            let mut replies = studio(message);
+            if message["command"]["type"] == "get_messages" {
+                replies[0]["record"]["command"] = json!("get_messages");
+                replies[0]["record"]["data"] = if fresh {
+                    json!({"messages":[row(53)],"historyPage":{"generation":"C","total":55,"start":54,"before":"prior","after":null}})
+                } else {
+                    json!({"messages":std::iter::once(hidden.clone()).chain((0..53).map(row)).collect::<Vec<_>>()})
+                };
+            }
+            replies
+        };
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| {
+                v.history_status().as_deref() != Some("Loading conversation…")
+            })
+        });
+        view.update(cx, |v, cx| {
+            assert_eq!(v.transcript.items.len(), if fresh { 1 } else { 54 });
+            assert!(
+                matches!(v.transcript.items.last(), Some(Item::User {text,..}) if text == "53")
+            );
+            if attempt == 1 {
+                v.bound_live_history(cx);
+            }
+            assert_eq!(
+                v.history_status().as_deref(),
+                (!fresh).then_some("Couldn’t load messages. Click to retry.")
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn checkpoint_rejects_replayed_generation(cx: &mut TestAppContext) {
+    replay_checkpoint(cx, false, false);
+}
+
+#[gpui::test]
+fn checkpoint_rejects_replayed_fragment_generation(cx: &mut TestAppContext) {
+    replay_checkpoint(cx, true, false);
+}
+
+#[gpui::test]
+fn checkpoint_rejects_fragment_changed_between_attempts(cx: &mut TestAppContext) {
+    replay_checkpoint(cx, true, true);
+}
+
+fn replay_checkpoint(cx: &mut TestAppContext, fragment: bool, between: bool) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    let row = |i: usize| json!({"role":"user","content":i.to_string()});
+    let start = |i| Incoming::Event(json!({"type":"message_start","message":row(i)}));
+    view.update_in(cx, |v, window, cx| {
+        // One persisted message has no visible row: the total alone cannot prove freshness.
+        let hidden = Incoming::Event(json!({"type":"message_end","message":{
+            "role":"custom","display":false,"customType":"note","content":"hidden"
+        }}));
+        v.handle_batch(
+            std::iter::once(hidden).chain((0..106).map(start)),
+            window,
+            cx,
+        );
+        v.bound_live_history(cx);
+        if !fragment {
+            v.handle_batch([start(106)], window, cx);
+        }
+    });
+    for attempt in 0..3 {
+        if attempt > 0 {
+            view.update(cx, |v, cx| v.history_retry(cx));
+        }
+        let fresh = attempt == 2;
+        let held = RefCell::new(None);
+        let answer = |message: &Value| {
+            let mut replies = studio(message);
+            let command = &message["command"]["type"];
+            if command == "get_messages" {
+                let end = if fresh { 107 } else { 106 };
+                let messages = if fragment && !fresh {
+                    vec![
+                        json!({"role":"user","content":"…","historyRef":"r","historyBytes":3,"historyLast":0}),
+                    ]
+                } else {
+                    (end - 50..end).map(row).collect()
+                };
+                replies[0]["record"]["command"] = command.clone();
+                replies[0]["record"]["data"] = json!({"messages":messages,"historyPage":{
+                    "generation":if fresh {"C"} else {"B"},"total":end+1,
+                    "start":end+1-messages.len(),"before":"prior","after":null
+                }});
+            } else if command == "get_history_chunk" {
+                if between {
+                    assert_eq!(attempt, 0, "stale B must not request another chunk");
+                }
+                replies[0]["record"]["data"] =
+                    json!({"start":0,"text":"105","previous":null,"next":null});
+                if attempt == 0 && between {
+                    replies[0]["record"]["data"] = json!({});
+                } else if attempt == 0 {
+                    *held.borrow_mut() = replies.pop();
+                }
+            }
+            replies
+        };
+        if fragment && !between && attempt == 0 {
+            played.play(&view, cx, &answer, |_| held.borrow().is_some());
+            view.update_in(cx, |v, window, cx| v.handle_batch([start(106)], window, cx));
+            played.session.deliver(&held.take().unwrap());
+        }
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| {
+                v.history_status().as_deref() != Some("Loading conversation…")
+            })
+        });
+        if between && attempt == 0 {
+            view.update_in(cx, |v, window, cx| v.handle_batch([start(106)], window, cx));
+        }
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.transcript.items.len(), if fresh { 50 } else { 107 });
+            if between && !fresh {
+                for (i, item) in v.transcript.items.iter().enumerate() {
+                    assert!(matches!(item, Item::User {text,..} if text == &i.to_string()));
+                }
+            }
+            assert!(
+                matches!(v.transcript.items.last(), Some(Item::User {text,..}) if text == "106")
+            );
+            assert_eq!(
+                v.history_status().as_deref(),
+                (!fresh).then_some("Couldn’t load messages. Click to retry.")
+            );
         });
     }
 }

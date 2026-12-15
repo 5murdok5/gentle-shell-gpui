@@ -1,6 +1,6 @@
 //! A bounded projection of the host's immutable history. Paging never replays
 //! events, seeds the prompt picker or changes the live agent's context.
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
@@ -205,6 +205,9 @@ pub(super) struct History {
     refreshing: bool,
     refresh_on_return: bool,
     changed_during_refresh: bool,
+    stale_generations: HashSet<String>,
+    pending_generations: HashSet<String>,
+    manual_retry: bool,
     // None for local sessions and known legacy/truncated snapshots.
     checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
@@ -247,6 +250,26 @@ impl History {
 
     pub(super) fn live_changed(&mut self) {
         self.changed_during_refresh |= self.refreshing;
+        // A failed fragment may be retried unchanged, but not after a new
+        // live event, even when no request was in flight at the time.
+        if !self.pending_generations.is_empty() {
+            self.stale_generations
+                .extend(self.pending_generations.drain());
+        }
+    }
+
+    // A generation raced by live events stays stale across retries, even
+    // when hidden messages make its total look sufficient. A failed chunk
+    // alone does not disqualify an otherwise current generation.
+    fn stale_checkpoint(&mut self, page: Option<&Page>) -> bool {
+        if self.changed_during_refresh {
+            if let Some(page) = page {
+                self.stale_generations
+                    .insert(page.bounds.generation.clone());
+            }
+            return true;
+        }
+        page.is_some_and(|p| self.stale_generations.contains(&p.bounds.generation))
     }
 
     pub(super) fn finish_refresh(&mut self, epoch: u64) -> bool {
@@ -356,6 +379,24 @@ impl History {
     }
 }
 
+// Compare persisted fields only: streaming, running and tool duration are local.
+fn same_row(old: &Item, new: &Item) -> bool {
+    macro_rules! compare {
+        ($kind:ident, $($field:ident),+) => {
+            if let Item::$kind { $($field),+, .. } = old {
+                let expected = ($($field),+);
+                return matches!(new, Item::$kind { $($field),+, .. } if ($($field),+) == expected);
+            }
+        };
+    }
+    compare!(User, text, images);
+    compare!(Assistant, blocks, error);
+    compare!(Tool, call_id, name, args, status, output, images, details);
+    compare!(Shell, command, output, exit_code);
+    compare!(Custom, kind, text, details);
+    false
+}
+
 impl SessionView {
     /// Shell rows belong to the same live tail as incoming agent events.
     /// Paging is suspended while a shell is active, so its index stays valid.
@@ -393,7 +434,7 @@ impl SessionView {
         if count > 0 && initial.saturating_add(count) > PAGE_SIZE {
             self.history.refresh_on_return = true;
         }
-        if self.history.renewing_tail() && !self.history.refreshing {
+        if self.history.renewing_tail() && !self.history.refreshing && !self.history.manual_retry {
             self.refresh_history(cx);
         }
     }
@@ -422,7 +463,9 @@ impl SessionView {
             }
             return false;
         }
-        if self.history.changed_during_refresh
+        // Never automatically replay a rejected unversioned checkpoint.
+        self.history.manual_retry = data["historyPage"].is_null();
+        if self.history.stale_checkpoint(page)
             || self.active_shell.is_some()
             || self.transcript.running
             || messages.is_empty()
@@ -453,11 +496,18 @@ impl SessionView {
                         .back()
                         .is_none_or(|old| old.bounds.generation != page.bounds.generation)
             }
-            None => {
-                data["historyPage"].is_null()
-                    && self.history.pages.is_empty()
-                    && messages.len() as u64 >= minimum
+            None if self.history.pages.is_empty() && data["historyPage"].is_null() => {
+                // Hidden records can mask missing rows. Consume matches in order,
+                // including the initial snapshot, so duplicates count only once.
+                let mut snapshot = Transcript::default();
+                snapshot.load_messages(messages);
+                let mut rows = snapshot.items.iter();
+                self.transcript.items.iter().all(|old| {
+                    matches!(old, Item::Notice { .. } | Item::CommandOutput { .. })
+                        || rows.any(|new| same_row(old, new))
+                })
             }
+            None => false,
         }
     }
 
@@ -471,6 +521,11 @@ impl SessionView {
             self.renewal_status(cx);
             return;
         };
+        if let Some(page) = &page {
+            self.history
+                .pending_generations
+                .insert(page.bounds.generation.clone());
+        }
         if !self.accept_checkpoint(data, messages, page.as_ref(), cx) {
             if self.history.renewing_tail() {
                 self.renewal_status(cx);
@@ -497,9 +552,9 @@ impl SessionView {
             .filter(|item| matches!(item, Item::Notice { .. } | Item::CommandOutput { .. }))
             .collect::<Vec<_>>();
         let messages = page.as_ref().map_or(messages, |p| p.messages.as_slice());
-        let count = messages.len();
         self.apply_messages(messages);
-        self.install_history(page, Some(count), cx);
+        // A settled legacy peer needs no further automatic probes.
+        self.install_history(page, None, cx);
         self.transcript.items.extend(local);
     }
 
@@ -543,6 +598,7 @@ impl SessionView {
         if let Some((side, fetch)) = self.history.retry.take() {
             self.fetch_history(side, fetch, cx);
         } else if self.history.renewing_tail() && self.history.status.is_some() {
+            self.history.manual_retry = false;
             self.bound_live_history(cx);
         }
     }
@@ -609,8 +665,9 @@ impl SessionView {
                 });
             if checkpoint {
                 this.history.finish_refresh(epoch);
-                if let Some(page) = page
-                    && !this.history.changed_during_refresh
+                if let Fetch::Chunk(candidate, _) = &fetch
+                    && !this.history.stale_checkpoint(Some(candidate))
+                    && let Some(page) = page
                     && !this.transcript.running
                 {
                     this.commit_checkpoint(Some(page), &[], cx);
