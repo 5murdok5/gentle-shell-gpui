@@ -18,7 +18,7 @@ const KIT: &str = include_str!("kit.js");
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
 /// How long one frame of the scene may compute.
-const FRAME_BUDGET: Duration = Duration::from_millis(250);
+const FRAME_BUDGET: Duration = Duration::from_millis(500);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
 /// The most shapes a frame keeps; the rest aren't drawn. The window paints
@@ -31,7 +31,7 @@ const MAX_POINTS: usize = 1 << 17;
 /// The longest a frame shows. A scene that costs more than its share of the
 /// CPU draws less often instead, down to this: even a frame at the
 /// `FRAME_BUDGET` then takes at most an eighth of a core.
-const SLOWEST: Duration = Duration::from_secs(2);
+const SLOWEST: Duration = Duration::from_secs(4);
 /// How long before a frame is due its turn starts: the display shows a
 /// frame at its next refresh, so asking a little early lands on the refresh
 /// that is due instead of the one after it. At most a sixteenth of the
@@ -1083,6 +1083,18 @@ mod tests {
         assert!((heavy - 1.25).abs() < 1e-6, "{heavy}");
         // At the frame budget, never rarer than one frame every `SLOWEST`.
         assert_eq!(pace(FRAME_BUDGET * 4, calm), SLOWEST);
+    }
+
+    #[test]
+    fn a_half_second_frame_keeps_the_one_eighth_cpu_limit() {
+        let limit = Pace {
+            period: Duration::from_secs_f64(1. / 12.),
+            share: 0.125,
+        };
+        assert_eq!(
+            pace(Duration::from_millis(500), limit),
+            Duration::from_secs(4)
+        );
     }
 
     #[test]
