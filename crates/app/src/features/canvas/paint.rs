@@ -154,6 +154,22 @@ impl Affine {
         }
     }
 
+    /// Whether every point of `contours` stays finite on the screen. A
+    /// finite box doesn't promise it: smoothing huge coordinates can
+    /// overflow a midpoint, and GPUI rejects a path holding such a point.
+    fn finite(&self, contours: &Contours) -> bool {
+        contours.segs.iter().all(|seg| {
+            let points: &[P] = match seg {
+                Seg::Move(p) | Seg::Line(p) => std::slice::from_ref(p),
+                Seg::Curve { to, ctrl } => &[*to, *ctrl],
+                Seg::Close => &[],
+            };
+            points
+                .iter()
+                .all(|p| self.apply(*p).iter().all(|v| v.is_finite()))
+        })
+    }
+
     /// `contours` on the screen, ready to paint; `None` when it has a
     /// non-finite point.
     fn place(&self, contours: &Contours, origin: Point<Pixels>) -> Option<Path> {
@@ -430,6 +446,11 @@ impl Batch {
         color: Hsla,
         window: &mut Window,
     ) {
+        // GPUI would reject the whole merged path for one bad point,
+        // taking the valid paths already in it along.
+        if !at.finite(contours) {
+            return;
+        }
         let finite = [area.x, area.y, area.w, area.h]
             .iter()
             .all(|v| v.is_finite());
@@ -692,4 +713,27 @@ impl Chrome {
 /// Seconds since `t`.
 pub(super) fn age(t: Instant) -> f32 {
     t.elapsed().as_secs_f32()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Affine, Contours, smooth_loop};
+
+    #[test]
+    fn a_contour_whose_smoothing_overflows_is_not_finite_on_screen() {
+        let screen = Affine {
+            sx: 1.,
+            sy: 1.,
+            tx: 0.,
+            ty: 0.,
+        };
+        // Its box is finite; the midpoint between the two far points isn't.
+        let mut huge = Contours::default();
+        smooth_loop(&mut huge, &[[0., 0.], [2e38, 10.], [2e38, 20.], [0., 30.]]);
+        assert!(!screen.finite(&huge));
+
+        let mut drawn = Contours::default();
+        smooth_loop(&mut drawn, &[[0., 0.], [20., 10.], [20., 20.], [0., 30.]]);
+        assert!(screen.finite(&drawn));
+    }
 }
