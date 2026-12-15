@@ -208,6 +208,24 @@ const QUIET: Duration = Duration::from_secs(2);
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Keep the lock file stable: the OS releases its lock when the last
+    // holder closes it, including after an unexpected process exit.
+    let lock_path = paths.dir.join("server.lock");
+    let ownership = Arc::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("could not open {}", lock_path.display()))?,
+    );
+    ownership
+        .try_lock()
+        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+    // An older server may not participate in the lock but can still answer.
+    // Check without publishing our endpoint before fallible initialization.
+    local::ensure_available(paths)?;
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -257,6 +275,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     #[cfg(not(unix))]
     let has_terminals = false;
     let server = Arc::new(Server {
+        _ownership: Some(ownership.clone()),
         paths: paths.clone(),
         state: Mutex::new(State {
             idle_timeout: load_idle_timeout(&paths.dir),
@@ -448,6 +467,8 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    // Drop last: detached client workers and other fields may still write.
+    _ownership: Option<Arc<std::fs::File>>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -4164,15 +4185,22 @@ mod tests {
     }
 
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.
-    #[cfg(unix)]
-    fn test_server(name: &str, terminals: Option<crate::terminal::Terminals>) -> Arc<Server> {
+    fn test_server(
+        name: &str,
+        #[cfg(unix)] terminals: Option<crate::terminal::Terminals>,
+    ) -> Arc<Server> {
+        #[cfg(unix)]
+        let has_terminals = terminals.is_some();
+        #[cfg(not(unix))]
+        let has_terminals = false;
         let paths =
             Paths::in_dir(&std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id())));
         Arc::new(Server {
+            _ownership: None,
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
             counter: AtomicU64::default(),
-            pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
+            pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
             tailnet: Mutex::new(Tailnet {
                 switch: tailnet::Switch::load(&paths.dir),
                 allow_identified: true,
@@ -4182,6 +4210,7 @@ mod tests {
             role: Mutex::new(Role::load(&paths.dir)),
             instance: "test".into(),
             hub: Mutex::default(),
+            #[cfg(unix)]
             terminals,
             logins: Arc::default(),
             web: Mutex::new(Web {
@@ -4193,6 +4222,37 @@ mod tests {
             }),
             paths,
         })
+    }
+
+    #[test]
+    fn ownership_outlives_server_references() {
+        let dir = std::env::temp_dir().join(format!("gss-arc-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        file.try_lock().unwrap();
+        #[cfg(unix)]
+        let mut server = test_server("arc-lock", None);
+        #[cfg(not(unix))]
+        let mut server = test_server("arc-lock");
+        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file));
+        let worker = server.clone();
+        drop(server);
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(contender.try_lock().is_err());
+        drop(worker);
+        contender.try_lock().unwrap();
+        drop(contender);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
