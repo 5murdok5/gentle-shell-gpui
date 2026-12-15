@@ -32,19 +32,19 @@ impl History {
             return Err("history refresh superseded");
         }
         current.serial = serial;
-        let unavailable = "history storage unavailable";
         if let Some(messages) = data["messages"].as_array() {
             match Book::new(messages) {
                 Ok(Some(mut book)) => {
                     let Ok(mut newest) = book.page(0) else {
-                        return Err(unavailable);
+                        data["historyError"] = json!("paging_unavailable");
+                        return Ok(());
                     };
                     data["messages"] = newest["messages"].take();
                     data["historyPage"] = newest["historyPage"].take();
                     current.book = Some(book);
                 }
                 Ok(None) => current.book = None,
-                Err(_) => return Err(unavailable),
+                Err(_) => data["historyError"] = json!("paging_unavailable"),
             }
         }
         Ok(())
@@ -230,6 +230,10 @@ impl Book {
                     } else {
                         text.push_str(&readable_json(block)?);
                     }
+                }
+                if text.is_empty() && !images.is_empty() {
+                    image_windows.push(self.write_images(&images)?);
+                    images.clear();
                 }
                 if text.is_empty() && image_windows.is_empty() {
                     text = readable_json(message)?;

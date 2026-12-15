@@ -2403,7 +2403,11 @@ fn paged_history_recovers_after_failed_refresh() {
     let snap = history_attach(&client, &session);
     std::fs::rename(&tmp, scratch.0.join("saved")).unwrap();
     let refresh = || history_request(&client, &session, json!({"type":"get_messages"}));
-    assert_eq!(refresh()["error"], "history storage unavailable");
+    let fallback = refresh();
+    assert_eq!(fallback["success"], true);
+    assert_eq!(fallback["data"]["historyError"], "paging_unavailable");
+    assert_eq!(fallback["data"]["messages"], messages);
+    assert!(fallback["data"]["historyPage"].is_null());
     let before = json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]});
     let page = history_request(&client, &session, before);
     let tool = &page["data"]["messages"][0];
@@ -2411,7 +2415,30 @@ fn paged_history_recovers_after_failed_refresh() {
     assert_eq!(tool["toolCallId"], "c");
     assert_eq!(tool["toolName"], "read");
     std::fs::create_dir(&tmp).unwrap();
-    assert_eq!(refresh()["success"], true);
+    let recovered = refresh();
+    assert_eq!(recovered["success"], true);
+    assert!(recovered["data"]["historyPage"]["before"].is_string());
+}
+
+#[test]
+fn paged_history_single_image_window_without_text() {
+    let (scratch, client, session, _) = oversized_fixture("imagesonly");
+    let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat(200_000)});
+    let messages = json!([{"role":"user","content":vec![image.clone();7]}]);
+    let path = scratch.project().join("project/pages");
+    std::fs::write(path, messages.to_string()).unwrap();
+    let giant = &history_attach(&client, &session)["messages"][0];
+    assert_eq!(giant["historyBytes"], 0);
+    assert_eq!(giant["historyImageTail"], 1);
+    let get = |command| history_request(&client, &session, command);
+    let chunk = get(json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":0}));
+    assert_eq!(chunk["data"]["text"], "");
+    let images = chunk["data"]["historyImages"].as_array().unwrap();
+    assert_eq!(images.len(), 7);
+    for block in images {
+        let fetched = get(json!({"type":"get_image","ref":block["ref"]}));
+        assert_eq!(fetched["data"]["data"], image["data"]);
+    }
 }
 
 #[test]

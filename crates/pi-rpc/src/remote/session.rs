@@ -180,6 +180,7 @@ impl RemoteSession {
                 {
                     if message["record"]["command"] == "get_messages"
                         && message["record"]["success"] == true
+                        && message["record"]["data"]["historyError"] != "paging_unavailable"
                     {
                         link.history_paging = message["record"]["data"]["historyPage"].is_object();
                     }

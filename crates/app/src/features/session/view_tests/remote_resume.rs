@@ -621,6 +621,21 @@ fn paged_history_unavailable_warns_once_on_attach_and_reconnect(cx: &mut TestApp
         });
     };
     check(cx, false);
+    view.update(cx, |v, cx| {
+        v.transcript.load_messages(&[]);
+        v.refresh_history(cx);
+    });
+    let fallback = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = snapshot.clone();
+        }
+        replies
+    };
+    played.play(&view, cx, &fallback, |cx| {
+        view.read_with(cx, |v, _| !v.transcript.items.is_empty())
+    });
+    check(cx, false);
     snapshot["omittedMessages"] = json!(2);
     for empty in [false, true, true] {
         if empty {
@@ -630,6 +645,89 @@ fn paged_history_unavailable_warns_once_on_attach_and_reconnect(cx: &mut TestApp
         played.play(&view, cx, &studio, |_| true);
         check(cx, empty);
     }
+}
+
+#[gpui::test]
+fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let i = page["historyPage"]["start"].as_u64().unwrap();
+            page["messages"] = if i == 0 {
+                let calls = (1..=4)
+                    .map(|id| json!({"type":"toolCall","id":id.to_string(),"name":"read"}))
+                    .collect::<Vec<_>>();
+                json!([{"role":"assistant","content":calls}])
+            } else {
+                json!([{"role":"toolResult","toolName":"read","toolCallId":i.to_string(),"content":i.to_string().repeat(600*1024)}])
+            };
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    for (step, last) in [4, 3, 2, 1, 0, 1, 2].into_iter().enumerate() {
+        if step > 0 {
+            view.update(cx, |v, cx| v.history_scroll(step <= 4, step > 4, cx));
+            played.play(&view, cx, &answer, |cx| {
+                view.read_with(cx, |v, _| v.history_status().is_none())
+            });
+        }
+        view.read_with(cx,|v,_|{
+            let rows=&v.transcript.items;
+            let tools=rows.iter().filter(|row|matches!(row,Item::Tool{..})).count();
+            assert_eq!(tools,[1,2,3,3,4,3,3][step]);
+            let id=last.max(1).to_string();
+            assert!(rows.iter().any(|r|matches!(r,Item::Tool{call_id,output,..} if call_id==&id && output==&id.repeat(600*1024))));
+        });
+    }
+}
+
+#[gpui::test]
+fn paged_history_rejected_shell_is_local(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |m: &Value| {
+        let mut replies = studio(m);
+        if m["type"] == "attach" {
+            replies[0]["historyPage"] =
+                json!({"generation":"a","total":51,"start":50,"before":"old","after":null});
+            replies[0]["messages"] = json!([{"role":"user","content":"old"}]);
+        } else if m["command"]["type"] == "bash" {
+            replies[0]["record"]["success"] = json!(m["command"]["command"] == "exit 1");
+            replies[0]["record"]["data"] = json!({"exitCode":1});
+            replies[0]["record"]["error"] = json!("rejected");
+        } else if m["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"bashExecution","command":"exit 1","exitCode":1}],"historyPage":{"generation":"b","total":102,"start":101,"before":"old","after":null}});
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update(cx, |v, cx| v.run_text("!blocked".into(), cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| !v.is_running_shell())
+    });
+    view.update_in(cx,|v,w,cx|{
+        v.handle_batch((0..50).map(|i|Incoming::Event(json!({"type":"message_start","message":{"role":"user","content":i.to_string()}}))),w,cx);
+        v.bound_live_history(cx);
+        assert!(v.history_status().is_none());
+    });
+    view.update(cx, |v, cx| v.run_text("!exit 1".into(), cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| {
+            !v.is_running_shell() && v.history_status().is_none()
+        })
+    });
+    view.read_with(cx,|v,_|assert!(matches!(&v.transcript.items[..],[Item::Shell{exit_code:Some(1),..},Item::CommandOutput{command,notices}] if command=="blocked" && notices[0].1.contains("rejected"))));
 }
 
 fn five_pages() -> impl Fn(&Value) -> Vec<Value> {

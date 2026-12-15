@@ -321,8 +321,8 @@ impl SessionView {
                         data["output"].as_str().map(str::to_string),
                     ),
                     Err(error) => {
-                        this.live_transcript()
-                            .finish_shell(index, None, Some(format!("{error:#}")))
+                        let error = format!("{error:#}");
+                        this.live_transcript().reject_shell(index, error)
                     }
                 }
                 this.bound_live_history(cx);

@@ -503,6 +503,24 @@ impl Transcript {
         self.running_tools = 0;
     }
 
+    pub fn reject_shell(&mut self, index: usize, error: String) {
+        self.finish_shell(index, None, None);
+        if let Some(Item::Shell {
+            command, output, ..
+        }) = self.items.get_mut(index)
+        {
+            let mut notices = Vec::new();
+            if !output.is_empty() {
+                notices.push((NoticeLevel::Info, std::mem::take(output)));
+            }
+            notices.push((NoticeLevel::Error, error));
+            self.items[index] = Item::CommandOutput {
+                command: std::mem::take(command),
+                notices,
+            };
+        }
+    }
+
     pub fn finish_shell(&mut self, index: usize, code: Option<i64>, final_output: Option<String>) {
         if let Some(Item::Shell {
             output,
@@ -541,6 +559,11 @@ impl Transcript {
 
     /// Replace the conversation with persisted messages (`get_messages`).
     pub fn load_messages(&mut self, messages: &[Value]) {
+        self.load_window(messages, false);
+    }
+
+    /// In a partial window a result can outlive its evicted call.
+    pub fn load_window(&mut self, messages: &[Value], paged: bool) {
         self.items.clear();
         self.streaming = None;
         self.running_shells = 0;
@@ -574,7 +597,7 @@ impl Transcript {
                         }
                         let id = str_field(block, "id");
                         let result = results.get(&id);
-                        if result.is_some_and(|r| r["historyRef"].is_string()) {
+                        if result.is_some_and(|r| paged || r["historyRef"].is_string()) {
                             paired.insert(id.clone());
                         }
                         let failed = result.is_some_and(|r| r["isError"] == true);
@@ -598,7 +621,7 @@ impl Transcript {
                         });
                     }
                 }
-                Some("toolResult") if message["historyRef"].is_string() => {
+                Some("toolResult") if paged || message["historyRef"].is_string() => {
                     let id = str_field(message, "toolCallId");
                     if paired.remove(&id) {
                         continue;
@@ -612,7 +635,7 @@ impl Transcript {
                         },
                         output: content_text(&message["content"]),
                         images: content_images(&message["content"]),
-                        details: Value::Null,
+                        details: message["details"].clone(),
                         duration_ms: None,
                         call_id: id,
                     });
@@ -1214,6 +1237,8 @@ mod tests {
     #[test]
     fn history_pairs_tool_calls_with_results() {
         let mut t = Transcript::default();
+        t.load_messages(&[json!({"role":"toolResult","toolCallId":"c1","content":"done"})]);
+        assert!(t.items.is_empty());
         t.load_messages(&[
             json!({"role":"user","content":[{"type":"text","text":"go"},{"type":"image","data":"AAAA","mimeType":"image/png"}]}),
             json!({"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"ok"},{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"a.rs"}}]}),

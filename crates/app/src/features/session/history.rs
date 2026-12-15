@@ -338,15 +338,15 @@ impl History {
             .iter()
             .flat_map(|p| p.messages.iter().cloned())
             .collect();
-        projection.load_messages(&messages);
+        projection.load_window(&messages, true);
         self.projected = projection.items.len();
         let mut prefix = Transcript::default();
         let delta = if side == Side::Before {
-            prefix.load_messages(&messages[self.pages[0].messages.len()..]);
+            prefix.load_window(&messages[self.pages[0].messages.len()..], true);
             self.projected as isize - prefix.items.len() as isize
         } else if removed.is_some() {
             let end = messages.len() - self.pages[WINDOW - 1].messages.len();
-            prefix.load_messages(&messages[..end]);
+            prefix.load_window(&messages[..end], true);
             prefix.items.len() as isize - old_len as isize
         } else {
             0
@@ -572,6 +572,10 @@ impl SessionView {
         let Some(page) = page.filter(|p| p.bounds.after.is_none()) else {
             return false;
         };
+        if page.messages.iter().any(|m| m["role"] == "toolResult") {
+            self.transcript.load_window(&page.messages, true);
+            self.history.projected = self.transcript.items.len();
+        }
         self.history.checkpoint_total = Some(page.bounds.total);
         let needs_fragment = page.fragment.as_ref().is_some_and(|f| f.start.is_none());
         self.history.pages.push_back(page);

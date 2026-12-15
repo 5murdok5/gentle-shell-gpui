@@ -1087,15 +1087,17 @@ impl SessionView {
                 let complete = answered.filter(|_| {
                     omitted.is_none() && data.is_some_and(|d| d["historyError"].is_null())
                 });
+                let warning = if data.is_some_and(|d| d["historyError"] == "paging_unavailable") {
+                    Some("session.history.unavailable")
+                } else {
+                    omitted.map(|_| "session.history.omitted")
+                };
                 this.messages_answered(result);
                 if answered.is_some()
                     && !this.install_history(page, complete, cx)
-                    && let Some(empty) = omitted
+                    && let Some(key) = warning
                 {
-                    this.note_incomplete_history(
-                        empty,
-                        language::text(cx, "session.history.omitted"),
-                    );
+                    this.note_incomplete_history(answered == Some(0), language::text(cx, key));
                 }
             },
         );
