@@ -149,16 +149,15 @@ impl Page {
             return None;
         }
         fragment.start = Some(offset);
-        let role = if self.messages[0]["role"] == "assistant" {
-            "assistant"
-        } else {
-            "user"
-        };
         let mut content = vec![json!({"type":"text","text":text})];
         if offset == 0 {
             content.extend(fragment.images.iter().cloned());
         }
-        self.messages[0] = json!({"role":role,"content":content});
+        if self.messages[0]["role"] == "bashExecution" {
+            self.messages[0]["output"] = json!(text);
+        } else {
+            self.messages[0]["content"] = Value::Array(content);
+        }
         Some(self)
     }
 }
@@ -277,11 +276,12 @@ impl History {
         self.projected = projection.items.len();
         let mut prefix = Transcript::default();
         let delta = if side == Side::Before {
-            prefix.load_messages(&self.pages[0].messages);
-            prefix.items.len() as isize
-        } else if let Some(removed) = removed {
-            prefix.load_messages(&removed.messages);
-            -(prefix.items.len() as isize)
+            prefix.load_messages(&messages[self.pages[0].messages.len()..]);
+            self.projected as isize - prefix.items.len() as isize
+        } else if removed.is_some() {
+            let end = messages.len() - self.pages[WINDOW - 1].messages.len();
+            prefix.load_messages(&messages[..end]);
+            prefix.items.len() as isize - old_len as isize
         } else {
             0
         };
@@ -324,7 +324,7 @@ impl SessionView {
     // unbounded suffix. While browsing, defer renewal (which retires the
     // cursors) until we reach the newest page again.
     pub(super) fn bound_live_history(&mut self, cx: &mut Context<Self>) {
-        if self.active_shell.is_some() || !matches!(self.link(), Some(Link::Remote(_))) {
+        if self.active_shell.is_some() || self.history.pages.is_empty() {
             return;
         }
         let (live, prefix) = match self.history.detached.as_mut() {

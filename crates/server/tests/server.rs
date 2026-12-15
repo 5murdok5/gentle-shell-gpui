@@ -252,7 +252,7 @@ impl Scratch {
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
             .env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "1");
-        if self.0.join("no-tmp").is_file() {
+        if self.0.join("no-tmp").exists() {
             command.env("TMPDIR", self.0.join("no-tmp"));
         }
         let bot_launcher = self.0.join("bot-launcher");
@@ -2390,6 +2390,31 @@ fn paged_history_reports_unavailable_storage_on_attach() {
 }
 
 #[test]
+fn paged_history_recovers_after_failed_refresh() {
+    let scratch = Scratch::new("recover");
+    let tmp = scratch.0.join("no-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = json!([{"role":"toolResult","toolName":"read","toolCallId":"c",
+        "content":"x".repeat(1_100_000)}, {"role":"user","content":"end"}]);
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snap = history_attach(&client, &session);
+    std::fs::rename(&tmp, scratch.0.join("saved")).unwrap();
+    let refresh = || history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(refresh()["error"], "history storage unavailable");
+    let before = json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]});
+    let page = history_request(&client, &session, before);
+    let tool = &page["data"]["messages"][0];
+    assert_eq!(tool["role"], "toolResult");
+    assert_eq!(tool["toolCallId"], "c");
+    assert_eq!(tool["toolName"], "read");
+    std::fs::create_dir(&tmp).unwrap();
+    assert_eq!(refresh()["success"], true);
+}
+
+#[test]
 fn paged_history_round_trips_and_expires_across_attachments_and_refresh() {
     let (scratch, client, session, _) = oversized_fixture("paging");
     let path = scratch.project().join("project/pages");
@@ -2461,8 +2486,13 @@ fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
     assert_eq!(giant["role"], "assistant");
     assert!(serde_json::to_vec(&snap["messages"]).unwrap().len() <= 1024 * 1024);
     let images = giant["historyImages"].as_array().unwrap();
-    assert!(images.contains(&inline));
-    let detached = images.iter().find(|i| i["ref"].is_string()).unwrap();
+    assert_eq!(images.len(), 8);
+    for block in &images[..7] {
+        let command = json!({"type":"get_image","ref":block["ref"]});
+        let fetched = history_request(&client, &session, command);
+        assert_eq!(fetched["data"]["data"], inline["data"]);
+    }
+    let detached = &images[7];
     assert!(detached.get("data").is_none());
     let fetched = run_request(
         &client,

@@ -505,6 +505,17 @@ fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppConte
             [Item::User { text, .. }, Item::Notice { level: NoticeLevel::Warning, text: warning }]
             if text == "elegida" && warning == "Se omitieron mensajes porque la conversación era demasiado grande para cargarla completa. La conversación completa sigue guardada en el disco."));
     });
+    view.update_in(cx, |v, window, cx| {
+        let prior = v.transcript.items.len();
+        let rows = (0..52).map(|i| {
+            Incoming::Event(json!({"type":"message_start",
+                "message":{"role":"user","content":i.to_string()}}))
+        });
+        v.handle_batch(rows, window, cx);
+        v.bound_live_history(cx);
+        assert_eq!(v.transcript.items.len(), prior + 52);
+        assert!(v.history_status().is_none());
+    });
 }
 
 #[gpui::test]
@@ -841,6 +852,21 @@ fn paged_history_newest_giant_preserves_mixed_images(cx: &mut TestAppContext) {
         assert_eq!(&*images[0].data, "AAAA");
         assert_eq!(images[1].reference.as_deref(), Some("image-a"));
         assert!(tail.is_empty());
+    });
+    let mut tool = answer(&json!({"type":"attach"})).remove(0);
+    let message = &mut tool["messages"][0];
+    message["role"] = json!("toolResult");
+    message["toolName"] = json!("read");
+    message["toolCallId"] = json!("c");
+    played.session.deliver(&tool);
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            matches!(&v.transcript.items[..], [Item::Tool { call_id, name, output, .. }]
+            if call_id == "c" && name == "read" && output == "z")
+        );
     });
 }
 

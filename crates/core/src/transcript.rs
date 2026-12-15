@@ -550,8 +550,15 @@ impl Transcript {
             reset: true,
         });
         let mut results = std::collections::HashMap::new();
+        let mut paired = std::collections::HashSet::new();
         for message in messages {
             if message["role"] == "toolResult" {
+                if message["historyRef"].is_string() {
+                    results
+                        .entry(str_field(message, "toolCallId"))
+                        .or_insert(message);
+                    continue;
+                }
                 results.insert(str_field(message, "toolCallId"), message);
             }
         }
@@ -567,6 +574,9 @@ impl Transcript {
                         }
                         let id = str_field(block, "id");
                         let result = results.get(&id);
+                        if result.is_some_and(|r| r["historyRef"].is_string()) {
+                            paired.insert(id.clone());
+                        }
                         let failed = result.is_some_and(|r| r["isError"] == true);
                         self.items.push(Item::Tool {
                             name: str_field(block, "name"),
@@ -587,6 +597,25 @@ impl Transcript {
                             call_id: id,
                         });
                     }
+                }
+                Some("toolResult") if message["historyRef"].is_string() => {
+                    let id = str_field(message, "toolCallId");
+                    if paired.remove(&id) {
+                        continue;
+                    }
+                    self.items.push(Item::Tool {
+                        name: str_field(message, "toolName"),
+                        args: Value::Null,
+                        status: match message["isError"].as_bool() {
+                            Some(true) => ToolStatus::Failed,
+                            _ => ToolStatus::Done,
+                        },
+                        output: content_text(&message["content"]),
+                        images: content_images(&message["content"]),
+                        details: Value::Null,
+                        duration_ms: None,
+                        call_id: id,
+                    });
                 }
                 Some("custom") => self.push_custom(message),
                 Some("bashExecution") => self.items.push(Item::Shell {

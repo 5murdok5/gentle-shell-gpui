@@ -2386,7 +2386,12 @@ impl Server {
                 session,
                 id,
                 command,
-            } if wire::history_read(&command) => {
+            } if wire::history_read(&command)
+                || (command["type"] == "get_image"
+                    && command["ref"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("history:"))) =>
+            {
                 // Never wait on the attachment's file under the server lock,
                 // or wake an agent to answer a history read.
                 let paging = self
@@ -4152,7 +4157,7 @@ impl Forwarder {
                         questions,
                     );
                     if let Some(history) = &self.paging
-                        && !history.refresh(self.tag, &mut snapshot)
+                        && history.refresh(self.tag, &mut snapshot).is_err()
                     {
                         // Keep the bounded fallback usable, but distinguish a storage
                         // failure from a complete, unpaged conversation.
@@ -4246,9 +4251,9 @@ impl Forwarder {
                         self.keep_large_images(messages);
                     }
                     if let Some(paging) = &self.paging
-                        && !paging.refresh(serial, &mut record["data"])
+                        && let Err(error) = paging.refresh(serial, &mut record["data"])
                     {
-                        record = json!({"type":"response","command":"get_messages","success":false,"error":"history refresh unavailable or superseded"});
+                        record = json!({"type":"response","command":"get_messages","success":false,"error":error});
                         history = false;
                     }
                 }

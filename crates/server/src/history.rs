@@ -25,28 +25,28 @@ struct Current {
 impl History {
     /// A snapshot uses the attachment serial; later get_messages requests
     /// use increasing serials. A late reply cannot expire newer cursors.
-    pub fn refresh(&self, serial: u64, data: &mut Value) -> bool {
+    pub fn refresh(&self, serial: u64, data: &mut Value) -> Result<(), &'static str> {
         let mut current = self.0.lock().unwrap();
         if serial <= current.serial {
-            return false;
+            return Err("history refresh superseded");
         }
         current.serial = serial;
-        current.book = None;
+        let unavailable = "history storage unavailable";
         if let Some(messages) = data["messages"].as_array() {
             match Book::new(messages) {
                 Ok(Some(mut book)) => {
                     let Ok(mut newest) = book.page(0) else {
-                        return false;
+                        return Err(unavailable);
                     };
                     data["messages"] = newest["messages"].take();
                     data["historyPage"] = newest["historyPage"].take();
                     current.book = Some(book);
                 }
-                Ok(None) => {}
-                Err(_) => return false,
+                Ok(None) => current.book = None,
+                Err(_) => return Err(unavailable),
             }
         }
-        true
+        Ok(())
     }
 
     pub fn read(&self, command: &Value) -> Option<Value> {
@@ -59,6 +59,13 @@ impl History {
                     return None;
                 }
                 book.page(index.parse().ok()?).ok()
+            }
+            "get_image" => {
+                let &(position, len) = book.images.get(command["ref"].as_str()?)?;
+                book.file.seek(SeekFrom::Start(position)).ok()?;
+                let mut bytes = vec![0; len];
+                book.file.read_exact(&mut bytes).ok()?;
+                serde_json::from_slice(&bytes).ok()
             }
             "get_history_chunk" => book
                 .chunk(command["ref"].as_str()?, command["offset"].as_u64()?)
@@ -86,6 +93,7 @@ struct Book {
     total: usize,
     pages: Vec<Page>, // newest first, messages within a page oldest first
     fragments: HashMap<String, Fragment>,
+    images: HashMap<String, (u64, usize)>,
 }
 
 /// Preserve unknown blocks as JSON, but never render embedded image bytes as text.
@@ -107,26 +115,6 @@ fn readable_json(value: &Value) -> Result<String> {
     Ok(serde_json::to_string(&copy)?)
 }
 
-/// Reserve room for the fixed-size placeholder fields. Prefer detached
-/// references when all the images cannot fit, retaining source order.
-fn fragment_images(blocks: &[Value]) -> Vec<Value> {
-    let mut remaining = BYTES - 1024;
-    let mut images = Vec::new();
-    for referenced in [true, false] {
-        for (index, block) in blocks.iter().enumerate() {
-            if block["type"] != "image" || block["ref"].is_string() != referenced {
-                continue;
-            }
-            if let Some(size) = relay::compact_len(block, remaining) {
-                images.push((index, block));
-                remaining = (remaining - size).saturating_sub(1);
-            }
-        }
-    }
-    images.sort_unstable_by_key(|(index, _)| *index);
-    images.into_iter().map(|(_, image)| image.clone()).collect()
-}
-
 impl Book {
     fn new(messages: &[Value]) -> Result<Option<Self>> {
         let total = messages.len();
@@ -139,6 +127,7 @@ impl Book {
             total,
             pages: Vec::new(),
             fragments: HashMap::new(),
+            images: HashMap::new(),
         };
         let mut end = total;
         while end > 0 {
@@ -154,7 +143,9 @@ impl Book {
             let bytes = if start == end {
                 start -= 1;
                 let placeholder = book.fragment(&messages[start])?;
-                serde_json::to_vec(&[placeholder])?
+                let bytes = serde_json::to_vec(&[placeholder])?;
+                ensure!(bytes.len() <= BYTES, "history metadata too large");
+                bytes
             } else {
                 serde_json::to_vec(&messages[start..end])?
             };
@@ -173,7 +164,7 @@ impl Book {
     fn fragment(&mut self, message: &Value) -> Result<Value> {
         let reference = format!("{}:f{}", self.generation, self.fragments.len());
         let position = self.file.stream_position()?;
-        let content = &message["content"];
+        let content = message.get("content").unwrap_or(&message["output"]);
         let text = match content.as_str().filter(|s| !s.is_empty()) {
             Some(text) => std::borrow::Cow::Borrowed(text),
             None => {
@@ -212,15 +203,26 @@ impl Book {
         let last = offsets[offsets.len() - 2];
         self.fragments
             .insert(reference.clone(), Fragment { position, offsets });
-        let role = if message["role"] == "assistant" {
-            "assistant"
-        } else {
-            "user"
-        };
+        let role = message["role"].as_str().unwrap_or("user");
         let mut placeholder = json!({"role":role,"content":"…","historyRef":reference,
+            "toolCallId":message["toolCallId"],"toolName":message["toolName"],"isError":message["isError"],
+            "customType":message["customType"],"display":message["display"],
+            "command":message["command"],"exitCode":message["exitCode"],
             "historyBytes":text.len(),"historyLast":last});
         if let Some(blocks) = content.as_array() {
-            let images = fragment_images(blocks);
+            let mut images = Vec::new();
+            for block in blocks.iter().filter(|b| b["type"] == "image") {
+                if block["data"].is_string() {
+                    let key = format!("history:{}:{}", self.generation, self.images.len());
+                    let bytes = serde_json::to_vec(block)?;
+                    let location = (self.file.stream_position()?, bytes.len());
+                    self.images.insert(key.clone(), location);
+                    self.file.write_all(&bytes)?;
+                    images.push(json!({"type":"image","mimeType":block["mimeType"],"ref":key}));
+                } else {
+                    images.push(block.clone());
+                }
+            }
             if !images.is_empty() {
                 placeholder["historyImages"] = Value::Array(images);
             }
