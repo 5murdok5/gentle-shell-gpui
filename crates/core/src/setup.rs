@@ -50,7 +50,7 @@ pub fn failed_version(
     text: &dyn Fn(&'static str) -> String,
 ) -> String {
     // The error first: a long path must not push it out of a truncated line.
-    match stderr.and_then(|raw| raw.lines().map(str::trim).find(|line| !line.is_empty())) {
+    match stderr.and_then(meaningful_stderr_line) {
         Some(line) => format!(
             "{} ({})",
             crate::text::first_line(line, 300),
@@ -58,6 +58,30 @@ pub fn failed_version(
         ),
         None => format!("{} {}", path.display(), text("setup.shell.no_version")),
     }
+}
+
+/// The first meaningful line: normally the first non-empty one, but a Node
+/// crash starts with its `node:internal/…` location banner and puts the real
+/// error (`Error: …`, `<Name>Error: …`) after the `throw err;` snippet.
+fn meaningful_stderr_line(raw: &str) -> Option<&str> {
+    let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    if !first.starts_with("node:") {
+        return Some(first);
+    }
+    lines.find(|line| is_js_error_line(line)).or(Some(first))
+}
+
+/// A JavaScript error line such as `Error: …` or `TypeError: …`.
+fn is_js_error_line(line: &str) -> bool {
+    let Some((head, rest)) = line.split_once(':') else {
+        return false;
+    };
+    let named = head == "Error"
+        || head.strip_suffix("Error").is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+    named && (rest.is_empty() || rest.starts_with(' '))
 }
 
 /// The provider check from Gentle Shell's own model registry (the Desktop
@@ -181,6 +205,48 @@ mod tests {
         assert_eq!(
             failed_version(path, Some(&long), &english()),
             format!("{}… ({})", "é".repeat(300), path.display())
+        );
+    }
+
+    #[test]
+    fn node_crash_stderr_shows_its_error_line_not_the_location_banner() {
+        let path = Path::new(r"C:\Local\gentle-shell\bin\gentle-shell.cmd");
+        let lines = [
+            "node:internal/modules/cjs/loader:1503",
+            "  throw err;",
+            "  ^",
+            "",
+            "Error: Cannot find module 'C:\\Local\\gentle-shell\\node_modules\\gentle-pi\\bin\\gentle-shell.mjs'",
+            "Require stack:",
+            "- C:\\Local\\gentle-shell\\bin\\gentle-shell.cmd",
+            "    at Module._resolveFilename (node:internal/modules/cjs/loader:1503:15)",
+            "",
+            "Node.js v22.14.0",
+        ];
+        let expected = format!("{} ({})", lines[4], path.display());
+        for stderr in [lines.join("\n"), lines.join("\r\n")] {
+            assert_eq!(failed_version(path, Some(&stderr), &english()), expected);
+        }
+        let typed = "\nnode:internal/process/execution:78\nthrow err;\n\nTypeError: Cannot read properties of undefined\n";
+        assert_eq!(
+            failed_version(path, Some(typed), &english()),
+            format!(
+                "TypeError: Cannot read properties of undefined ({})",
+                path.display()
+            )
+        );
+        let long = format!(
+            "node:internal/modules/cjs/loader:1503\n\nError: {}",
+            "é".repeat(320)
+        );
+        assert_eq!(
+            failed_version(path, Some(&long), &english()),
+            format!("Error: {}… ({})", "é".repeat(293), path.display())
+        );
+        let other = "\r\nwarning: something happened\r\nError: not a Node crash banner\r\n";
+        assert_eq!(
+            failed_version(path, Some(other), &english()),
+            format!("warning: something happened ({})", path.display())
         );
     }
 
