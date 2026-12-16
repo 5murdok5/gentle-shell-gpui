@@ -1125,6 +1125,7 @@
   "session.voice.tooltip": "Dictado por voz",
   "session.voice.stop_tooltip": "Detener y transcribir",
   "session.voice.transcribing": "Transcribiendo…",
+  "session.voice.starting": "Iniciando el micrófono…",
   "session.voice.listening": "Escuchando…",
   "session.voice.installing": "Instalando el modelo de voz",
   "session.voice.install_title": "¿Instalar el modelo de voz?",

@@ -152,10 +152,17 @@ fn the_toggle_round_trip_inserts_the_transcript_without_sending(cx: &mut TestApp
 
     occupy(&view, cx);
     view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    assert!(drawn(cx, "voice-starting"));
+    assert!(!drawn(cx, "voice-recording-pulse"));
     let (id, method) = pump(&view, cx);
     assert_eq!(method, "voice_start");
+    view.update(cx, |view, cx| view.toggle_voice(cx));
     answer(&view, cx, &id, json!({"ok": true}));
+    assert!(drawn(cx, "voice-starting"));
     feed(&view, cx, &event(2, status(true, true, false)));
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-recording-pulse"));
 
     occupy(&view, cx);
     view.update(cx, |view, cx| view.toggle_voice(cx));
@@ -258,10 +265,17 @@ fn esc_while_recording_cancels_and_preserves_the_draft(cx: &mut TestAppContext) 
     view.update_in(cx, |view, window, cx| {
         view.abort(&super::super::Abort, window, cx);
     });
+    // Enter must neither overwrite a queued cancel nor arm a later
+    // transcript for submission while cancel is on the wire.
+    press_enter(&view, cx);
+    view.read_with(cx, |view, _| assert!(!view.voice_send_pending));
     let (id, method) = pump(&view, cx);
     assert_eq!(method, "voice_cancel");
+    press_enter(&view, cx);
+    view.read_with(cx, |view, _| assert!(!view.voice_send_pending));
     answer(&view, cx, &id, json!({"ok": true}));
-    view.read_with(cx, |view, _| {
+    view.update(cx, |view, _| {
+        assert!(view.desktop.voice_pump().sends.is_empty());
         assert_eq!(
             view.desktop.voice().machine().phase(),
             gentle_core::voice::VoicePhase::Idle

@@ -110,9 +110,8 @@ pub struct VoiceSnapshot {
     pub error: Option<VoiceError>,
 }
 
-/// The composer mic's state. `Starting` covers the async gap between an
-/// accepted `voice_start` and the microphone opening; the UI shows it as
-/// recording intent, and only a snapshot moves it on.
+/// The composer mic's state. `Starting` spans local start intent through
+/// microphone opening, including time waiting for the shared RPC slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoicePhase {
     #[default]
@@ -165,8 +164,8 @@ impl VoiceMachine {
         self.error
     }
 
-    /// `voice_start` answered `{ ok: true }`: the session starts in the
-    /// background. Only from idle; a second start is refused.
+    /// The composer accepted a start intent. Only from idle; a second
+    /// start is refused. The RPC acknowledgement must not replay it.
     pub fn start_accepted(&mut self) -> bool {
         if self.phase != VoicePhase::Idle {
             return false;
@@ -232,7 +231,7 @@ impl VoiceMachine {
             VoicePhase::Recording
         } else if snapshot.transcribing {
             VoicePhase::Transcribing
-        } else if snapshot.error.is_some() {
+        } else if snapshot.error.is_some() || transcript.is_some() {
             VoicePhase::Idle
         } else if self.phase == VoicePhase::Starting {
             VoicePhase::Starting
@@ -376,6 +375,16 @@ mod tests {
         assert_eq!(machine.take_transcript(), None);
         // A later snapshot never re-delivers it.
         machine.apply_status(idle(), None);
+        assert_eq!(machine.take_transcript(), None);
+    }
+
+    #[test]
+    fn a_final_without_an_open_snapshot_ends_starting() {
+        let mut machine = VoiceMachine::default();
+        assert!(machine.start_accepted());
+        machine.apply_status(idle(), Some(transcript("done")));
+        assert_eq!(machine.phase(), VoicePhase::Idle);
+        assert_eq!(machine.take_transcript(), Some(transcript("done")));
         assert_eq!(machine.take_transcript(), None);
     }
 

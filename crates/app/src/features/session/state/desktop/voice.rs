@@ -3,7 +3,7 @@
 //! When the backend's `capabilities` advertise `voice_status` and the
 //! `voice_update` event, this slice seeds the status once the probe lands
 //! and keeps the server's word as the truth: the pure recording/install
-//! machine (`gentle_core::voice`) moves on accepted responses and
+//! machine (`gentle_core::voice`) moves on start intent, accepted responses and
 //! `voice_update` payloads, including the recording-limit auto-stop and a
 //! reconnect mid-decode. The contract is async (spec L5): `voice_start` and
 //! `voice_stop` answer immediately, and the recording state, failures and
@@ -138,7 +138,7 @@ impl Voice {
         self.supported() && self.seeded && !self.unavailable
     }
 
-    /// The recording/install machine, as the server last moved it.
+    /// The recording/install machine, including local start intent.
     pub(in crate::features::session) fn machine(&self) -> &VoiceMachine {
         &self.machine
     }
@@ -148,9 +148,9 @@ impl Voice {
         self.confirming
     }
 
-    /// The mic toggle (button or key): start when idle, stop when the mic is
-    /// opening or open, the install confirmation on first use. `false` when
-    /// nothing can be asked (no domain, installing, transcribing).
+    /// Start when idle, stop only once the mic is open. Reserve Starting
+    /// before the shared slot is free so repeated toggles cannot enqueue
+    /// another start or cut off a mic that is still opening.
     pub(in crate::features::session) fn toggle(&mut self) -> bool {
         if !self.available() || self.machine.installing() {
             return false;
@@ -164,9 +164,15 @@ impl Voice {
             return true;
         }
         match self.machine.phase() {
-            VoicePhase::Idle => self.queued = Some(Action::Start),
-            VoicePhase::Starting | VoicePhase::Recording => self.queued = Some(Action::Stop),
-            VoicePhase::Transcribing => return false,
+            VoicePhase::Idle => {
+                if self.pending == Some(Action::Start) {
+                    return false;
+                }
+                self.machine.start_accepted();
+                self.queued = Some(Action::Start);
+            }
+            VoicePhase::Recording => return self.stop(),
+            VoicePhase::Starting | VoicePhase::Transcribing => return false,
         }
         true
     }
@@ -191,14 +197,22 @@ impl Voice {
         if !self.recording() {
             return false;
         }
+        if self.queued == Some(Action::Start) {
+            self.queued = None;
+            return self.machine.cancel_accepted();
+        }
         self.queued = Some(Action::Cancel);
         true
     }
 
-    /// A send while the mic is opening or open: cut the transcription so
-    /// its final text can be committed and sent.
+    /// Only an open mic can be cut. Once Esc owns the recording, neither
+    /// the toggle nor Enter may override it or arm a later auto-submit.
     pub(in crate::features::session) fn stop(&mut self) -> bool {
-        if !self.recording() {
+        if !self.available()
+            || self.machine.phase() != VoicePhase::Recording
+            || self.queued == Some(Action::Cancel)
+            || self.pending == Some(Action::Cancel)
+        {
             return false;
         }
         self.queued = Some(Action::Stop);
@@ -246,7 +260,7 @@ impl Voice {
                 }
             }
             Err(error) => {
-                self.pending = None;
+                self.fail_pending();
                 report(Report::Failure(error))
             }
         }
@@ -377,7 +391,6 @@ impl Voice {
 
     /// One `voice_install`/`voice_start`/`voice_stop`/`voice_cancel` answer.
     fn apply_action(&mut self, action: Action, response: DesktopResponse) -> Applied {
-        self.pending = None;
         let accepted = match action {
             Action::Install => response.voice_install().map(|_| ()),
             Action::Start => response.voice_start().map(|_| ()),
@@ -386,15 +399,20 @@ impl Voice {
         };
         match accepted {
             Ok(()) => {
+                self.pending = None;
                 match action {
                     Action::Install => self.machine.install_accepted(),
-                    Action::Start => self.machine.start_accepted(),
+                    // An event may already have opened or ended the session.
+                    Action::Start => return Applied::default(),
                     Action::Stop => self.machine.stop_accepted(),
                     Action::Cancel => self.machine.cancel_accepted(),
                 };
                 Applied::default()
             }
-            Err(error) => self.refusal(error),
+            Err(error) => {
+                self.fail_pending();
+                self.refusal(error)
+            }
         }
     }
 
@@ -441,6 +459,13 @@ impl Voice {
                 truncated: transcript.truncated,
             }),
         );
+        // A snapshot can overtake the queued request or its reply.
+        if self.machine.phase() != VoicePhase::Starting && self.queued == Some(Action::Start) {
+            self.queued = None;
+        }
+        if self.machine.phase() == VoicePhase::Idle && self.pending == Some(Action::Start) {
+            self.queued = None;
+        }
         // The live text only applies while recording; the machine ignores
         // it in any other phase and clears it on every exit.
         if let Some(text) = partial.clone() {
@@ -486,12 +511,28 @@ impl Voice {
         report(Report::Failure(error))
     }
 
+    /// Release only an unconfirmed start. Never undo a recording event
+    /// that reached us before the reply or timeout.
+    fn fail_pending(&mut self) {
+        if self.pending.take() != Some(Action::Start) {
+            return;
+        }
+        // Keep Esc for an open mic, not whatever a status read discovers.
+        if self.machine.phase() != VoicePhase::Recording && self.queued == Some(Action::Cancel) {
+            self.queued = None;
+        }
+        if self.machine.phase() == VoicePhase::Starting {
+            self.machine.cancel_accepted();
+        }
+    }
+
     /// Drop the request in flight. An action's outcome is unknown, so the
     /// status is read again; the generation moves, so a late timer is stale.
     fn rollback(&mut self, session: &mut DesktopSession) {
         session.abandon();
         self.generation += 1;
-        if self.pending.take().is_some() {
+        if self.pending.is_some() {
+            self.fail_pending();
             self.read_due = self.supported();
         }
     }
@@ -653,8 +694,15 @@ mod tests {
         assert!(voice.toggle());
         let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_start");
+        assert!(
+            !voice.toggle(),
+            "ignore a second click before the start reply"
+        );
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert!(voice.pump(&mut session).sends.is_empty());
         assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        assert!(!voice.toggle(), "the mic is still opening");
+        assert!(voice.pump(&mut session).sends.is_empty());
         let _ = voice.apply(
             &mut session,
             &event(1, VOICE_UPDATE, status(true, true, false)),
@@ -680,6 +728,85 @@ mod tests {
             &event(3, VOICE_UPDATE, status(true, false, false)),
         );
         assert!(applied.transcript.is_none());
+    }
+
+    #[test]
+    fn a_queued_start_can_be_dismissed_without_touching_the_mic() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        assert!(!voice.toggle());
+        assert!(!voice.stop(), "send must not overwrite a queued start");
+        assert!(voice.cancel());
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        assert!(voice.pump(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn escape_during_start_cancels_only_an_accepted_request() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(voice.cancel());
+        let _ = voice.apply(&mut session, &error(&id, "already_recording"));
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status", "do not cancel another recording");
+        let _ = voice.apply(&mut session, &ok(&id, status(true, false, false)));
+
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(voice.cancel());
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_cancel");
+    }
+
+    #[test]
+    fn start_timeout_preserves_escape_after_the_mic_opens() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let generation = voice.pump(&mut session).sends[0].generation;
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.cancel());
+        let _ = voice.expire(&mut session, generation);
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_cancel");
+    }
+
+    #[test]
+    fn an_uncertain_start_reconciles_without_cancelling_another_recording() {
+        for timeout in [true, false] {
+            let (mut voice, mut session) = seeded();
+            assert!(voice.toggle());
+            let generation = voice.pump(&mut session).sends[0].generation;
+            assert!(voice.cancel());
+            let applied = if timeout {
+                voice.expire(&mut session, generation)
+            } else {
+                voice.outer(&mut session, generation, false)
+            };
+            assert!(applied.report.is_some());
+            let (id, method) = sent(&voice.pump(&mut session));
+            assert_eq!(method, "voice_status");
+            let _ = voice.apply(&mut session, &ok(&id, status(true, true, false)));
+            assert!(voice.pump(&mut session).sends.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_early_failure_is_not_reopened_by_the_start_reply() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(!voice.stop());
+        let mut failed = status(true, false, false);
+        failed["error"] = json!("capture_failed");
+        let applied = voice.apply(&mut session, &event(1, VOICE_UPDATE, failed));
+        assert_eq!(applied.error, Some(VoiceError::CaptureFailed));
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        assert!(voice.pump(&mut session).sends.is_empty());
+        assert!(voice.toggle(), "a new start is possible");
     }
 
     #[test]
@@ -806,14 +933,20 @@ mod tests {
         assert!(voice.toggle());
         let applied = voice.pump(&mut session);
         let generation = applied.sends[0].generation;
+        let (start, _) = sent(&applied);
         assert!(voice.expire(&mut session, generation + 1).report.is_none());
         assert_eq!(
             voice.expire(&mut session, generation).report,
             Some(Report::Timeout)
         );
         assert!(session.pending().is_none());
-        let (_, method) = sent(&voice.pump(&mut session));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_status", "the unknown outcome is read");
+        let _ = voice.apply(&mut session, &ok(&start, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        let _ = voice.apply(&mut session, &ok(&id, status(true, true, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
     }
 
     #[test]
@@ -881,7 +1014,13 @@ mod tests {
         assert!(voice.toggle());
         let (id, _) = sent(&voice.pump(&mut session));
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
-        assert!(voice.stop(), "the mic is opening: a send cuts it");
+        assert!(!voice.stop(), "a start reply does not mean the mic is open");
+        assert!(voice.pump(&mut session).sends.is_empty());
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.stop(), "a send cuts the open mic");
         let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_stop");
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
@@ -961,8 +1100,10 @@ mod tests {
         assert_eq!(voice.machine().partial(), Some("hola"));
         // Esc's cancel discards the audio and the live text with it.
         assert!(voice.cancel());
+        assert!(!voice.toggle(), "do not overwrite the queued cancel");
         let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_cancel");
+        assert!(!voice.toggle(), "do not stop behind a pending cancel");
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
         assert_eq!(voice.machine().partial(), None);
     }
