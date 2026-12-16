@@ -40,7 +40,53 @@ pub use background::input as background;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> core_foundation::base::CFTypeRef;
+    fn AXUIElementCopyAttributeValue(
+        element: core_foundation::base::CFTypeRef,
+        attribute: core_foundation::string::CFStringRef,
+        value: *mut core_foundation::base::CFTypeRef,
+    ) -> i32;
+    fn AXUIElementSetMessagingTimeout(
+        element: core_foundation::base::CFTypeRef,
+        seconds: f32,
+    ) -> i32;
 }
+
+/// Whether the app itself says it is the front app (its `AXFrontmost`,
+/// answered by its own main thread once it has handled the activation).
+/// `isActive` can read true earlier, and macOS drops a click on a window
+/// of an app that isn't in front: the app never sees it, not even as a
+/// click that brings it forward (measured with Calculator); keys sent then
+/// went to the app before it. An app with no such attribute counts as in
+/// front; one too busy to answer, as not yet.
+fn frontmost(pid: u32) -> bool {
+    // SAFETY: an owned AX element for the process, released on drop.
+    let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid as i32)) };
+    let mut value = std::ptr::null();
+    // SAFETY: a live AX element and CF string; a busy app answers within
+    // the timeout or not at all, and the value comes retained.
+    let error = unsafe {
+        AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.25);
+        AXUIElementCopyAttributeValue(
+            app.as_CFTypeRef(),
+            CFString::new("AXFrontmost").as_concrete_TypeRef(),
+            &mut value,
+        )
+    };
+    // kAXErrorAttributeUnsupported, kAXErrorNotImplemented, kAXErrorNoValue.
+    if matches!(error, -25205 | -25208 | -25212) {
+        return true;
+    }
+    if error != 0 || value.is_null() {
+        return false;
+    }
+    // SAFETY: on success the value is an owned CF object.
+    let value = unsafe { CFType::wrap_under_create_rule(value) };
+    value.downcast::<CFBoolean>().is_some_and(bool::from)
+}
+
+const LOST_FRONT: &str = "the launched app stopped being the front app before the click (another app came forward); nothing was clicked. Retry";
+const LOST_DURING: &str = "the launched app stopped being the front app during the click (another app came forward); it may not have got the click. Look before retrying";
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -273,12 +319,16 @@ pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     // until no other app's window covers the point (typing and keys go to
     // the active app wherever its window is). Windows of apps that aren't
     // regular (a window manager's focus border, an overlay) take no clicks
-    // and stay over it, so they don't count.
+    // and stay over it, so they don't count. Every op also waits for the
+    // app itself to say it's in front (`frontmost`).
     let regular = |pid: u32| {
         NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)
             .is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
     };
     let in_front = || {
+        if !frontmost(w.pid) {
+            return None;
+        }
         let Some(point) = point else {
             return Some(w.clone());
         };
@@ -389,6 +439,13 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(n));
         post(Ok(event))
     };
+    // Another app can take the front after `focus` (a window manager, a
+    // person, an app that just opened a window): the click would vanish
+    // while this answered `done`. Checked right before the press and after
+    // the release.
+    if !frontmost(w.pid) {
+        return Err(LOST_FRONT.into());
+    }
     for n in 1..=count.max(1) {
         if n > 1 {
             std::thread::sleep(HOLD);
@@ -396,6 +453,9 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
         press(down, n)?;
         std::thread::sleep(HOLD);
         press(up, n)?;
+    }
+    if !frontmost(w.pid) {
+        return Err(LOST_DURING.into());
     }
     Ok(())
 }

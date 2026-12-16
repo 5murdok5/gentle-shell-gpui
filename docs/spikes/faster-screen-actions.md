@@ -75,3 +75,12 @@ Reported from a live run on `main`: with TextEdit in front, `click` on Calculato
 | With the fix, as shipped | 0 of 8 |
 
 When the app is already in front the check costs one window-list read (1–5 ms).
+
+### Clicks still lost after that fix, and why
+
+A later live run on the same machine still lost clicks: with TextEdit in front, which doesn't cover Calculator, a whole round (AC 7 + 1 =) came back `done` with the display at 0, and in another round the 7. Traces in a quiet session (isActive, the app's own `AXFrontmost`, its focused window, every window over the click point at any layer, right before the press and after) showed nothing over the point and the app in front, and 64 rounds there lost one click. What the traces did show:
+
+- macOS drops a synthetic click on a window of an app that isn't in front: with TextEdit in front and no activation, 6 of 6 clicks on Calculator changed nothing and didn't even bring it forward.
+- So any app that comes forward between the check and the press (a window manager focusing a window that just opened, a person clicking or typing, the app launched last finishing its launch) makes the click vanish while the command answers `done`. Reproduced by bringing TextEdit forward 300 ms into a click (the press delayed to 800 ms): 3 of 3 answered `done`, and Calculator showed 0 and wasn't in front.
+
+**Fix.** The app's own `AXFrontmost` (answered by its main thread once it has handled the activation; `isActive` can read true earlier) is now part of the wait for every op, and a click checks it again right before the press and after the release, answering `failed` instead of `done` when the app lost the front. The same scenario: 3 of 3 `failed` ("stopped being the front app before the click; nothing was clicked"). The live repro (TextEdit or a Tk window in front, AC 7 + 1 = as separate calls, fresh launches each run): 4 runs of 3 rounds of each, 24 of 24 rounds at 8, every click `done`; typing into TextEdit right after another app was in front saved in every run but one before the `AXFrontmost` wait covered typing, and in every run after.
