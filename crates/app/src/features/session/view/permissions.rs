@@ -159,7 +159,12 @@ impl SessionView {
                             ))
                             .test_support()
                     });
+                // The list holds the keys' focus: a node with a role, so the
+                // highlighted row can claim it (`aria_active_descendant`).
                 let content = v_flex()
+                    .id("mode-list")
+                    .role(Role::ListBox)
+                    .aria_label(permissions.clone())
                     .w_full()
                     .p(rems(6. / 16.))
                     .font_family(cx.theme().font_family.clone())
@@ -204,7 +209,7 @@ impl SessionView {
                     .w_full()
                     .child(ui::popover_in(
                         ElementId::Name("mode-popover-in".into()),
-                        content,
+                        div().w_full().child(content),
                     ))
                     .into_any_element()
             })

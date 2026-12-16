@@ -3018,7 +3018,11 @@ impl Render for SessionView {
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil(cx)));
 
+        // A node, so a dialog's highlighted option, under the focused
+        // session, can claim it (`aria_active_descendant`).
         h_flex()
+            .id("session-view")
+            .role(Role::Group)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::abort))

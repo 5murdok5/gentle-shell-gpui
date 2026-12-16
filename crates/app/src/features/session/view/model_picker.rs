@@ -281,8 +281,6 @@ impl SessionView {
                             .role(Role::ListBoxOption)
                             .aria_label(model.name.clone())
                             .aria_selected(is_current)
-                            // The keyboard's row, apart from the model in use.
-                            .when(i == cursor, |this| this.aria_active_descendant())
                             .relative()
                             .w_full()
                             .gap_2()

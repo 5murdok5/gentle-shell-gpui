@@ -554,7 +554,9 @@ impl PanelView {
                 let multiple = field.kind == FieldType::Multiselect;
                 h_flex()
                     .id(SharedString::from(format!("genui-choices-{}", field.id)))
-                    .role(Role::ListBox)
+                    // GPUI can't mark a list box multi-select: several picks
+                    // are a group of checkboxes, one pick a list box.
+                    .role(if multiple { Role::Group } else { Role::ListBox })
                     .aria_label(field.label.clone())
                     .flex_wrap()
                     .gap_1p5()
@@ -571,9 +573,14 @@ impl PanelView {
                         h_flex()
                             .id((SharedString::from(format!("genui-pill-{}", field.id)), i))
                             .debug_selector(move || selector)
-                            .role(Role::ListBoxOption)
                             .aria_label(option.label.clone())
-                            .aria_selected(on)
+                            .map(|d| {
+                                if multiple {
+                                    d.role(Role::CheckBox).aria_toggled(on.into())
+                                } else {
+                                    d.role(Role::ListBoxOption).aria_selected(on)
+                                }
+                            })
                             .gap_1()
                             .px_2p5()
                             .min_h(rems(26. / 16.))
