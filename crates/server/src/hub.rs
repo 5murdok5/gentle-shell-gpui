@@ -1262,6 +1262,9 @@ fn host_name() -> String {
         || {
             // No console window of its own on Windows, like the tailscale CLI.
             let mut command = pi_rpc::command("hostname");
+            // Keep the server's inherited working directory, not the GUI's neutral one.
+            #[cfg(windows)]
+            command.current_dir(std::env::current_dir().ok()?);
             command.stdin(std::process::Stdio::null());
             pi_rpc::output_within(&mut command, Duration::from_secs(5))
                 .filter(|(ok, _)| *ok)

@@ -102,6 +102,12 @@ pub fn server_os(hello: &Value) -> Option<&str> {
     hello["os"].as_str()
 }
 
+/// Whether this local Windows connection offers keyed first-host recovery.
+/// Missing, false, or malformed flags never authorize a keyed promotion.
+pub fn supports_first_host_recovery(hello: &Value) -> bool {
+    hello["firstHostRecovery"] == true
+}
+
 /// Whether the server whose `hello` this is is the host: it keeps the
 /// machine list (`make_host`).
 pub fn is_host(hello: &Value) -> bool {
@@ -121,6 +127,20 @@ pub fn greet(connection: &Connection, deadline: Duration) -> Result<Option<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_host_recovery_requires_explicit_true() {
+        let mut message = hello();
+        assert!(!supports_first_host_recovery(&message));
+        for (flag, expected) in [
+            (json!(false), false),
+            (json!("true"), false),
+            (json!(true), true),
+        ] {
+            message["firstHostRecovery"] = flag;
+            assert_eq!(supports_first_host_recovery(&message), expected);
+        }
+    }
 
     #[test]
     fn terminal_sessions_require_an_explicit_true_in_v1_hello() {

@@ -4,7 +4,7 @@ How Gentle Shell Desktop runs agents in a `gentle-shell-server` that outlives th
 
 ## Quick start: your phone in five minutes
 
-Your phone talks to one machine, the **host**, which reaches every other machine for you. Pick an always-on one (a Linux mini PC, a home server, a Mac that stays awake); this computer works too, unless it runs Windows, which can't be the host ([why](#windows-a-machine-to-reach-not-one-to-rely-on-while-youre-away)).
+Your phone talks to one machine, the **host**, which reaches every other machine for you. Pick an always-on one (a Linux mini PC, a home server, a Mac that stays awake); this computer works too. On Windows, it can be the first host only when no other host or server is configured and you stay signed in with the PC awake ([why](#windows-a-machine-to-reach-not-one-to-rely-on-while-youre-away)).
 
 1. **Tailscale everywhere.** Install [Tailscale](https://tailscale.com/download) on the host, on each machine with agents and on the phone, all signed in to your account. In the admin console, turn on MagicDNS and HTTPS certificates.
 2. **The server on the host** (Gentle Shell installed and signed in there):
@@ -13,8 +13,11 @@ Your phone talks to one machine, the **host**, which reaches every other machine
    gentle-shell-server install --tailnet --web   # starts with the machine, reachable on the tailnet, phone access on
    ```
    On Linux, keep it running while you're logged out: `sudo loginctl enable-linger $USER`.
+   On Windows, skip this step: Gentle Shell Desktop runs the server on that PC (see step 4).
 3. **Every other machine reachable**: in Gentle Shell Desktop, Configuration → Remote access → **Reachable from the tailnet**, or `gentle-shell-server install --tailnet` on a machine without the app.
-4. **Make it the host**: Configuration → Remote access → Machines → **Add a machine** (`tailscale://<host>`), then **Make host** on its row, and switch **Phone access** on.
+4. **Make it the host**:
+   - **macOS or Linux host**: Configuration → Remote access → Machines → **Add a machine** (`tailscale://<host>`), then **Make host** on its row, and switch **Phone access** on.
+   - **Windows host**: Gentle Shell Desktop on that PC runs its server. In Configuration → Remote access → Machines, select **Make host** on **This machine** before adding any server. If you already added your own tailnet address, remove that entry first (the trash button on its row): an added server blocks first-host promotion on Windows. Then switch **Phone access** on under Tailnet. Keep the PC awake and stay signed in to Windows.
 5. **Put it on HTTPS**: run, on the host, the command the page shows, `tailscale serve --bg http://127.0.0.1:47472/<secret>`; on a host without the app, `gentle-shell-server phone-url` prints it. If Tailscale answers *Access denied*, run `sudo tailscale set --operator=$USER` once and try again.
 6. **On the phone**: once step 5's `tailscale serve` runs, open `https://<host>.<tailnet>.ts.net/`, add it to the home screen, and in the **Settings** tab → Notifications switch **Notify this phone** on and **Send a test**. Not the Tailnet card's `tailscale://<host>.<tailnet>.ts.net:47471`: that address is for Gentle Shell on your other devices, and a browser can't open it.
 
@@ -57,10 +60,14 @@ https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/main/docs/remote
    `gentle-shell-server stdio` on the host with the relay's `make_host` and
    `web` messages (docs/integrations.md, "Remote access"). Phone access must
    say it serves.
+   On a Windows host, click Make host on This machine before adding any server
+   (remove an already-added own tailnet address entry first), and keep it awake
+   and signed in.
 5. On the host run `tailscale serve --bg http://127.0.0.1:47472/<prefix>`, the
    prefix read from the server's state folder (`web-prefix`; on Linux
    ~/.local/state/gentle-shell-server, on macOS ~/Library/Application
-   Support/gentle-shell-server). Never print the prefix. If it says
+   Support/gentle-shell-server, on Windows
+   %LOCALAPPDATA%\gentle-shell-server). Never print the prefix. If it says
    "Access denied", ask me to run `sudo tailscale set --operator=$USER`.
 6. Check from this computer that https://<host>.<tailnet>.ts.net/ answers 200,
    then tell me to open it on my phone, add it to the home screen and turn on
@@ -213,7 +220,7 @@ Like `rex server tailscale pair`, the server's machine shows its tailnet address
 
 ## Make host
 
-One machine keeps the machine list every computer of the owner shares: the host. Any machine in Remote access → Machines whose server is reached as its owner (this machine, or one added by its SSH or tailnet address) offers **Make host**; a machine paired from a link doesn't (this computer is one of its paired devices there, which may not), nor does one whose server runs on Windows, which runs only while someone is signed in (its row says so).
+One machine keeps the machine list every computer of the owner shares: the host. Any machine in Remote access → Machines whose server is reached as its owner (this machine, or one added by its SSH or tailnet address) offers **Make host**; a machine paired from a link doesn't (this computer is one of its paired devices there, which may not). A remote Windows machine cannot be promoted. This Windows PC can become the first host only if no other host or server is configured: make it the host before adding any server, and remove an already-added own tailnet address entry first.
 
 ```mermaid
 sequenceDiagram
@@ -243,7 +250,9 @@ flowchart LR
 ```
 
 - **What runs where.** On the host, while Phone access is on (off, it connects to nothing, so a server stopped on purpose stays stopped), `gentle-shell-server` keeps one connection to each machine of its list (`hub.rs`): its own sessions through its local endpoint, the others the way the app reaches them (`ssh://`, `tailscale://`), each tried again with a growing wait up to a minute; a paired machine is skipped. A machine out of reach keeps the sessions it last listed and when it was last seen, none of them shown as working. The host lists itself by its Tailscale machine name (the first label of `tailscale status`'s `Self.DNSName`), or, without Tailscale or MagicDNS, by `hostname` without its domain; read once, when the phone first asks. The phone's client lives in `crates/server/web/` (`index.html`, `app.js`, `app.css`, `manifest.webmanifest`, `sw.js`, `icon.svg`), embedded into the binary at build time and served with its API on `127.0.0.1` (and `::1`), port 47472 by default (`web.rs`). Viewing a session attaches to it as one more client, on a connection of its own; leaving detaches. It never starts a second agent.
-- **Turning it on.** On the host, Configuration → Remote access → Tailnet → **Phone access**, or `gentle-shell-server run --web[=PORT]` (also `start` and `install`). The switch is kept in `<server state>/web.json`, so a restart keeps it; it serves only while the machine is the host. On another machine the page shows no switch but says why: only the host serves the phone, and a Windows machine can't be the host. Once it serves, the page shows `http://127.0.0.1:<port>/<prefix>/` (`/<prefix>` alone redirects there) and the command to run once on that machine, `tailscale serve --bg http://127.0.0.1:<port>/<prefix>`, with Copy command. That command maps the phone's `https://<machine>.<tailnet>.ts.net/` to the page under its secret path (see below); without it, the page isn't on the tailnet, and a request that doesn't carry the path gets 404. Then the phone opens `https://<machine>.<tailnet>.ts.net/`.
+- **Turning it on.** On the host, Configuration → Remote access → Tailnet → **Phone access**, or `gentle-shell-server run --web[=PORT]` (also `start` and `install`). The switch is kept in `<server state>/web.json`, so a restart keeps it; it serves only while the machine is the host. On another machine the page shows no switch but says why: only the host serves the phone, and Windows can serve only as the first host on this PC with no other server configured. A ready status means the local listener is ready, not that a phone can reach it. The page shows the command to run on that machine, `tailscale serve --bg http://127.0.0.1:<port>/<prefix>`, with **Copy command**. Keep the command and its secret path private. It maps the phone's `https://<machine>.<tailnet>.ts.net/` to the local listener; without Serve the page isn't on the tailnet, and a request without the path gets 404.
+- **Finding the phone link.** After setting up Serve, select **Check Serve and show QR code**. Desktop reads Tailscale's local status and Serve configuration; it never configures Serve. It selects the current node's `Self.DNSName`, even when old node entries remain, and verifies a private HTTPS root proxy to the current listener. On success it shows the URL as a QR and under **Copy link**, without the internal prefix. This is the last local configuration check, not proof of reachability or phone authorization: test from the phone. Check again if Serve changes; Desktop hides the previous QR and link while checking.
+- **When the check fails.** The page distinguishes a missing route for the current node, Tailscale not connected, a failed status check, and an ambiguous or unsafe configuration. Review the applicable Tailscale connection or Serve configuration, then manually select **Check Serve and show QR code** again. **Copy command** remains available for manual setup; the check makes no changes.
 - **On a host without the app.** `gentle-shell-server phone-url` prints the same, or fails saying why (no server runs here, phone access is off, or phone access is not serving: the reason). It never starts a server.
   ```text
   Run this once on this machine:
@@ -509,14 +518,14 @@ Disconnecting leaves the shell running on the relay, so a client can reattach an
 
 ### Windows: a machine to reach, not one to rely on while you're away
 
-A Windows machine works as one more machine: the app, a phone or another server reach it and drive its sessions. Keep it to that role for now, because:
+A Windows machine works as one more machine: the app, a phone or another server reach it and drive its sessions. It can also be the first host on this PC when no other host or server is configured. Keep these limits in mind:
 
 - **Its server runs only while you're signed in to Windows.** `install` registers it under the account's Run key (no admin), so it starts at sign-in and stops at sign-out; its sessions come back restored at the next sign-in, but nothing reaches them in between. A Mac (launchd) or Linux (systemd user unit with linger) keeps running without anyone signed in. Running as a Windows service would need admin and isn't built.
 - **Reaching it over SSH needs setup there.** Windows' OpenSSH Server is installed with admin, and its default shell should be PowerShell: with `cmd.exe`, remote commands fail. Over Tailscale (`install --tailnet`) it needs nothing more.
 - **`rpc` stops without a clean detach.** Ctrl+C ends the process at once; the server lets go of the session when the connection drops and the agent runs on, but the exit code isn't 0.
-- **Not tried on a real Windows machine yet:** only CI builds and tests it there.
+- **Phone access was tested on a real Windows PC and phone:** the PC was the only configured server, and the phone could open and continue a GPUI session over the tailnet. This did not test native pairing from another computer.
 
-For a machine that has to be there while you're out (a host the phone reaches, for example), use a Mac that doesn't sleep or a Linux box or VPS. That is why a Windows machine doesn't offer **Make host**.
+For a machine that has to be there while you're out (a host the phone reaches, for example), use a Mac that doesn't sleep or a Linux box or VPS. Windows promotion does not replace an existing host or coordinate promotion across multiple servers.
 
 After updating the server to a version with new messages, restart it there: `gentle-shell-server install` restarts the service. It brings its sessions back with their conversations; what was running in them at that moment is interrupted.
 

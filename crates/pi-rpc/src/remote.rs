@@ -46,6 +46,7 @@ mod identity;
 pub mod images;
 pub mod local;
 mod pairing;
+pub mod phone_serve;
 pub mod plain;
 pub mod relay;
 mod session;

@@ -25,6 +25,9 @@ serde_json.workspace = true
 subtle = "2.6"
 which = "8"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Windows: the neutral folder children start in (the user's profile, read
 # from the shell rather than an environment variable a child may override),
 # and the Job Object that ends children with the app.
@@ -34,6 +37,7 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_JobObjects",
+    "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
