@@ -1543,7 +1543,8 @@ impl SessionView {
             cx,
             move |this, result, cx| {
                 let Some(data) = this.report(result) else {
-                    if this.activity.queue.is_empty() {
+                    // Not after the turn ended: those rows would be stale.
+                    if this.activity.queue.is_empty() && this.transcript.running {
                         this.activity.queue = shown;
                         cx.notify();
                     }
@@ -1573,23 +1574,28 @@ impl SessionView {
     }
 
     /// Queue `message` again behind the running turn: steering as the
-    /// composer steers (`prompt` with `streamingBehavior: "steer"`), a
-    /// follow-up with `follow_up`.
+    /// steering with `steer`, a follow-up with `follow_up`. Neither starts a
+    /// turn; one refused (the turn ended meanwhile) waits in the composer
+    /// instead of being lost.
     fn requeue(
         &mut self,
         message: gentle_core::message_queue::QueuedMessage,
         cx: &mut Context<Self>,
     ) {
         use gentle_core::message_queue::QueueKind;
-        match message.kind {
-            QueueKind::Steering => self.send_prompt_as(message.text, Vec::new(), true, cx),
-            QueueKind::FollowUp => {
-                let command = json!({"type": "follow_up", "message": message.text});
-                self.request(command, cx, |this, result, _| {
-                    this.report(result);
+        let kind = match message.kind {
+            QueueKind::Steering => "steer",
+            QueueKind::FollowUp => "follow_up",
+        };
+        let text = message.text;
+        let command = json!({"type": kind, "message": text});
+        self.request(command, cx, move |this, result, cx| {
+            if this.report(result).is_none() {
+                this.in_window(cx, move |this, window, cx| {
+                    this.put_ahead_of_draft(&text, window, cx);
                 });
             }
-        }
+        });
     }
 
     /// RPC `new_session`: a fresh conversation on the same backend. A fresh

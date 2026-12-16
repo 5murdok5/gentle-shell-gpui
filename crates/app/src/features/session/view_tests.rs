@@ -4780,9 +4780,8 @@ fn clicking_a_queued_message_edits_it_and_requeues_the_others(cx: &mut TestAppCo
         .collect();
     assert_eq!(sent.len(), 3, "{sent:?}");
     assert_eq!(sent[0]["type"], "clear_queue");
-    assert_eq!(sent[1]["type"], "prompt");
+    assert_eq!(sent[1]["type"], "steer");
     assert_eq!(sent[1]["message"], "first");
-    assert_eq!(sent[1]["streamingBehavior"], "steer");
     assert_eq!(sent[2]["type"], "follow_up");
     assert_eq!(sent[2]["message"], "later");
     assert_eq!(composer_text(&view, cx), "second\n\ndraft");
