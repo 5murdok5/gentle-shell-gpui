@@ -47,6 +47,8 @@ pub enum Op {
     },
     /// Click at `x`, `y` in the window (its screenshot's pixels).
     /// `foreground` (on every input op) skips the background path.
+    /// `screenshot` (on every input op) answers the window's picture after
+    /// the input too, saving the agent a second call.
     Click {
         window: u64,
         x: f64,
@@ -57,13 +59,20 @@ pub enum Op {
         count: u8,
         #[serde(default)]
         foreground: bool,
+        #[serde(default)]
+        screenshot: bool,
     },
-    /// Type `text` into the window's focused field.
+    /// Type `text` into the window's focused field. `per_key` sends one key
+    /// event per character, for apps that read keys rather than text.
     Type {
         window: u64,
         text: String,
         #[serde(default)]
+        per_key: bool,
+        #[serde(default)]
         foreground: bool,
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Press keys: `enter`, `cmd+s`, `ctrl+shift+tab`; several, spaced.
     Key {
@@ -71,6 +80,8 @@ pub enum Op {
         keys: String,
         #[serde(default)]
         foreground: bool,
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
     Scroll {
@@ -82,6 +93,8 @@ pub enum Op {
         dy: f64,
         #[serde(default)]
         foreground: bool,
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Stop an app `launch` started.
     Quit { pid: u32 },
@@ -112,6 +125,18 @@ impl Op {
         }
     }
 
+    /// The window-relative point an input op lands on in a `width`×`height`
+    /// window (a scroll without one, its middle), so input waits until no
+    /// other app's window covers it. Typing and keys go to the focused
+    /// window wherever it is: `None`.
+    pub fn point(&self, width: f64, height: f64) -> Option<(f64, f64)> {
+        match *self {
+            Op::Click { x, y, .. } => Some((x, y)),
+            Op::Scroll { x, y, .. } => Some((x.unwrap_or(width / 2.), y.unwrap_or(height / 2.))),
+            _ => None,
+        }
+    }
+
     /// Whether an input op asked for the foreground path only
     /// (`--foreground`, `"foreground": true`).
     pub fn foreground_only(&self) -> bool {
@@ -123,6 +148,47 @@ impl Op {
             _ => false,
         }
     }
+
+    /// Whether an input op asks for the window's picture after it.
+    pub fn wants_screenshot(&self) -> bool {
+        match self {
+            Op::Click { screenshot, .. }
+            | Op::Type { screenshot, .. }
+            | Op::Key { screenshot, .. }
+            | Op::Scroll { screenshot, .. } => *screenshot,
+            _ => false,
+        }
+    }
+}
+
+/// `text` in pieces of at most `max_units` UTF-16 code units (what one key
+/// event carries), never splitting a character; a character longer than
+/// `max_units` is a piece of its own.
+pub fn text_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let (mut start, mut units) = (0, 0);
+    for (at, c) in text.char_indices() {
+        if units > 0 && units + c.len_utf16() > max_units {
+            chunks.push(&text[start..at]);
+            (start, units) = (at, 0);
+        }
+        units += c.len_utf16();
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
+/// The size a capture of `captured` pixels is scaled to so its pixels are
+/// the window's coordinates (`window`, rounded, at least 1), or `None` when
+/// it already is.
+pub fn picture_size(captured: (u32, u32), window: (f64, f64)) -> Option<(u32, u32)> {
+    let size = (
+        window.0.round().max(1.) as u32,
+        window.1.round().max(1.) as u32,
+    );
+    (size != captured).then_some(size)
 }
 
 /// One window, as `windows` lists it. Coordinates are the OS's for input
@@ -167,6 +233,23 @@ pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>
         current = parent(p).filter(|parent| *parent != p);
     }
     false
+}
+
+/// Window `id` from `windows` (frontmost first) once input at `point`
+/// (window-relative) would reach it: no window of another process listed
+/// before it covers that point. An app the OS already calls active still
+/// has its windows reordered a few frames later, and a click sent before
+/// that lands on the window that was over it.
+pub fn in_front(windows: &[Window], id: u64, point: (f64, f64)) -> Option<&Window> {
+    let at = windows.iter().position(|w| w.id == id)?;
+    let target = &windows[at];
+    let (x, y) = (target.x + point.0, target.y + point.1);
+    let covers =
+        |w: &Window| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y);
+    windows[..at]
+        .iter()
+        .all(|w| w.pid == target.pid || !covers(w))
+        .then_some(target)
 }
 
 /// The window `windows` names by app (case-insensitive substring of the
@@ -430,10 +513,10 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen launch [--app NAME] [--wait S] [--cwd DIR] -- <command…>
   gentle-screen windows [--app NAME] [--pid N]
   gentle-screen screenshot [--window ID | --app NAME | --pid N]   (the whole screen without one)
-  gentle-screen click <window> <x> <y> [--right] [--double] [--foreground]
-  gentle-screen type <window> <text> [--foreground]
-  gentle-screen key <window> <keys> [--foreground]   enter, cmd+s, ctrl+shift+tab (several, spaced)
-  gentle-screen scroll <window> <dy> [--at X,Y] [--foreground]
+  gentle-screen click <window> <x> <y> [--right] [--double] [--foreground] [--screenshot]
+  gentle-screen type <window> <text> [--per-key] [--foreground] [--screenshot]
+  gentle-screen key <window> <keys> [--foreground] [--screenshot]   enter, cmd+s, ctrl+shift+tab (several, spaced)
+  gentle-screen scroll <window> <dy> [--at X,Y] [--foreground] [--screenshot]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
 
@@ -441,8 +524,10 @@ x and y are pixels of that window's screenshot. Input only reaches apps
 `launch` started. On macOS input reaches the app in the background when it
 can (your pointer and front app stay), else brings it to the front and
 moves the pointer; each answer says which: \"mode\": \"background\" or
-\"foreground\". --foreground always brings it to the front. Answers
-{\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+\"foreground\". --foreground always brings it to the front. --screenshot
+answers the window's picture after the input as well; --per-key types one
+key event per character. Pictures are JPEG files in the temporary folder.
+Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -532,6 +617,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             },
             count: if has("--double") { 2 } else { 1 },
             foreground: has("--foreground"),
+            screenshot: has("--screenshot"),
         }),
         "type" => Ok(Op::Type {
             window: window()?,
@@ -541,6 +627,8 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 .ok_or_else(usage)?
                 .join(" "),
             foreground: has("--foreground"),
+            per_key: has("--per-key"),
+            screenshot: has("--screenshot"),
         }),
         "key" => {
             let keys = words
@@ -553,6 +641,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 window: window()?,
                 keys,
                 foreground: has("--foreground"),
+                screenshot: has("--screenshot"),
             })
         }
         "scroll" => {
@@ -568,6 +657,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
                 foreground: has("--foreground"),
+                screenshot: has("--screenshot"),
             })
         }
         "quit" => Ok(Op::Quit {
@@ -658,6 +748,7 @@ mod tests {
                 button: Button::Left,
                 count: 2,
                 foreground: false,
+                screenshot: false,
             }
         );
         assert_eq!(
@@ -666,6 +757,8 @@ mod tests {
                 window: 42,
                 text: "hello world".into(),
                 foreground: false,
+                per_key: false,
+                screenshot: false,
             }
         );
         assert!(parse_args(&args("key 42 cmd+nope+s")).is_err());
@@ -677,6 +770,7 @@ mod tests {
                 y: Some(6.),
                 dy: 300.,
                 foreground: false,
+                screenshot: false,
             }
         );
         assert_eq!(
@@ -698,6 +792,7 @@ mod tests {
                 button: Button::Left,
                 count: 1,
                 foreground: false,
+                screenshot: false,
             }
         );
     }
@@ -713,6 +808,7 @@ mod tests {
                 button: Button::Left,
                 count: 1,
                 foreground: true,
+                screenshot: false,
             }
         );
         for line in [
@@ -728,7 +824,9 @@ mod tests {
             Op::Type {
                 window: 42,
                 text: "hi".into(),
+                per_key: false,
                 foreground: true,
+                screenshot: false,
             }
         );
         // Without it, the background path is tried first.
@@ -902,6 +1000,59 @@ mod tests {
     }
 
     #[test]
+    fn input_ops_can_answer_the_window_picture_too() {
+        for line in [
+            "click 42 10 20 --screenshot",
+            "type 42 hi --screenshot",
+            "key 42 enter --screenshot",
+            "scroll 42 100 --screenshot",
+        ] {
+            let op = parse_args(&args(line)).unwrap();
+            assert!(op.wants_screenshot(), "{line}");
+            assert_eq!(op.input_window(), Some(42), "{line}");
+        }
+        for line in [
+            "click 42 10 20",
+            "type 42 hi",
+            "key 42 enter",
+            "scroll 42 100",
+            "screenshot --window 42",
+        ] {
+            assert!(
+                !parse_args(&args(line)).unwrap().wants_screenshot(),
+                "{line}"
+            );
+        }
+        // The flags aren't typed, and they combine with --foreground.
+        assert_eq!(
+            parse_args(&args(
+                "type 42 hi there --screenshot --per-key --foreground"
+            ))
+            .unwrap(),
+            Op::Type {
+                window: 42,
+                text: "hi there".into(),
+                per_key: true,
+                foreground: true,
+                screenshot: true,
+            }
+        );
+        let json = r#"{"op":"key","window":7,"keys":"enter","screenshot":true}"#;
+        assert!(serde_json::from_str::<Op>(json).unwrap().wants_screenshot());
+        let json = r#"{"op":"type","window":7,"text":"x"}"#;
+        assert_eq!(
+            serde_json::from_str::<Op>(json).unwrap(),
+            Op::Type {
+                window: 7,
+                text: "x".into(),
+                per_key: false,
+                foreground: false,
+                screenshot: false,
+            }
+        );
+    }
+
+    #[test]
     fn the_caret_goes_before_the_character_at_the_point_or_after_the_text() {
         // TextEdit: "line two" is 20..28, its newline 28; the click's
         // character comes back with length 1.
@@ -927,6 +1078,34 @@ mod tests {
         assert!(!keys("cmd+shift+s"));
         // One ⌘ chord sends the whole op through the front.
         assert!(!keys("enter cmd+s"));
+    }
+
+    #[test]
+    fn text_goes_in_chunks_that_keep_characters_whole() {
+        assert_eq!(text_chunks("hello world", 4), ["hell", "o wo", "rld"]);
+        // 😀 is two UTF-16 units: never split, and alone when it can't fit.
+        assert_eq!(text_chunks("a😀b", 2), ["a", "😀", "b"]);
+        assert_eq!(text_chunks("😀", 1), ["😀"]);
+        assert_eq!(text_chunks("ñandú", 20), ["ñandú"]);
+        assert!(text_chunks("", 20).is_empty());
+        let long = "x".repeat(45);
+        assert_eq!(
+            text_chunks(&long, 20)
+                .iter()
+                .map(|c| c.len())
+                .collect::<Vec<_>>(),
+            [20, 20, 5]
+        );
+    }
+
+    #[test]
+    fn a_picture_is_scaled_only_when_its_pixels_differ_from_the_window() {
+        assert_eq!(picture_size((230, 408), (230., 408.)), None);
+        // A Retina capture: twice the window's points.
+        assert_eq!(picture_size((460, 816), (230., 408.)), Some((230, 408)));
+        assert_eq!(picture_size((1001, 600), (500.4, 300.6)), Some((500, 301)));
+        assert_eq!(picture_size((500, 301), (500.4, 300.6)), None);
+        assert_eq!(picture_size((10, 10), (0.2, 0.)), Some((1, 1)));
     }
 
     #[test]
@@ -958,6 +1137,53 @@ mod tests {
         assert!(!may_drive(500, &[], parent));
         // A loop in a broken process table ends.
         assert!(!may_drive(7, &[100], |p| Some(p + 1)));
+    }
+
+    #[test]
+    fn a_window_is_in_front_once_no_other_app_covers_it() {
+        let w = |id, pid, x, y, width, height| Window {
+            id,
+            pid,
+            app: String::new(),
+            title: String::new(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let target = w(1, 10, 100., 100., 200., 300.);
+        let at = (20., 30.);
+        // Another app's window over the point: not yet.
+        let cover = w(2, 20, 0., 0., 400., 400.);
+        assert_eq!(in_front(&[cover.clone(), target.clone()], 1, at), None);
+        // Reordered: in front, as it is now.
+        let list = [target.clone(), cover];
+        assert_eq!(in_front(&list, 1, at), Some(&target));
+        // Another app's window over part of it, not the point (an
+        // always-on-top one stays there): the point is reachable.
+        let corner = w(3, 20, 250., 350., 100., 100.);
+        let list = [corner.clone(), target.clone()];
+        assert_eq!(in_front(&list, 1, at), Some(&target));
+        // The same window over the point (screen 260, 360).
+        assert_eq!(in_front(&list, 1, (160., 260.)), None);
+        // Its own app's windows above it don't count.
+        let own = w(4, 10, 0., 0., 400., 400.);
+        assert_eq!(in_front(&[own, target.clone()], 1, at), Some(&target));
+        assert_eq!(in_front(&[target], 9, at), None);
+    }
+
+    #[test]
+    fn only_input_at_a_point_waits_for_the_window_to_be_uncovered() {
+        let op = |line: &str| parse_args(&args(line)).unwrap();
+        assert_eq!(op("click 42 10 20").point(200., 100.), Some((10., 20.)));
+        assert_eq!(
+            op("scroll 42 100 --at 5,6").point(200., 100.),
+            Some((5., 6.))
+        );
+        assert_eq!(op("scroll 42 100").point(200., 100.), Some((100., 50.)));
+        // Keys and text go to the focused window: no point to uncover.
+        assert_eq!(op("type 42 hi").point(200., 100.), None);
+        assert_eq!(op("key 42 enter").point(200., 100.), None);
     }
 
     #[test]

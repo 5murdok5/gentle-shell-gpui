@@ -20,7 +20,7 @@ use core_graphics::geometry::CGPoint;
 use gentle_core::screen::{
     AxElement, Button, CLICK_DEPTH, Chord, ClickRoute, Op, Window, ax_action_sent, caret_at,
     click_route, is_control, is_text_input, keys_in_background, may_click_in_background,
-    parse_keys,
+    parse_keys, text_chunks,
 };
 
 type EventRef = *mut c_void;
@@ -76,7 +76,9 @@ impl Event {
     fn send(&self, w: &Window) {
         // SAFETY: a live event; posting doesn't take ownership.
         unsafe { CGEventPostToPid(w.pid as i32, self.0) };
-        std::thread::sleep(std::time::Duration::from_millis(12));
+        // The foreground path's gap: an event with no time after the
+        // previous one is dropped here too.
+        std::thread::sleep(super::GAP);
     }
 }
 
@@ -299,7 +301,7 @@ pub fn input(w: &Window, op: &Op) -> Result<bool, String> {
             count,
             ..
         } => Ok(may_click_in_background(*button, *count) && click(w, *x, *y)),
-        Op::Type { text, .. } => type_text(w, text).map(|()| true),
+        Op::Type { text, per_key, .. } => type_text(w, text, *per_key).map(|()| true),
         Op::Key { keys, .. } => {
             let chords = parse_keys(keys)?;
             if !keys_in_background(&chords) {
@@ -449,10 +451,11 @@ fn focus_at(el: &Element, at: CGPoint) -> Outcome {
     Outcome::Sent
 }
 
-fn type_text(w: &Window, text: &str) -> Result<(), String> {
-    let mut buf = [0u16; 2];
-    for c in text.chars() {
-        let units = c.encode_utf16(&mut buf);
+/// As the foreground path types (`super::type_text`): up to `CHUNK` UTF-16
+/// units per key event, or one character per event, paced, with `per_key`.
+fn type_text(w: &Window, text: &str, per_key: bool) -> Result<(), String> {
+    for chunk in text_chunks(text, if per_key { 1 } else { super::CHUNK }) {
+        let units: Vec<u16> = chunk.encode_utf16().collect();
         for down in [true, false] {
             // SAFETY: a NULL source is allowed; the Event owns the result.
             let event =
@@ -460,6 +463,9 @@ fn type_text(w: &Window, text: &str) -> Result<(), String> {
             // SAFETY: a live event and `units.len()` UTF-16 units.
             unsafe { CGEventKeyboardSetUnicodeString(event.0, units.len(), units.as_ptr()) };
             event.send(w);
+            if per_key {
+                std::thread::sleep(super::PER_KEY);
+            }
         }
     }
     Ok(())

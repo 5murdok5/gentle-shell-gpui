@@ -5,15 +5,22 @@
 //! rules are `gentle_core::screen`; `cli` runs them; `native` is the OS:
 //!
 //! - `windows()`: on-screen app windows, frontmost first, in the units input
-//!   uses (points on macOS, pixels on Windows and Linux), top-left origin.
-//! - `capture_window(&Window)` / `capture_screen()`: PNG bytes, any scale
-//!   (`cli` scales a window's to its size, so its pixels are click points).
-//! - `parent(pid)`: a process's parent, for `may_drive`; `alive(pid)`.
+//!   uses (points on macOS, pixels on Windows and Linux), top-left origin;
+//!   `window(id)`: one of them, looked up alone.
+//! - `capture_window(&Window)` / `capture_screen()`: RGB pixels, any scale
+//!   (`cli` scales a window's to its size, so its pixels are click points,
+//!   and writes the JPEG).
+//! - `parent(pid)`: a process's parent, for `may_drive`, from the OS (no
+//!   process spawned); `alive(pid)`.
 //! - `input_ready()`: Ok, or why input can't be sent (a permission).
-//! - `focus(&Window)`, then `click`, `type_text`, `key`, `scroll` with
-//!   window-relative coordinates: the foreground path.
+//! - `focus(&Window, point)`: its app in front and, for input at a point,
+//!   no other app's window over that point (`gentle_core::screen::in_front`),
+//!   answering the window as it is then;
+//!   then `click`, `type_text`, `key`, `scroll` with window-relative
+//!   coordinates: the foreground path.
 //! - `background(&Window, &Op)` (macOS only): the input op without bringing
 //!   its app forward or moving the pointer, or `false` when it can't.
+//! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;
 
