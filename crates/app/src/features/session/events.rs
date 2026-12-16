@@ -828,8 +828,7 @@ impl SessionView {
         // the same inventory, without advancing its observation time.
         if read.snapshot.is_none()
             && old.is_some_and(|old| {
-                old.same_inventory(&read)
-                    && old.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
+                read.can_retain(old) && old.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
             })
         {
             return;

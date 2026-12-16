@@ -49,12 +49,34 @@ pub(crate) struct Observation {
     pub started: Instant,
     pub snapshot: Option<Arc<GitSnapshot>>,
     backend: Option<gentle_core::backend::Backend>,
-    scope: Folder,
+    // Metadata lookup can fail after Git has already resolved the root.
+    scope: Option<Folder>,
 }
 
 impl Observation {
+    pub(crate) fn unresolved_scope(cwd: &Folder, top: Folder, started: Instant) -> Self {
+        Self {
+            cwd: cwd.clone(),
+            top,
+            started,
+            snapshot: None,
+            backend: (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd)),
+            scope: None,
+        }
+    }
+
     pub fn same_inventory(&self, other: &Self) -> bool {
-        self.top == other.top && self.backend == other.backend && self.scope == other.scope
+        self.scope.is_some() && self.scope == other.scope && self.same_worktree(other)
+    }
+
+    fn same_worktree(&self, other: &Self) -> bool {
+        self.top == other.top && self.backend == other.backend
+    }
+
+    /// Unknown scope permits retaining this folder's own badge, never sharing it.
+    pub fn can_retain(&self, old: &Self) -> bool {
+        self.same_inventory(old)
+            || (self.scope.is_none() && self.cwd == old.cwd && self.same_worktree(old))
     }
 
     pub fn matches_backend(&self, cwd: &Folder) -> bool {
@@ -66,18 +88,10 @@ impl Observation {
 pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
     let requested = Instant::now();
     let top = super::toplevel(cwd)?;
-    let backend = (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd));
     // A freshly initialized parent of a folder of projects can encompass
     // the whole workspace. Keep indexed and committed monorepos whole.
     let unindexed = if !cwd.is_remote() && top != *cwd {
-        let failed = || Observation {
-            cwd: cwd.clone(),
-            top: top.clone(),
-            started: requested,
-            snapshot: None,
-            backend: backend.clone(),
-            scope: cwd.clone(),
-        };
+        let failed = || Observation::unresolved_scope(cwd, top.clone(), requested);
         let Ok(metadata) = top.join(".git").metadata() else {
             return Some(failed());
         };
@@ -94,13 +108,14 @@ pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observatio
         false
     };
     let scope = if unindexed { cwd } else { &top };
+    let backend = (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd));
     let root = Worktree(top.clone(), backend.clone());
     let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, || {
         scan(scope, &top, unindexed).map(Arc::new)
     });
     Some(Observation {
         cwd: cwd.clone(),
-        scope: scope.clone(),
+        scope: Some(scope.clone()),
         top,
         started,
         snapshot,
