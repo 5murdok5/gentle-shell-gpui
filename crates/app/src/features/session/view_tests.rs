@@ -3372,14 +3372,18 @@ fn user_bubble_folded_html_keeps_content_literal(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn user_bubble_html_indented_content_has_no_escape_backslashes(cx: &mut TestAppContext) {
+    // The bubble drops a line's leading spaces: the indent shows as no-break
+    // spaces.
     let source = "<div>\n\n    **literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
 fn user_bubble_html_tab_indentation_is_literal(cx: &mut TestAppContext) {
     let source = "<div>\n\n\t**literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]

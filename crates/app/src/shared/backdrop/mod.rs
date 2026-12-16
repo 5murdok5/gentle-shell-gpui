@@ -1167,12 +1167,12 @@ fn layer(
                         paint_frame(&frame.commands, &frame.points, bounds, window, cx);
                     }
                     if fade > 0. {
-                        window.paint_layer(bounds, |window| {
+                        window.paint_layer(|window| {
                             window.paint_quad(fill(bounds, color(f64::from(bg), f64::from(fade))))
                         });
                     }
                     if veil > 0. {
-                        window.paint_layer(bounds, |window| paint_veil(bg, veil, bounds, window));
+                        window.paint_layer(|window| paint_veil(bg, veil, bounds, window));
                     }
                 },
             )
@@ -1742,14 +1742,6 @@ fn subpaths(points: &[f64], start: f64, count: f64) -> impl Iterator<Item = (&[[
         })
 }
 
-/// A fill command's points when they are one convex outline
-/// ([`gentle_core::polygon::convex`]), which paints as a fan of triangles.
-fn convex_outline(points: &[f64], start: f64, count: f64) -> Option<&[[f64; 2]]> {
-    let mut runs = subpaths(points, start, count);
-    let (run, _) = runs.next()?;
-    (runs.next().is_none() && gentle_core::polygon::convex(run)).then_some(run)
-}
-
 /// Where a run of commands from `start` ends that one layer draws in their
 /// own order. Within a layer GPUI draws every quad, then every path, then
 /// glyphs, then pictures, so a shape of an earlier kind after a later one
@@ -1797,9 +1789,7 @@ fn paint_frame(
     let mut start = 0;
     while start < chunks.len() {
         let end = run_end(chunks, start);
-        window.paint_layer(bounds, |window| {
-            paint_run(&chunks[start..end], points, at, &family, window)
-        });
+        window.paint_layer(|window| paint_run(&chunks[start..end], points, at, &family, window));
         start = end;
     }
 }
@@ -1894,40 +1884,25 @@ fn paint_run(
                 if !gradient && c[5] < 0.005 {
                     continue;
                 }
-                let path = if width == 0.
-                    && let Some(run) = convex_outline(points, c[1], c[2])
-                {
-                    // A convex outline is a fan of triangles from its first
-                    // point: no general tessellation, which costs most of a
-                    // frame with many shapes.
+                let mut path = if width > 0. {
+                    PathBuilder::stroke(px(width))
+                } else {
+                    PathBuilder::fill()
+                };
+                for (run, closed) in subpaths(points, c[1], c[2]) {
                     let [first, rest @ ..] = run else { continue };
-                    let mut path = Path::new(at(first[0], first[1]));
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    path.move_to(at(first[0], first[1]));
                     for p in rest {
                         path.line_to(at(p[0], p[1]));
                     }
-                    path
-                } else {
-                    let mut path = if width > 0. {
-                        PathBuilder::stroke(px(width))
-                    } else {
-                        PathBuilder::fill()
-                    };
-                    for (run, closed) in subpaths(points, c[1], c[2]) {
-                        let [first, rest @ ..] = run else { continue };
-                        if rest.is_empty() {
-                            continue;
-                        }
-                        path.move_to(at(first[0], first[1]));
-                        for p in rest {
-                            path.line_to(at(p[0], p[1]));
-                        }
-                        if closed || width == 0. {
-                            path.close();
-                        }
+                    if closed || width == 0. {
+                        path.close();
                     }
-                    let Ok(path) = path.build() else { continue };
-                    path
-                };
+                }
+                let Ok(path) = path.build() else { continue };
                 if gradient {
                     window.paint_path(
                         path,
