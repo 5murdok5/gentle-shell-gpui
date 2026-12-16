@@ -2621,6 +2621,7 @@
   "terminal.relay.drop_paths_skipped": "No se pueden soltar archivos locales en una terminal remota",
   "terminal.exited": "El proceso terminó",
   "terminal.image_card.header": "[Imagen#{index}] png · {width}×{height}",
+  "terminal.image_paste.save_failed": "No se pudo guardar una imagen pegada",
   "browser.take_over": "Tomar el control",
   "browser.take_over_tip": "Un agente está manejando esta página · recupérala",
   "browser.profile_tip": "Donde esta página guarda sus cookies y sesiones",

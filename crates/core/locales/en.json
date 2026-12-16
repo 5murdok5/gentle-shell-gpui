@@ -2621,6 +2621,7 @@
   "terminal.relay.drop_paths_skipped": "Cannot drop local files into a remote terminal",
   "terminal.exited": "Process exited",
   "terminal.image_card.header": "[Image#{index}] png · {width}×{height}",
+  "terminal.image_paste.save_failed": "A pasted image couldn’t be saved",
   "browser.take_over": "Take over",
   "browser.take_over_tip": "An agent is driving this page · take it back",
   "browser.profile_tip": "Where this page keeps its cookies and sign-ins",
