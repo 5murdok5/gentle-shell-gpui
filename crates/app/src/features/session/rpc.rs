@@ -1534,14 +1534,25 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         use gentle_core::message_queue::{parse, split_for_edit};
+        // The rows go at once, so a second click can't clear the queue
+        // again before the first answer; they come back if the clear fails.
+        let shown = std::mem::take(&mut self.activity.queue);
+        cx.notify();
         self.request(
             json!({"type": "clear_queue"}),
             cx,
             move |this, result, cx| {
                 let Some(data) = this.report(result) else {
+                    if this.activity.queue.is_empty() {
+                        this.activity.queue = shown;
+                        cx.notify();
+                    }
                     return;
                 };
-                let edit = split_for_edit(&parse(&data), &target, this.transcript.running);
+                // A stop on its way ends the turn: re-sent messages would
+                // outlive it, so they wait in the composer like a stop's.
+                let running = this.transcript.running && this.live.stopping.is_none();
+                let edit = split_for_edit(&parse(&data), &target, running);
                 for message in edit.requeue {
                     this.requeue(message, cx);
                 }

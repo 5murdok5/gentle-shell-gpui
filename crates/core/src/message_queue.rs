@@ -99,12 +99,15 @@ pub struct QueueEdit {
 /// ended nothing is sent unasked: every returned text goes to the composer,
 /// the edited one first.
 pub fn split_for_edit(returned: &[QueuedMessage], target: &EditTarget, running: bool) -> QueueEdit {
+    // Pi delivers from the front of each queue, so the picked message can
+    // only have moved up: the last match at or before its index is it.
     let position = returned
         .iter()
         .enumerate()
         .filter(|(_, message)| message.kind == target.kind)
-        .nth(target.index)
+        .take(target.index + 1)
         .filter(|(_, message)| message.text == target.text)
+        .last()
         .map(|(position, _)| position);
     let edited = position.map(|position| returned[position].text.clone());
     let others = returned
@@ -132,6 +135,50 @@ pub fn split_for_edit(returned: &[QueuedMessage], target: &EditTarget, running: 
 
 #[cfg(test)]
 mod tests {
+    /// Pi delivers from the front of each queue: an earlier message
+    /// delivered meanwhile moves the picked one up, it isn't gone.
+    #[test]
+    fn an_earlier_delivery_still_finds_the_picked_message() {
+        let queue = [steer("a"), steer("b"), follow("c")];
+        let target = EditTarget::at(&queue, 1).unwrap();
+        assert_eq!(
+            split_for_edit(&[steer("b"), follow("c")], &target, true),
+            QueueEdit {
+                composer: vec!["b".into()],
+                requeue: vec![follow("c")],
+                found: true,
+            }
+        );
+        let target = EditTarget::at(&[follow("f1"), follow("f2")], 1).unwrap();
+        let edit = split_for_edit(&[follow("f2")], &target, true);
+        assert!(edit.found, "{edit:?}");
+        assert_eq!(edit.composer, vec!["f2".to_string()]);
+        // Two equal texts: the later one is the picked one.
+        let target = EditTarget::at(&[steer("x"), steer("x")], 1).unwrap();
+        assert_eq!(
+            split_for_edit(&[steer("x"), steer("x")], &target, true),
+            QueueEdit {
+                composer: vec!["x".into()],
+                requeue: vec![steer("x")],
+                found: true,
+            }
+        );
+    }
+
+    /// A message queued after the click is queued again, not edited.
+    #[test]
+    fn a_message_queued_meanwhile_is_queued_again() {
+        let target = EditTarget::at(&[steer("a")], 0).unwrap();
+        assert_eq!(
+            split_for_edit(&[steer("a"), steer("x")], &target, true),
+            QueueEdit {
+                composer: vec!["a".into()],
+                requeue: vec![steer("x")],
+                found: true,
+            }
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -197,16 +244,14 @@ mod tests {
 
     #[test]
     fn a_message_delivered_meanwhile_is_not_invented() {
-        let queue = [steer("a"), steer("b"), follow("c")];
-        let target = EditTarget::at(&queue, 1).unwrap();
-        // "a" was delivered: "b" moved to index 0, so it is not the one
-        // picked; nothing goes to the composer and all are queued again.
-        let returned = [steer("b"), follow("c")];
+        // The picked message itself was delivered: everything returned is
+        // queued again.
+        let target = EditTarget::at(&[steer("a"), steer("b")], 0).unwrap();
         assert_eq!(
-            split_for_edit(&returned, &target, true),
+            split_for_edit(&[steer("b")], &target, true),
             QueueEdit {
                 composer: Vec::new(),
-                requeue: returned.to_vec(),
+                requeue: vec![steer("b")],
                 found: false,
             }
         );
