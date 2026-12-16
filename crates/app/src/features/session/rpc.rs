@@ -1530,8 +1530,8 @@ impl SessionView {
     /// and queue. One delivered meanwhile is not invented; once the turn has
     /// ended, every returned text waits in the composer instead. Pi returns
     /// texts only: images queued with them are lost. A failed clear leaves
-    /// the queue as it was. Messages sent before the answer are held until
-    /// the others are queued again, so they queue behind them.
+    /// the queue as it was. Enter sends nothing until the answer, so nothing
+    /// lands ahead of the messages queued again.
     pub(super) fn edit_queued(
         &mut self,
         target: gentle_core::message_queue::EditTarget,
@@ -1544,7 +1544,7 @@ impl SessionView {
         if self.edit_waiting() {
             return;
         }
-        self.activity.held = Some((link.downgrade(), Vec::new()));
+        self.activity.editing = Some(link.downgrade());
         // The rows go at once, so a second click can't clear the queue
         // again before the first answer; they come back if the clear fails.
         let shown = std::mem::take(&mut self.activity.queue);
@@ -1553,15 +1553,12 @@ impl SessionView {
             json!({"type": "clear_queue"}),
             cx,
             move |this, result, cx| {
-                let held = this.activity.held.take().map(|(_, held)| held);
+                this.activity.editing = None;
                 let Some(data) = this.report(result) else {
                     // Not after the turn ended: those rows would be stale.
                     if this.activity.queue.is_empty() && this.transcript.running {
                         this.activity.queue = shown;
                         cx.notify();
-                    }
-                    for (text, images) in held.into_iter().flatten() {
-                        this.send_prompt_with(text, images, cx);
                     }
                     return;
                 };
@@ -1571,9 +1568,6 @@ impl SessionView {
                 let edit = split_for_edit(&parse(&data), &target, running);
                 for message in edit.requeue {
                     this.requeue(message, cx);
-                }
-                for (text, images) in held.into_iter().flatten() {
-                    this.send_prompt_with(text, images, cx);
                 }
                 if !edit.found {
                     let gone = language::text(cx, "session.activity.queued_gone");
@@ -1593,9 +1587,10 @@ impl SessionView {
 
     /// Whether an edit of a queued message waits for this backend's
     /// `clear_queue` answer (one from a backend since replaced never comes).
-    fn edit_waiting(&self) -> bool {
-        let asked = self.activity.held.as_ref().map(|(asked, _)| asked);
-        asked
+    pub(super) fn edit_waiting(&self) -> bool {
+        self.activity
+            .editing
+            .as_ref()
             .zip(self.link())
             .is_some_and(|(asked, link)| asked.is(&link))
     }
@@ -1859,12 +1854,6 @@ impl SessionView {
         images: Vec<attachments::Attachment>,
         cx: &mut Context<Self>,
     ) {
-        if self.edit_waiting()
-            && let Some((_, held)) = &mut self.activity.held
-        {
-            held.push((text, images));
-            return;
-        }
         let steer = self.transcript.running;
         self.send_prompt_as(text, images, steer, cx);
     }
