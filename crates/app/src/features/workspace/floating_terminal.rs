@@ -134,12 +134,12 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::Minus))
-                                    .tooltip(ui::with_action_keys(
-                                        &language::text(cx, "workspace.floating_terminal.hide"),
+                                    .action_tooltip(
+                                        language::text(cx, "workspace.floating_terminal.hide"),
                                         &ToggleFloatingTerminal,
                                         None,
                                         cx,
-                                    ))
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.hide_floating_terminal(window, cx)
                                     })),

@@ -110,13 +110,17 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = if space.is_some() {
-            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        // Named as its tooltip reads, without the keys.
+        let (label, tip): (SharedString, SharedString) = if space.is_some() {
+            let keyed = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
+            (tip.into(), keyed)
         } else {
-            name.clone().into()
+            (name.clone().into(), name.clone().into())
         };
         h_flex()
             .id("workspace-chip")
+            .role(Role::Button)
+            .aria_label(label)
             .debug_selector(|| "workspace-chip".into())
             .h(rems(TITLE_ITEM / 16.))
             .pl(rems(5. / 16.))
@@ -200,6 +204,7 @@ impl Workspace {
                     .xsmall()
                     .text_color(ui::faint()),
             )
+            .test_support()
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -210,8 +215,11 @@ impl Workspace {
         // Drawn in the chosen order; `i` stays the tab's own position, which
         // clicks, drops and closing act on.
         let order = self.tab_display_order(self.current, cx);
+        let close_label: SharedString = language::text(cx, "workspace.tabs.close").into();
         let strip = h_flex()
             .id("horizontal-tab-scroll")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "workspace.tabs.list"))
             .track_scroll(&self.tab_list.strip)
             .gap(px(2.))
             .min_w_0()
@@ -262,6 +270,9 @@ impl Workspace {
                             .min_w_0()
                             .overflow_hidden()
                             .id(("tab", tab.id))
+                            .role(Role::Tab)
+                            .aria_label(title.clone())
+                            .aria_selected(active)
                             .group("tab")
                             .child(self.track_tab_row(tab.id, sidebars::TabListKind::Strip))
                             .when(active, |d| d.child(self.reveal_strip_tab()))
@@ -426,6 +437,8 @@ impl Workspace {
                             .child(
                                 div()
                                     .id(("close-tab", tab.id))
+                                    .role(Role::Button)
+                                    .aria_label(close_label.clone())
                                     .size(rems(18. / 16.))
                                     .flex()
                                     .items_center()
@@ -439,7 +452,8 @@ impl Workspace {
                                         cx.stop_propagation();
                                         this.close_tab(i, window, cx);
                                     }))
-                                    .child(Icon::new(IconName::X).xsmall()),
+                                    .child(Icon::new(IconName::X).xsmall())
+                                    .test_support(),
                             )
                             .when(running && !needs_you, |d| {
                                 d.child(ui::tab_work_orbit(rems(8. / 16.), cx.reduce_motion()))
@@ -457,7 +471,7 @@ impl Workspace {
                                     .flex()
                                     .min_w_0()
                                     .max_w(rems(TAB_MAX_WIDTH / 16.))
-                                    .child(item),
+                                    .child(item.test_support()),
                             ),
                         )
                     }),
@@ -477,12 +491,12 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         title_button("new-tab", IconName::Plus)
-                            .tooltip(ui::with_action_keys(
-                                &language::text(cx, "workspace.tabs.new"),
+                            .action_tooltip(
+                                language::text(cx, "workspace.tabs.new"),
                                 &NewTab,
                                 None,
                                 cx,
-                            ))
+                            )
                             .dropdown_menu(move |menu, window, cx| {
                                 new_tab_menu(menu, weak.clone(), window, cx)
                             })
@@ -712,12 +726,12 @@ impl Workspace {
             .child(
                 title_button("title-screens", IconName::Settings)
                     .selected(open_screen)
-                    .tooltip(ui::with_action_keys(
-                        &language::text(cx, "workspace.screens.tooltip"),
+                    .action_tooltip(
+                        language::text(cx, "workspace.screens.tooltip"),
                         &OpenSettings,
                         None,
                         cx,
-                    ))
+                    )
                     .dropdown_menu(move |menu, window, cx| {
                         type Open = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
                         let entry = |icon: IconName,

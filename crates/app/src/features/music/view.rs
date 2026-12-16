@@ -355,10 +355,13 @@ impl Selectable for MusicTrigger {
 }
 
 impl RenderOnce for MusicTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         const BARS: [f32; 3] = [6., 11., 8.];
         div()
             .id("music-button")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "music.title"))
+            .aria_expanded(self.open)
             .size(rems(28. / 16.))
             .flex()
             .items_center()
@@ -387,5 +390,6 @@ impl RenderOnce for MusicTrigger {
                     .text_color(ui::fg())
                     .into_any_element()
             })
+            .test_support()
     }
 }
