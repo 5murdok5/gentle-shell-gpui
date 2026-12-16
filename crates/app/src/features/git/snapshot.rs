@@ -156,22 +156,23 @@ fn has_index(cwd: &Folder) -> Option<bool> {
 }
 
 fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
-    // Git 2.20: --revs-only omits an unborn HEAD, while a detached HEAD
-    // resolves to the literal HEAD. Never interpret a failed read as either.
-    let head = git(
-        cwd,
-        &["rev-parse", "--symbolic-full-name", "--revs-only", "HEAD"],
-    )?;
-    let unborn = head.trim().is_empty();
-    let branch = match head.trim() {
-        "HEAD" => None,
-        "" => Some(
-            git(cwd, &["symbolic-ref", "HEAD"])?
-                .trim()
-                .strip_prefix("refs/heads/")?
-                .to_owned(),
-        ),
-        name => Some(name.strip_prefix("refs/heads/")?.to_owned()),
+    // Query HEAD itself, not an ambiguous revision (e.g. a tag named HEAD).
+    // Exit 1 means detached for symbolic-ref, missing for show-ref --verify.
+    let (code, reference) = passive_git(cwd, &["symbolic-ref", "-q", "HEAD"])?;
+    let reference = reference.trim();
+    let (branch, unborn) = match code {
+        0 => {
+            let name = reference.strip_prefix("refs/heads/")?;
+            let exists = passive_git(cwd, &["show-ref", "--verify", "--quiet", reference])?;
+            let unborn = match exists.0 {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            (Some(name.to_owned()), unborn)
+        }
+        1 => (None, false),
+        _ => return None,
     };
     let mut args = vec![
         "--no-optional-locks",
@@ -196,7 +197,7 @@ fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
         "-z",
     ];
     if !unborn {
-        diff.push("HEAD");
+        diff.push(if branch.is_some() { reference } else { "HEAD" });
     }
     diff.push("--");
     let numstat = git(cwd, &diff)?;
@@ -363,6 +364,21 @@ mod tests {
         std::fs::write(&path, "a\0b\n").unwrap();
         assert_eq!(count_lines_in(&cache, &path), None);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_tag_named_head_does_not_hide_staged_line_counts() {
+        let Some(top) = super::super::tests::stat_dirty_repo("head-tag") else {
+            return;
+        };
+        super::super::run(&top, &["update-ref", "refs/tags/HEAD", "HEAD"]).unwrap();
+        super::super::run(&top, &["add", "edit.txt"]).unwrap();
+        let result = snapshot(&top);
+        std::fs::remove_dir_all(top.path()).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.branch.as_deref(), Some("main"));
+        let edit = result.files.iter().find(|f| f.path == "edit.txt").unwrap();
+        assert_eq!((edit.added, edit.removed), (Some(2), Some(1)));
     }
 
     #[test]
