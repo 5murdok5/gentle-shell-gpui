@@ -46,6 +46,7 @@ fn escape_posix(path: &str, out: &mut String) {
 mod tests {
     use super::dropped_paths;
     use crate::paths::ShellKind::{Cmd, Posix, PowerShell};
+    use crate::paths::read_ansi_c;
 
     #[test]
     fn a_plain_path_is_typed_with_a_trailing_space() {
@@ -149,13 +150,13 @@ mod tests {
     }
 
     /// Every control character reads back as the same character: a short
-    /// escape where the shell has one, else \x and two hex digits.
+    /// escape where the shell has one, else \xHH for each UTF-8 byte.
     #[test]
     fn a_posix_name_with_control_characters_is_ansi_c_quoted() {
-        assert_eq!(
-            dropped_paths(&["/tmp/a\u{85}b\nc\td\x1be\x7f.png"], Posix).as_deref(),
-            Some(r"$'/tmp/a\x85b\nc\td\x1be\x7f.png' ")
-        );
+        let path = "/tmp/a\u{85}b\nc\td\x1be\x7f.png";
+        let typed = dropped_paths(&[path], Posix).unwrap();
+        assert_eq!(typed, r"$'/tmp/a\xc2\x85b\nc\td\x1be\x7f.png' ");
+        assert_eq!(read_ansi_c(typed.trim_end()), path);
     }
 
     #[test]

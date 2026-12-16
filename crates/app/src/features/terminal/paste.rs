@@ -506,6 +506,12 @@ mod tests {
             assert_eq!(typed, encoded, "{shell:?}");
             assert!(!typed.chars().any(char::is_control), "{typed:?}");
         }
+        // A C1 control is two bytes in UTF-8, each written, so the POSIX
+        // shell reads the name back (crates/core reads it in its tests).
+        assert_eq!(
+            pasted_paths_text(&["/tmp/a\u{85}b.png".to_string()], ShellKind::Posix),
+            r"$'/tmp/a\xc2\x85b.png'"
+        );
     }
 
     /// PowerShell reads U+2018, U+2019, U+201A and U+201B as single quotes

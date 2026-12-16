@@ -111,7 +111,8 @@ fn encode_control_characters(path: &str) -> Cow<'_, str> {
 /// `path` as the ANSI-C word `$'…'`, which bash, zsh and ksh read back as
 /// the same name, control characters included: each as its short escape
 /// where it has one (line end, Return, tab), a backslash and a quote
-/// escaped, any other as `\xHH`. A raw line end would otherwise reach the
+/// escaped, any other as `\xHH` for each of its UTF-8 bytes. A raw line end
+/// would otherwise reach the
 /// shell as Return and run the rest of the name as a command.
 pub fn ansi_c_quoted(path: &str) -> String {
     let mut quoted = String::with_capacity(path.len() + 3);
@@ -123,7 +124,14 @@ pub fn ansi_c_quoted(path: &str) -> String {
             '\n' => quoted.push_str(r"\n"),
             '\r' => quoted.push_str(r"\r"),
             '\t' => quoted.push_str(r"\t"),
-            ch if ch.is_control() => quoted.push_str(&format!(r"\x{:02x}", ch as u32)),
+            // A C1 control is two bytes in UTF-8, and a POSIX shell reads
+            // \xHH as one byte: each byte is written, not the code point.
+            ch if ch.is_control() => {
+                let mut utf8 = [0; 4];
+                for byte in ch.encode_utf8(&mut utf8).bytes() {
+                    quoted.push_str(&format!(r"\x{byte:02x}"));
+                }
+            }
             ch => quoted.push(ch),
         }
     }
@@ -171,9 +179,36 @@ pub(crate) fn strip_dir<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Opti
     (same(head, dir, ignore_case) && !rest.is_empty()).then_some(rest)
 }
 
+/// What bash, zsh and ksh read back from an ANSI-C word: each escape as
+/// its character, \xHH as a byte, so the bytes of a C1 control come
+/// back as that character.
+#[cfg(test)]
+pub(crate) fn read_ansi_c(word: &str) -> String {
+    let body = word.strip_prefix("$'").unwrap().strip_suffix('\'').unwrap();
+    let mut bytes = Vec::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next().unwrap() {
+                'n' => bytes.push(b'\n'),
+                'r' => bytes.push(b'\r'),
+                't' => bytes.push(b'\t'),
+                '\'' => bytes.push(b'\''),
+                '\\' => bytes.push(b'\\'),
+                'x' => {
+                    let hex: String = chars.by_ref().take(2).collect();
+                    bytes.push(u8::from_str_radix(&hex, 16).unwrap());
+                }
+                other => panic!("escape {other:?}"),
+            },
+            other => bytes.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
 #[cfg(test)]
 mod tests {
-    use super::{ShellKind, encode_control_characters, shell_path, within};
+    use super::{ShellKind, encode_control_characters, read_ansi_c, shell_path, within};
     use ShellKind::{Cmd, Posix, PowerShell};
 
     /// A path a shell reads as one word is typed as it is, by either shell.
@@ -316,13 +351,28 @@ mod tests {
     fn a_posix_path_with_control_characters_is_ansi_c_quoted() {
         assert_eq!(
             shell_path("/tmp/a\u{85}b\nc\td\x1be\x7f.png", Posix),
-            r"$'/tmp/a\x85b\nc\td\x1be\x7f.png'"
+            r"$'/tmp/a\xc2\x85b\nc\td\x1be\x7f.png'"
         );
         for shell in [PowerShell, Cmd] {
             assert_eq!(
                 shell_path("/tmp/a\u{85}b.png", shell),
                 r"/tmp/a\x85b.png",
                 "{shell:?}"
+            );
+        }
+    }
+
+    /// A C1 control is two bytes in UTF-8, and a POSIX shell reads \xHH as
+    /// one byte: so its bytes are written, and the name reads back as it was.
+    #[test]
+    fn a_c1_control_reads_back_as_its_character() {
+        for control in ['\u{80}', '\u{85}', '\u{9f}'] {
+            let path = format!("/tmp/a{control}b.txt");
+            assert_eq!(
+                read_ansi_c(&shell_path(&path, Posix)),
+                path,
+                "U+{:04X}",
+                control as u32
             );
         }
     }
