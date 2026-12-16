@@ -1339,6 +1339,7 @@ pub(super) mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        history_choices: HashMap::new(),
                         layout_profiles: {
                             let mut profiles =
                                 crate::features::workspaces::LayoutProfiles::default();
@@ -2524,6 +2525,7 @@ exec /bin/cat >/dev/null
                             sidebar_agents: None,
                             sidebar_history_active: false,
                             sidebar_history: None,
+                            history_choices: HashMap::new(),
                             sidebar_visible: true,
                             layout_profiles: crate::features::workspaces::LayoutProfiles::default(),
                             tab_layout: TabLayout::Horizontal,

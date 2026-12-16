@@ -144,9 +144,22 @@ impl Workspace {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
             return;
         }
+        if let Some((folder, history)) = self.sidebar_history.take() {
+            let (scope, mode) = history.read(cx).choice();
+            self.history_choices.insert(folder, (scope, mode));
+        }
+        let choice = self.history_choices.get(&cwd).cloned();
         let view = cx.new(|cx| {
-            let mut view =
-                crate::features::history::HistoryView::new_docked(cwd.clone(), window, cx);
+            let mut view = match choice {
+                Some((scope, mode)) => crate::features::history::HistoryView::new_docked_chosen(
+                    cwd.clone(),
+                    scope,
+                    mode,
+                    window,
+                    cx,
+                ),
+                None => crate::features::history::HistoryView::new_docked(cwd.clone(), window, cx),
+            };
             view.set_integrated_git(integrated, cx);
             view
         });
@@ -890,8 +903,11 @@ mod history_refresh_tests {
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use super::super::{Space, Workspace, render::tests::drawn_workspace};
-    use crate::features::git::{self, Folder};
+    use super::super::{
+        Space, Workspace,
+        render::tests::{drawn_workspace, drawn_workspaces},
+    };
+    use crate::features::git::{self, Folder, Scope};
     use crate::features::history::GitSection;
     use crate::features::workspaces::LayoutTool;
 
@@ -1021,6 +1037,45 @@ mod history_refresh_tests {
         cx.run_until_parked();
         let head = git::run(&here, &["branch", "--show-current"]).unwrap();
         assert_eq!(head.trim(), "other");
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+    }
+
+    /// #1246: a workspace keeps the docked history's all-branches scope
+    /// after switching to another workspace and coming back.
+    #[gpui_kit::test]
+    fn a_workspace_keeps_the_docked_historys_scope_across_a_switch(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+        if !repository(&a, "first") || !repository(&b, "other first") {
+            return;
+        }
+        let here = Folder::here(&a);
+        git::run(&here, &["switch", "-q", "-c", "other"]).unwrap();
+        commit(&a, "b.txt", "on other");
+        git::run(&here, &["switch", "-q", "main"]).unwrap();
+
+        let spaces = vec![
+            Space::new("a".into(), a.clone()),
+            Space::new("b".into(), b.clone()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.show_git_history(Folder::here(&a), window, cx);
+                if let Some((_, view)) = &ws.sidebar_history {
+                    view.update(cx, |view, cx| view.show(Scope::All, cx));
+                }
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(0, window, cx)));
+        cx.run_until_parked();
         assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
     }
 

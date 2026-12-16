@@ -65,7 +65,7 @@ enum Source {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GraphMode {
+pub(crate) enum GraphMode {
     Smart,
     FirstParent,
     Full,
@@ -178,12 +178,29 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(Folder::here(cwd), false, window, cx)
+        Self::with_mode(Folder::here(cwd), false, None, window, cx)
     }
 
     /// Docked in the sidebar; `cwd` may be on another machine.
     pub fn new_docked(cwd: Folder, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(cwd, true, window, cx)
+        Self::with_mode(cwd, true, None, window, cx)
+    }
+
+    /// Docked in the sidebar, starting with the scope and graph mode it last
+    /// showed for that repository.
+    pub(crate) fn new_docked_chosen(
+        cwd: Folder,
+        scope: Scope,
+        mode: GraphMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_mode(cwd, true, Some((scope, mode)), window, cx)
+    }
+
+    /// The scope and graph mode this view shows.
+    pub(crate) fn choice(&self) -> (Scope, GraphMode) {
+        (self.scope.clone(), self.mode)
     }
 
     /// Show `reason` instead of the history, or it again with `None`.
@@ -201,7 +218,13 @@ impl HistoryView {
         }
     }
 
-    fn with_mode(cwd: Folder, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn with_mode(
+        cwd: Folder,
+        docked: bool,
+        choice: Option<(Scope, GraphMode)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "history.filter.placeholder"))
@@ -222,10 +245,11 @@ impl HistoryView {
                 this.refresh_placeholder(window, cx)
             }),
         ];
+        let (scope, mode) = choice.unwrap_or((Scope::Head, GraphMode::Full));
         let mut this = Self {
             toplevel: cwd.clone(),
-            scope: Scope::Head,
-            mode: GraphMode::Full,
+            scope,
+            mode,
             docked,
             integrated_git: false,
             expanded_merges: HashSet::new(),
