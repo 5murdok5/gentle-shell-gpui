@@ -830,6 +830,11 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    /// Whether its pane is zoomed over the others.
+    pub(crate) fn pane_zoomed(&self) -> bool {
+        self.pane_zoomed
+    }
+
     pub(crate) fn set_pane_zoomed(&mut self, zoomed: bool, cx: &mut Context<Self>) {
         if self.pane_zoomed != zoomed {
             self.pane_zoomed = zoomed;

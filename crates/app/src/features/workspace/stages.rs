@@ -265,6 +265,16 @@ impl Workspace {
                             Some((existing, _)) if existing != id => {
                                 if panel.read(cx).url().is_empty() {
                                     this.remove_stage(id, window, cx);
+                                } else {
+                                    // A maximized or zoomed card would keep
+                                    // hiding the one it asked for.
+                                    panel.update(cx, |panel, cx| panel.restore(cx));
+                                    if panel.read(cx).pane_zoomed()
+                                        && let Some(pane) = panel.read(cx).pane()
+                                    {
+                                        this.focus_pane(pane, window, cx);
+                                        this.toggle_pane_zoom(window, cx);
+                                    }
                                 }
                                 this.set_stage_shown(existing, true, window, cx);
                             }
@@ -1884,6 +1894,26 @@ mod tests {
             assert!(w.stages[0].shown);
             assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
             assert!(w.stages[1].shown);
+        });
+    }
+
+    #[gpui::test]
+    fn a_maximized_card_gives_way_to_the_page_it_asked_for(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, false, window, cx);
+            w.open_web(CANVAS.into(), None, true, window, cx);
+            let source = w.stages[1].panel.clone();
+            source.update(cx, |panel, cx| panel.maximize(window, cx));
+        });
+        click(&mut cx, "browser-address");
+        cx.simulate_input("example.com/docs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |w, cx| {
+            assert!(w.stages[0].shown);
+            assert!(!w.stages[1].panel.read(cx).is_maximized());
+            assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
         });
     }
 
