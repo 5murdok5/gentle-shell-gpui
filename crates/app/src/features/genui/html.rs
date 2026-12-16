@@ -27,6 +27,7 @@ use gentle_core::genui::apps::{self, Ask, Bridge};
 use gentle_core::genui::html::{self as spec, HtmlSpec};
 use gentle_core::genui::{self, Outcome, Snapshot};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -846,7 +847,11 @@ impl HtmlView {
         v_flex()
             .id("genui-html-card")
             .role(Role::Button)
-            .aria_label(language::text(cx, "genui.html.open"))
+            .aria_label(format!(
+                "{} {}",
+                language::text(cx, "genui.html.open"),
+                self.display_title()
+            ))
             .size_full()
             .px_3()
             .py_2()
@@ -891,6 +896,7 @@ impl HtmlView {
                     .child(note.1),
             )
             .test_support()
+            .a11y_disabled(self.spec.is_none())
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {

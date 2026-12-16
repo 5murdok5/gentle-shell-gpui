@@ -1334,9 +1334,10 @@ impl SessionView {
                         ui::muted()
                     })
                     .child(progress.label()),
-            );
+            )
+            .test_support();
         if reduce {
-            return Some(ring.test_support().into_any_element());
+            return Some(ring.into_any_element());
         }
         // A pop each time another task finishes: the id changes with the
         // count, so the animation plays once per step.

@@ -1469,7 +1469,7 @@ impl BrowserPanel {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copied_url.clone()))
                             })
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.copy_url"))
+                                self.tipped_button(button, language::text(cx, "browser.copy_url"))
                             }),
                     )
                     .child(
@@ -1482,7 +1482,10 @@ impl BrowserPanel {
                                 this.choose(Some(Choosing::Clearing), cx)
                             }))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.profiles.clear"))
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.profiles.clear"),
+                                )
                             }),
                     )
                     .child(

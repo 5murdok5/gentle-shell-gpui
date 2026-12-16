@@ -277,8 +277,9 @@ impl SessionView {
     /// rail), the scroll thumb. Both come from the same estimate, so a mark
     /// sits where the thumb is when that message is at the top. Nothing
     /// while everything fits in the pane. The marks are painted in one
-    /// canvas with one hitbox; only the mark under the mouse is an element
-    /// (its tooltip and click).
+    /// canvas with one hitbox; only the mark under the mouse is a visible
+    /// element (its tooltip and click). Every other mark is an unseen node
+    /// with no hitbox, so screen readers and the driver still find it.
     pub(super) fn render_rail(
         &self,
         geometry: &RailGeometry,
@@ -428,6 +429,33 @@ impl SessionView {
         .bottom_0()
         .map(|d| if left { d.left_0() } else { d.right(px(2.)) })
         .w(px(16.));
+        // The marks the mouse is not on: nodes without a hitbox or a look,
+        // jumping to their message on an accessibility click only.
+        let glide = cx.entity().downgrade();
+        let unseen = rail_marks
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| Some(*at) != hovered)
+            .filter_map(|(at, mark)| {
+                let (ix, text) = marks.get(mark.last)?.clone();
+                let glide = glide.clone();
+                Some(
+                    side(div())
+                        .id(("rail-mark", ix))
+                        .role(Role::Button)
+                        .aria_label(text)
+                        .aria_toggled((Some(at) == active).into())
+                        .absolute()
+                        .top(px(mark.y))
+                        .w(px(16.))
+                        .h(px(9.))
+                        .mt(px(-4.))
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                            let _ = glide.update(cx, |this, cx| this.glide_to_item(ix, cx));
+                        })
+                        .test_support(),
+                )
+            });
         let pointed = hovered.and_then(|at| {
             let mark = rail_marks[at];
             let (ix, text) = marks.get(mark.last)?.clone();
@@ -482,6 +510,7 @@ impl SessionView {
                 .child(thumb)
                 .children(follow)
                 .child(painted)
+                .children(unseen)
                 .children(pointed)
                 .into_any_element(),
         )

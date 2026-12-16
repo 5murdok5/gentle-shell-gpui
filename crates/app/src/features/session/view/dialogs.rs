@@ -200,6 +200,7 @@ impl SessionView {
                                 .small()
                                 .when(primary, |b| b.primary())
                                 .selected(selected)
+                                .when(selected, |b| b.aria_active_descendant())
                                 .label(option.clone())
                                 .on_click(choose),
                         );

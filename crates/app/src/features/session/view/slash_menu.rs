@@ -1,5 +1,6 @@
 //! The `/` command menu over the composer.
 
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -282,6 +283,7 @@ impl SessionView {
                                                     },
                                                 ))
                                                 .test_support()
+                                                .a11y_disabled(pending)
                                         },
                                     )),
                             )

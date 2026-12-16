@@ -3,7 +3,7 @@
 //! choices live in `browser::external`; the browsers found here come from
 //! `platform::browsers`.
 
-use gentle_core::web_browsers::{AgentPages, SYSTEM_DEFAULT, WebBrowser};
+use gentle_core::web_browsers::{AgentPages, WebBrowser};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -112,7 +112,7 @@ impl SettingsView {
             .children(choices.into_iter().enumerate().map(|(ix, choice)| {
                 let selected = choice.map(|b| b.id) == chosen.map(|b| b.id);
                 let label = match choice {
-                    None => SYSTEM_DEFAULT.to_string(),
+                    None => language::text(cx, "settings.devices.browser.system_default"),
                     Some(browser) if missing(browser) => format!(
                         "{} ({})",
                         browser.name,

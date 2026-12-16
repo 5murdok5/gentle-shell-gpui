@@ -13,6 +13,7 @@ use gentle_core::genui::checklist::{Change, Checklist, Item, Run, Status};
 use gentle_core::genui::edits::{Editable as _, Edits};
 use gentle_core::genui::kanban::drop_index;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -860,11 +861,19 @@ impl PanelView {
             Status::Skipped => (IconName::Ban, ui::faint()),
             Status::Pending => (IconName::Circle, ui::faint()),
         };
+        // A fresh check pops in: a wrapper grows it, so the check itself
+        // keeps its observation and disabled state through the animation.
+        let pop = animate && item.done;
         let check = div()
             .id(SharedString::from(format!("genui-item-check-{}", item.id)))
             .debug_selector(move || check_selector)
-            .size(rems(18. / 16.))
-            .flex_shrink_0()
+            .map(|d| {
+                if pop {
+                    d.size_full()
+                } else {
+                    d.size(rems(18. / 16.)).flex_shrink_0()
+                }
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -878,10 +887,14 @@ impl PanelView {
                 Toggled::True
             } else {
                 Toggled::False
-            });
-        // A fresh check pops in.
-        let check = if animate && item.done {
-            check
+            })
+            .test_support()
+            .a11y_disabled(locked);
+        let check = if pop {
+            div()
+                .flex_shrink_0()
+                .size(rems(18. / 16.))
+                .child(check)
                 .with_animation(
                     SharedString::from(format!("genui-item-done-{}", item.id)),
                     Animation::new(std::time::Duration::from_millis(260)),
@@ -893,7 +906,7 @@ impl PanelView {
                 )
                 .into_any_element()
         } else {
-            check.test_support().into_any_element()
+            check.into_any_element()
         };
         let progress = (!item.items.is_empty()).then(|| {
             let done = item.items.iter().filter(|i| i.done).count();

@@ -392,6 +392,9 @@ impl PanelView {
             );
 
         let sort = s.sort.clone();
+        let sorted_ascending = language::text(cx, "genui.table.sorted_ascending");
+        let sorted_descending = language::text(cx, "genui.table.sorted_descending");
+        let unsorted = language::text(cx, "genui.table.unsorted");
         let header = h_flex()
             .h(rems(HEAD_H / 16.))
             .px_3()
@@ -413,19 +416,29 @@ impl PanelView {
             })
             .children(table.columns.iter().enumerate().map(|(i, column)| {
                 let key = column.key.clone();
-                let arrow = sort.as_ref().filter(|s| s.column == column.key).map(|s| {
-                    if s.descending {
+                let descending = sort
+                    .as_ref()
+                    .filter(|s| s.column == column.key)
+                    .map(|s| s.descending);
+                let arrow = descending.map(|descending| {
+                    if descending {
                         IconName::ArrowDown
                     } else {
                         IconName::ArrowUp
                     }
                 });
+                let sort_state = match descending {
+                    Some(true) => &sorted_descending,
+                    Some(false) => &sorted_ascending,
+                    None => &unsorted,
+                };
                 let selector = format!("genui-th-{}", column.key);
                 h_flex()
                     .id(("genui-th", i))
                     .debug_selector(move || selector)
                     .role(Role::Button)
                     .aria_label(column.label.clone())
+                    .aria_description(sort_state.clone())
                     .map(|d| sized(d, column.kind, flexible))
                     .gap_1()
                     .cursor_pointer()
@@ -640,7 +653,7 @@ impl PanelView {
                 .hover(|d| d.text_color(ui::fg()))
                 .child(Icon::new(IconName::MessageSquare).xsmall())
                 .role(Role::Button)
-                .aria_label(ask_tip.clone())
+                .aria_label(language::text(cx, "genui.table.ask_row_named").replace("{}", &label))
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(ask_tip.clone()).build(window, cx)
                 })
@@ -652,6 +665,7 @@ impl PanelView {
         );
         let place = self.glides.at(&row.id);
         let element = motion::placed(element, place);
+        let element = element.test_support();
         if animate && selected {
             // The selection washes in.
             element
@@ -662,7 +676,7 @@ impl PanelView {
                 )
                 .into_any_element()
         } else {
-            element.test_support().into_any_element()
+            element.into_any_element()
         }
     }
 

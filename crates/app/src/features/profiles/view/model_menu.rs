@@ -187,7 +187,8 @@ impl ProfilesView {
     ) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let open = self.model_menu.as_deref() == Some(key);
-        let current = self.row_model(key);
+        // `None` when the agents differ: then no row is the chosen one.
+        let current = self.current_value(key, |e| &e.model).ok();
         // Only the open picker builds its rows.
         let rows = if open {
             self.model_rows(cx)
@@ -250,7 +251,7 @@ impl ProfilesView {
                     let (title, detail, icon, chosen): (SharedString, Option<SharedString>, _, _) =
                         match pick {
                             Pick::Inherit => {
-                                (inherit.clone().into(), None, None, current.is_none())
+                                (inherit.clone().into(), None, None, current == Some(None))
                             }
                             Pick::Model(i) => {
                                 let model = &models[i];
@@ -258,7 +259,8 @@ impl ProfilesView {
                                     model.name.clone().into(),
                                     Some(model.id.clone().into()),
                                     None,
-                                    current.as_deref() == Some(model.route_id().as_str()),
+                                    current.as_ref().and_then(Option::as_deref)
+                                        == Some(model.route_id().as_str()),
                                 )
                             }
                             Pick::Custom => (

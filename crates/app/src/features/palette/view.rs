@@ -334,6 +334,25 @@ impl Render for PaletteView {
         if empty {
             list = list.child(self.render_empty(cx));
         }
+        // Enter and Escape finish a rename in progress (`press_enter`,
+        // `press_escape`), so their controls say so.
+        let renaming = self.renaming.is_some();
+        let enter_label = language::text(
+            cx,
+            if renaming {
+                "palette.footer.rename"
+            } else {
+                "palette.footer.run"
+            },
+        );
+        let escape_label = language::text(
+            cx,
+            if renaming {
+                "palette.footer.cancel_rename"
+            } else {
+                "palette.footer.close"
+            },
+        );
         let panel = v_flex()
             .id("palette")
             .w(rems(680. / 16.))
@@ -367,7 +386,7 @@ impl Render for PaletteView {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
-                            .tooltip(language::text(cx, "palette.footer.close"))
+                            .tooltip(escape_label.clone())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
                             ),
@@ -400,7 +419,7 @@ impl Render for PaletteView {
                             ),
                             ui::hint(
                                 [ui::key_button("palette-run", "↵")
-                                    .aria_label(language::text(cx, "palette.footer.run"))
+                                    .aria_label(enter_label)
                                     .debug_selector(|| "palette-run".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.press_enter(window, cx)
@@ -421,7 +440,7 @@ impl Render for PaletteView {
                     )
                     .child(ui::hint(
                         [ui::key_button("palette-close", "esc")
-                            .aria_label(language::text(cx, "palette.footer.close"))
+                            .aria_label(escape_label)
                             .debug_selector(|| "palette-esc".into())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),

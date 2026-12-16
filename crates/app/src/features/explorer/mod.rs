@@ -771,6 +771,7 @@ impl ExplorerView {
             cx,
         )
         .aria_label(name.clone())
+        .aria_description(parent.clone())
         .child(
             Icon::new(IconName::FolderClock)
                 .small()

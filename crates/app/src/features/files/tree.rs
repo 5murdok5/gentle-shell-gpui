@@ -1811,6 +1811,7 @@ impl FileTreeView {
             })
             .role(Role::TreeItem)
             .aria_label(entry.name.clone())
+            .aria_level(row.depth + 1)
             .aria_selected(selected)
             .when(entry.is_dir, |d| d.aria_expanded(open))
             .child(
@@ -1944,21 +1945,30 @@ impl FileTreeView {
             };
             empty_state(IconName::FolderOpen, text).into_any_element()
         } else {
-            uniform_list(
-                "file-tree-rows",
-                self.rows.len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                    let rows = this.rows.clone();
-                    rows[range]
-                        .iter()
-                        .map(|row| this.render_row(row, cx).test_support())
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .size_full()
-            .p_1p5()
-            .track_scroll(&self.scroll)
-            .into_any_element()
+            // `UniformList` takes no role, so a node around it holds the
+            // rows as one tree; each row says its depth with its level.
+            div()
+                .id("file-tree")
+                .role(Role::Tree)
+                .aria_label(language::text(cx, "files.tree.tab.files"))
+                .size_full()
+                .child(
+                    uniform_list(
+                        "file-tree-rows",
+                        self.rows.len(),
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            let rows = this.rows.clone();
+                            rows[range]
+                                .iter()
+                                .map(|row| this.render_row(row, cx).test_support())
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full()
+                    .p_1p5()
+                    .track_scroll(&self.scroll),
+                )
+                .into_any_element()
         };
         // Over the rows the root shows: why it couldn't be listed again, or
         // that they are only its first entries.

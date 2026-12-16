@@ -5,6 +5,7 @@
 use crate::shared::button::ActionButton;
 use gentle_core::docs::Standing;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -267,6 +268,7 @@ impl DocsView {
                 })
                 .when(!ready, |d| d.opacity(0.6))
                 .test_support()
+                .a11y_disabled(!ready)
                 .into_any_element();
         }
         let typed = !self.name.read(cx).value().trim().is_empty();

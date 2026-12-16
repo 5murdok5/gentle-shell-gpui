@@ -924,6 +924,7 @@ impl RefsView {
         )
         .role(Role::Button)
         .aria_label(title.clone())
+        .aria_description(w.path.display().to_string())
         .cursor_pointer()
         .on_click(cx.listener({
             let tree = tree.clone();

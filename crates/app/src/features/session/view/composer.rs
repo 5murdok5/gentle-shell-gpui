@@ -316,6 +316,7 @@ impl SessionView {
                         })
                     })
                     .test_support()
+                    .a11y_disabled(auto.is_none() || !ready)
                     .into_any_element(),
             ]);
             let toggle_details = weak.clone();
