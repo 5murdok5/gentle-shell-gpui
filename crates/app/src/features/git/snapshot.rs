@@ -91,13 +91,18 @@ impl Observation {
         let Some(scope) = &self.scope else {
             return false;
         };
+        // Git can spell the root differently from the opened path. Either
+        // prefix only nominates a child for still_covers, never proves identity.
         !cwd.is_remote()
             && !scope.is_remote()
-            && cwd.strip_prefix(scope.path()).is_ok_and(|rest| {
-                !rest.as_os_str().is_empty()
-                    && rest
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            && !self.cwd.is_remote()
+            && [scope, &self.cwd].into_iter().any(|parent| {
+                cwd.strip_prefix(parent.path()).is_ok_and(|rest| {
+                    !rest.as_os_str().is_empty()
+                        && rest
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                })
             })
     }
 

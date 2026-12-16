@@ -794,7 +794,7 @@ impl SessionView {
         .detach();
     }
 
-    /// Nominate a prior match or a child whose root lookup failed. Only the
+    /// Nominate a prior match or a child with missing or changed scope. Only the
     /// background check can confirm its inventory. Even an unchanged snapshot
     /// must advance freshness so a delayed direct scan cannot replace it.
     pub(crate) fn sidebar_git_candidate(
@@ -814,8 +814,10 @@ impl SessionView {
             return None;
         }
         let candidate = match &self.git.observed {
-            Some(old) => old.cwd == cwd && old.same_inventory(read),
-            None => read.snapshot.is_some() && read.has_child_in_scope(&cwd),
+            Some(old) if old.cwd != cwd || old.top != read.top => false,
+            Some(old) if old.same_inventory(read) => true,
+            // The parent's first index can replace a child's private scope.
+            _ => read.snapshot.is_some() && read.has_child_in_scope(&cwd),
         };
         (candidate && read.matches_backend(&cwd)).then_some(cwd)
     }

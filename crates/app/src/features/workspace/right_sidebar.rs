@@ -1010,11 +1010,13 @@ mod history_refresh_tests {
     #[gpui_kit::test]
     fn files_updates_review_counts_after_missing_child_identity(cx: &mut TestAppContext) {
         let scratch = crate::TestDir::new();
-        // Use the same spelling as Git even when the temp directory is a symlink.
-        #[cfg(unix)]
-        let root = scratch.0.canonicalize().unwrap().join("app");
-        #[cfg(not(unix))]
         let root = scratch.0.join("app");
+        // Git reports the physical spelling, not necessarily the opened path.
+        #[cfg(windows)]
+        let root = {
+            std::fs::create_dir(&root).unwrap();
+            scratch.0.join("APP")
+        };
         // The child's first root lookup fails before the repository exists.
         let (workspace, mut cx) = workspace_with_child(cx, &root);
         let (tree, child) = workspace.read_with(&cx, |ws, _| {
@@ -1026,6 +1028,27 @@ mod history_refresh_tests {
         }
         std::fs::write(root.join("external.txt"), "new").unwrap();
         let poll = git::observe(&Folder::here(&root), None).unwrap();
+        assert_eq!(poll.snapshot.as_ref().unwrap().files.len(), 1);
+        assert!(poll.still_covers(&Folder::here(root.join("package"))));
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_when_parent_gains_an_index(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = Folder::here(&scratch.0);
+        git::run(&root, &["init", "-q"]).unwrap();
+        std::fs::write(scratch.0.join("external.txt"), "new").unwrap();
+        let (workspace, mut cx) = workspace_with_child(cx, &scratch.0);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+
+        git::run(&root, &["add", "external.txt"]).unwrap();
+        let poll = git::observe(&root, None).unwrap();
         tree.update(&mut cx, |_, cx| cx.emit(poll));
         cx.run_until_parked();
         child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
