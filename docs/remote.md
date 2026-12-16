@@ -4,7 +4,7 @@ How Gentle Shell Desktop runs agents in a `gentle-shell-server` that outlives th
 
 ## Quick start: your phone in five minutes
 
-Your phone talks to one machine, the **host**, which reaches every other machine for you. Pick an always-on one (a Linux mini PC, a home server, a Mac that stays awake); this computer works too. On Windows, it can be the first host only when no other host or server is configured and you stay signed in ([why](#windows-a-machine-to-reach-not-one-to-rely-on-while-youre-away)).
+Your phone talks to one machine, the **host**, which reaches every other machine for you. Pick an always-on one (a Linux mini PC, a home server, a Mac that stays awake); this computer works too. On Windows, it can be the first host only when no other host or server is configured and you stay signed in with the PC awake ([why](#windows-a-machine-to-reach-not-one-to-rely-on-while-youre-away)).
 
 1. **Tailscale everywhere.** Install [Tailscale](https://tailscale.com/download) on the host, on each machine with agents and on the phone, all signed in to your account. In the admin console, turn on MagicDNS and HTTPS certificates.
 2. **The server on the host** (Gentle Shell installed and signed in there):
@@ -14,7 +14,9 @@ Your phone talks to one machine, the **host**, which reaches every other machine
    ```
    On Linux, keep it running while you're logged out: `sudo loginctl enable-linger $USER`.
 3. **Every other machine reachable**: in Gentle Shell Desktop, Configuration → Remote access → **Reachable from the tailnet**, or `gentle-shell-server install --tailnet` on a machine without the app.
-4. **Make it the host**: Configuration → Remote access → Machines → **Add a machine** (`tailscale://<host>`), then **Make host** on its row, and switch **Phone access** on.
+4. **Make it the host**:
+   - **macOS or Linux host**: Configuration → Remote access → Machines → **Add a machine** (`tailscale://<host>`), then **Make host** on its row, and switch **Phone access** on.
+   - **Windows host**: Gentle Shell Desktop on that PC runs its server. In Configuration → Remote access → Machines, select **Make host** on **This machine** before adding any server. If you already added your own tailnet address, remove that entry first (the trash button on its row): an added server blocks first-host promotion on Windows. Then switch **Phone access** on under Tailnet. Keep the PC awake and stay signed in to Windows.
 5. **Put it on HTTPS**: run, on the host, the command the page shows, `tailscale serve --bg http://127.0.0.1:47472/<secret>`; on a host without the app, `gentle-shell-server phone-url` prints it. If Tailscale answers *Access denied*, run `sudo tailscale set --operator=$USER` once and try again.
 6. **On the phone**: once step 5's `tailscale serve` runs, open `https://<host>.<tailnet>.ts.net/`, add it to the home screen, and in the **Settings** tab → Notifications switch **Notify this phone** on and **Send a test**. Not the Tailnet card's `tailscale://<host>.<tailnet>.ts.net:47471`: that address is for Gentle Shell on your other devices, and a browser can't open it.
 
@@ -57,6 +59,9 @@ https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/main/docs/remote
    `gentle-shell-server stdio` on the host with the relay's `make_host` and
    `web` messages (docs/integrations.md, "Remote access"). Phone access must
    say it serves.
+   On a Windows host, click Make host on This machine before adding any server
+   (remove an already-added own tailnet address entry first), and keep it awake
+   and signed in.
 5. On the host run `tailscale serve --bg http://127.0.0.1:47472/<prefix>`, the
    prefix read from the server's state folder (`web-prefix`; on Linux
    ~/.local/state/gentle-shell-server, on macOS ~/Library/Application
@@ -213,7 +218,7 @@ Like `rex server tailscale pair`, the server's machine shows its tailnet address
 
 ## Make host
 
-One machine keeps the machine list every computer of the owner shares: the host. Any machine in Remote access → Machines whose server is reached as its owner (this machine, or one added by its SSH or tailnet address) offers **Make host**; a machine paired from a link doesn't (this computer is one of its paired devices there, which may not). A remote Windows machine cannot be promoted. This Windows PC can become the first host only if no other host or server is configured.
+One machine keeps the machine list every computer of the owner shares: the host. Any machine in Remote access → Machines whose server is reached as its owner (this machine, or one added by its SSH or tailnet address) offers **Make host**; a machine paired from a link doesn't (this computer is one of its paired devices there, which may not). A remote Windows machine cannot be promoted. This Windows PC can become the first host only if no other host or server is configured: make it the host before adding any server, and remove an already-added own tailnet address entry first.
 
 ```mermaid
 sequenceDiagram
