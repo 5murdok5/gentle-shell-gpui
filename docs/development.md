@@ -253,6 +253,8 @@ cargo test --workspace --locked
 
 CI runs clippy and the tests on macOS, Linux and Windows, but **not** `cargo fmt --check`: formatting is a local responsibility. `--locked` fails if `Cargo.lock` is out of date; commit the lock together with any dependency change. Clippy runs with `-D warnings`, so a `#[cfg(windows)]` with variables unused on macOS breaks CI on another platform (the existing pattern is `#[cfg_attr(not(windows), allow(unused_mut))]`, `features/setup/mod.rs`).
 
+The app's unit tests have no data folder (`shared/data_dir.rs`): they read the default settings and save nothing, whatever the person running them chose (an interface size of 130 % made layout tests fail). A test that needs one sets `GENTLE_SHELL_GPUI_DATA_DIR`, as `isolated(...)` does. A test that talks to a stand-in server over a socket waits for what crosses it (`next_of`, `redraw_until` on the state it expects) before acting on it: `run_until_parked` does not wait for another thread.
+
 A change to a theme or to `ui::Palette::new` also changes the design-token board (`docs/design-tokens.svg`), and `cargo test` fails until it is regenerated with `UPDATE_DESIGN_TOKENS=1 cargo test -p gentle-shell-gpui --bin gentle-shell-gpui design_tokens`; commit the new board with the change (see [`design-system.md#token-board`](design-system.md#token-board)).
 
 [`architecture.md`](architecture.md) also asks for a smoke test of the changed path; do it in an isolated environment.

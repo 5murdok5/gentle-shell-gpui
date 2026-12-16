@@ -1545,6 +1545,21 @@ mod tests {
         })
     }
 
+    /// Whether the daily work of each of `bots` on `target` is its server's
+    /// last answer, with no read on its way. The answers cross a socket: a
+    /// sheet opened before they are in reads nothing new.
+    fn daily_answered(cx: &mut VisualTestContext, target: &str, bots: &[&str]) -> bool {
+        cx.update(|_, cx| {
+            crate::features::bots::machine(target, cx).is_some_and(|machine| {
+                bots.iter().all(|bot| {
+                    machine
+                        .bot_daily(bot)
+                        .is_some_and(|daily| daily.rule.is_some() && !daily.is_pending())
+                })
+            })
+        })
+    }
+
     /// `sessions` listed by the server at `relay`, the window drawn with
     /// them (they move the rows below them).
     fn sessions(
@@ -1940,6 +1955,7 @@ mod tests {
         // An answer naming another bot is not this bot's.
         answer(&reads[0], OTHER, json!(null));
         answer(&reads[0], BOT, json!(null));
+        redraw_until(&mut cx, |cx| daily_answered(cx, STUDIO, &[BOT, OTHER]));
 
         let row = format!("bot-{STUDIO}-{BOT}");
         let at = cx.debug_bounds(sel(row)).unwrap().center();
@@ -1951,7 +1967,11 @@ mod tests {
         let read = next_of(&mut cx, &relay, "bot_activation_daily_get");
         assert_eq!(read["botId"], BOT);
         answer(&read, BOT, json!(null));
-        redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-none"));
+        // The list's read already said "none": wait for this one, as Save
+        // sends nothing while a read is on its way.
+        redraw_until(&mut cx, |cx| {
+            daily_answered(cx, STUDIO, &[BOT]) && drawn(cx, "bot-daily-none")
+        });
         assert!(!drawn(&mut cx, "bot-daily-turn-off"));
         // A server that reports no clock takes no time or days.
         assert!(!drawn(&mut cx, "bot-daily-time"));
@@ -2008,6 +2028,7 @@ mod tests {
             let read = next_of(&mut cx, &relay, "bot_activation_daily_get");
             answer(&read, &json!(null), true);
         }
+        redraw_until(&mut cx, |cx| daily_answered(cx, STUDIO, &[BOT, OTHER]));
         let open = |cx: &mut VisualTestContext, bot: &str| {
             let at = cx.debug_bounds(sel(format!("bot-{STUDIO}-{bot}"))).unwrap();
             cx.simulate_mouse_move(at.center(), None, Modifiers::none());
@@ -2368,9 +2389,12 @@ mod tests {
             cx.simulate_keystrokes("escape");
             redraw_until(&mut cx, |cx| !asking(cx));
         }
-        // Each one ended its deletion: a new one goes out.
+        // Each one ended its deletion: a new one goes out, only one. It
+        // crosses a socket: wait for it before counting what else came.
         confirm_deletion(&mut cx, STUDIO, BOT);
-        assert_eq!(deletions(drain(&mut cx, &relay)), 1);
+        let request = next_of(&mut cx, &relay, "bot_delete");
+        assert_eq!(request["botId"], BOT);
+        assert_eq!(deletions(drain(&mut cx, &relay)), 0);
     }
 
     #[gpui_kit::test]
