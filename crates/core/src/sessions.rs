@@ -85,12 +85,127 @@ pub fn session_dir_name(cwd: &Path) -> String {
     format!("--{safe}--")
 }
 
+/// The folder of a project as this computer and as the backend its agents
+/// run on spell it. Pi names the project's session directory and writes the
+/// header's `cwd` from the path it runs in: in a WSL distro opened through
+/// `\\wsl.localhost`, the Linux path, not this computer's. Elsewhere both are
+/// the same and nothing changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectCwds {
+    host: PathBuf,
+    /// The backend's spelling, when it differs from `host`.
+    backend: Option<PathBuf>,
+}
+
+impl ProjectCwds {
+    pub fn new(host: &Path, backend: &crate::backend::Backend) -> Self {
+        let there = backend
+            .path(&host.to_string_lossy())
+            .map(PathBuf::from)
+            .filter(|there| there != host);
+        Self {
+            host: host.to_path_buf(),
+            backend: there,
+        }
+    }
+
+    /// The session directories (under `<agent>/sessions`) the project's
+    /// sessions may be in: this computer's spelling's first.
+    pub fn dir_names(&self) -> Vec<String> {
+        let mut names = vec![session_dir_name(&self.host)];
+        if let Some(there) = &self.backend {
+            let name = session_dir_name(there);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Whether a session header's `cwd` is this project's.
+    pub fn holds(&self, cwd: &Path) -> bool {
+        cwd == self.host || self.backend.as_deref() == Some(cwd)
+    }
+
+    /// `cwd` as this computer opens it: the project's backend spelling
+    /// becomes its host folder; any other path is kept as recorded.
+    pub fn on_host(&self, cwd: PathBuf) -> PathBuf {
+        if self.backend.as_deref() == Some(cwd.as_path()) {
+            self.host.clone()
+        } else {
+            cwd
+        }
+    }
+}
+
 pub fn sort_newest_first(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|a, b| {
         b.modified_ms
             .cmp(&a.modified_ms)
             .then_with(|| b.path.cmp(&a.path))
     });
+}
+
+/// `path` as session files compare: Windows separators and `\\?\` prefixes
+/// unified, `.` and `..` resolved lexically, repeated and trailing separators
+/// dropped. Never touches the disk; callers that can resolve links do so
+/// before choosing.
+fn session_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = crate::paths::normalize(&raw);
+    let (prefix, rest) = if let Some(rest) = normalized.strip_prefix("//") {
+        let mut parts = rest.splitn(3, '/');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        (
+            format!("//{server}/{share}"),
+            parts.next().unwrap_or("").to_string(),
+        )
+    } else {
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+            (drive, normalized[2..].trim_start_matches('/').to_string())
+        } else if let Some(rest) = normalized.strip_prefix('/') {
+            ("/".to_string(), rest.to_string())
+        } else {
+            (String::new(), normalized)
+        }
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|part| *part != "..") {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..");
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let body = parts.join("/");
+    match (prefix.as_str(), body.is_empty()) {
+        ("", _) => body,
+        ("/", true) => "/".to_string(),
+        ("/", false) => format!("/{body}"),
+        (prefix, true) => prefix.to_string(),
+        (prefix, false) => format!("{prefix}/{body}"),
+    }
+}
+
+/// The newest session in `sessions` (already newest first) whose file is not
+/// among `open`, the session files the window's tabs show.
+pub fn newest_not_open<'a>(
+    sessions: &'a [SessionSummary],
+    open: &[PathBuf],
+) -> Option<&'a SessionSummary> {
+    let open: Vec<String> = open.iter().map(|path| session_path_key(path)).collect();
+    sessions
+        .iter()
+        .find(|session| !open.contains(&session_path_key(&session.path)))
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date.
@@ -250,9 +365,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        SessionSummary, file_session_id, listed_matches, listed_title, parse_iso_ms, project_name,
-        relative_time, session_dir_name,
+        ProjectCwds, SessionSummary, file_session_id, listed_matches, listed_title,
+        newest_not_open, parse_iso_ms, project_name, relative_time, session_dir_name,
     };
+    use crate::backend::Backend;
 
     /// A session whose only content is its first message.
     fn session(first_message: Option<&str>) -> SessionSummary {
@@ -267,6 +383,142 @@ mod tests {
             truncated: false,
             model: None,
         }
+    }
+
+    fn summary_at(path: &str, id: &str) -> SessionSummary {
+        SessionSummary {
+            path: PathBuf::from(path),
+            id: id.to_string(),
+            cwd: PathBuf::from("/w"),
+            name: None,
+            first_message: Some(id.to_string()),
+            modified_ms: 0,
+            message_count: 1,
+            truncated: false,
+            model: None,
+        }
+    }
+
+    /// The "Continue last session" choice: newest listed session whose file
+    /// is not open in a tab; none when there is none left.
+    #[test]
+    fn continue_last_session_picks_the_newest_not_open() {
+        let sessions = vec![
+            summary_at("/s/--w--/new.jsonl", "new"),
+            summary_at("/s/--w--/mid.jsonl", "mid"),
+            summary_at("/s/--w--/old.jsonl", "old"),
+        ];
+        fn id(found: Option<&SessionSummary>) -> Option<&str> {
+            found.map(|s| s.id.as_str())
+        }
+        assert_eq!(id(newest_not_open(&sessions, &[])), Some("new"));
+        assert_eq!(
+            id(newest_not_open(
+                &sessions,
+                &[PathBuf::from("/s/--w--/new.jsonl")]
+            )),
+            Some("mid")
+        );
+        assert_eq!(
+            id(newest_not_open(
+                &sessions,
+                &[
+                    PathBuf::from("/s/--w--/new.jsonl"),
+                    PathBuf::from("/s/--w--/mid.jsonl"),
+                ]
+            )),
+            Some("old")
+        );
+        assert_eq!(
+            newest_not_open(
+                &sessions,
+                &[
+                    PathBuf::from("/s/--w--/new.jsonl"),
+                    PathBuf::from("/s/--w--/mid.jsonl"),
+                    PathBuf::from("/s/--w--/old.jsonl"),
+                ]
+            ),
+            None
+        );
+        assert_eq!(newest_not_open(&[], &[]), None);
+    }
+
+    /// The same session file counts as open however its path is spelled with
+    /// `.` or `..`; a different file with a similar name stays available.
+    #[test]
+    fn continue_last_session_compares_spellings_of_the_same_file() {
+        let sessions = vec![
+            summary_at("/s/--w--/sub/../new.jsonl", "new"),
+            summary_at("/s/--w--/old.jsonl", "old"),
+        ];
+        for open in [
+            "/s/--w--/new.jsonl",
+            "/s/--w--/./new.jsonl",
+            "/s/--w--/sub/../new.jsonl",
+        ] {
+            assert_eq!(
+                newest_not_open(&sessions, &[PathBuf::from(open)]).map(|s| s.id.as_str()),
+                Some("old"),
+                "{open}"
+            );
+        }
+        assert_eq!(
+            newest_not_open(&sessions, &[PathBuf::from("/s/--w--/new.jsonl.bak")])
+                .map(|s| s.id.as_str()),
+            Some("new")
+        );
+        // Windows spellings of one file compare equal too, on every system.
+        let windows = vec![summary_at(r"C:\w\sub\..\new.jsonl", "new")];
+        assert_eq!(
+            newest_not_open(&windows, &[PathBuf::from("c:/w/new.jsonl")]),
+            None
+        );
+    }
+
+    /// A folder on this computer whose agents run here (or through a
+    /// command, which sees the same path) has one project directory, the one
+    /// Pi names from that path: listing stays exactly as it was.
+    #[test]
+    fn a_native_project_keeps_its_one_directory() {
+        let host = Path::new("/work/proj");
+        for backend in [
+            Backend::Local,
+            Backend::Command {
+                prefix: vec!["orb".into()],
+            },
+        ] {
+            let project = ProjectCwds::new(host, &backend);
+            assert_eq!(project.dir_names(), [session_dir_name(host)]);
+            assert!(project.holds(host));
+            assert!(!project.holds(Path::new("/work/other")));
+            assert_eq!(project.on_host(host.to_path_buf()), host);
+        }
+    }
+
+    /// A WSL folder opened through `\\wsl.localhost`: Pi runs in the distro,
+    /// so it names the project and writes the header from the Linux path.
+    /// Both spellings are listed and matched, and a session recorded with the
+    /// Linux path reads back as the host folder the app opens tabs in.
+    #[test]
+    fn a_wsl_project_is_found_under_the_path_pi_sees_there() {
+        let host = Path::new(r"\\wsl.localhost\Ubuntu\home\me\proj");
+        let backend = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let project = ProjectCwds::new(host, &backend);
+        assert_eq!(
+            project.dir_names(),
+            [session_dir_name(host), "--home-me-proj--".to_string()]
+        );
+        assert!(project.holds(host));
+        assert!(project.holds(Path::new("/home/me/proj")));
+        assert!(!project.holds(Path::new("/home/me/other")));
+        assert_eq!(project.on_host(PathBuf::from("/home/me/proj")), host);
+        // A session of another folder keeps the cwd it was recorded with.
+        assert_eq!(
+            project.on_host(PathBuf::from("/home/me/other")),
+            Path::new("/home/me/other")
+        );
     }
 
     /// S9: a session's title is what the person typed, never the

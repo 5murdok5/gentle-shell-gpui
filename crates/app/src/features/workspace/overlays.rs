@@ -263,6 +263,7 @@ impl Workspace {
             PaletteAction::UnsplitTab => self.unsplit_tab(window, cx),
             PaletteAction::ClosePane => self.on_close_pane(&ClosePane, window, cx),
             PaletteAction::ReopenClosed => self.reopen_closed(window, cx),
+            PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
@@ -1009,15 +1010,23 @@ impl Workspace {
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
-    fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
+    pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
         let mut open: Vec<OpenTab> = self
             .panes
             .values()
             .filter_map(|pane| match &pane.session {
-                Some(session) => session.read(cx).session_file().map(|file| OpenTab {
-                    file,
-                    session: Some(session.clone()),
-                }),
+                Some(session) => {
+                    let file = {
+                        let agent = session.read(cx);
+                        agent
+                            .session_file()
+                            .or_else(|| agent.launching_session().cloned())
+                    };
+                    file.map(|file| OpenTab {
+                        file,
+                        session: Some(session.clone()),
+                    })
+                }
                 None => pane.session_file.clone().map(|file| OpenTab {
                     file,
                     session: None,
@@ -1611,6 +1620,36 @@ mod tests {
             assert!(ws.overlay.is_none());
             ws.run_palette_action(PaletteAction::Screen(Screen::Resume), window, cx);
             assert!(matches!(ws.overlay, Some((Overlay::Sessions(_), _))));
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tab still launching a resume (its pending session already taken,
+    /// its backend not up yet) counts its conversation as open, so Continue
+    /// last session and the Sessions screen's guards skip it.
+    #[gpui::test]
+    fn a_tab_launching_a_resume_counts_its_conversation_as_open(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-launching-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let folder = root.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            let conversation = folder.join("conversation.jsonl");
+            let pane = ws.new_agent_pane(folder, None, None, false, window, cx);
+            let session = ws.panes[&pane].session.clone().unwrap();
+            let open = |ws: &Workspace, cx: &mut gpui_kit::Context<Workspace>| {
+                ws.open_conversations(cx)
+                    .into_iter()
+                    .map(|tab| tab.file)
+                    .collect::<Vec<_>>()
+            };
+            assert!(open(ws, cx).is_empty(), "a fresh tab shows no conversation");
+            session.update(cx, |s, _| s.launching_for_test(conversation.clone()));
+            assert_eq!(session.read(cx).session_file(), None);
+            assert_eq!(open(ws, cx), [conversation]);
         });
         std::fs::remove_dir_all(&root).unwrap();
     }

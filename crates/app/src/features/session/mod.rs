@@ -1068,6 +1068,32 @@ impl SessionView {
             .or_else(|| self.session_file.clone())
     }
 
+    /// The conversation a start is launching to resume, while that launch is
+    /// in flight: kept after `pending_session` is taken so open-tab checks
+    /// still see it until `session_file` takes over (or the launch fails).
+    ///
+    /// A launch is in flight only while the backend is `Starting`: once it is
+    /// up, failed, exited or never started (its folder gone), or its launch
+    /// task was dropped and the tab left without a backend, the tab is not
+    /// launching anything, whatever the field still holds. Checking the
+    /// status here is the one place that covers every way a launch ends, so
+    /// a path that abandons one can't leave the conversation counted as open.
+    pub(crate) fn launching_session(&self) -> Option<&PathBuf> {
+        matches!(self.backend.status, state::BackendStatus::Starting)
+            .then_some(self.backend.launching_session.as_ref())
+            .flatten()
+    }
+
+    /// Put the tab in the middle of a resume launch of `path`, as `start`
+    /// leaves it once it has taken `pending_session` and before the backend
+    /// answers: for tests of what the window sees meanwhile.
+    #[cfg(test)]
+    pub(crate) fn launching_for_test(&mut self, path: PathBuf) {
+        self.backend.pending_session = None;
+        self.backend.status = state::BackendStatus::Starting;
+        self.backend.launching_session = Some(path);
+    }
+
     /// The conversation file its running backend has open now: `None`
     /// while the backend is not up or is still switching to another one.
     /// Renaming that file goes through `set_session_name` ([`Self::rename`]),

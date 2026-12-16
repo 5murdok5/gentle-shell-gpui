@@ -535,6 +535,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_pane)))
             .on_action(cx.listener(Self::on_close_pane))
             .on_action(cx.listener(Self::behind_screen(Self::on_reopen_closed)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_continue_last_session)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_next_pane)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_prev_pane)))
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
