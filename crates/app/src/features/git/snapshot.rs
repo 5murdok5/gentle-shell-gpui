@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
+use gentle_core::backend::Backend;
 use gentle_core::git::status::{GitSnapshot, parse_numstat, parse_status};
 use pi_rpc::file_cache::{FileCache, Stamp};
 
@@ -24,7 +25,7 @@ pub fn snapshot(cwd: &Folder) -> Option<Arc<GitSnapshot>> {
 
 #[cfg(test)]
 pub(crate) fn hold_inventory(top: Folder, old: Arc<GitSnapshot>) -> std::thread::JoinHandle<()> {
-    let key = Worktree(top.clone(), Some(crate::features::backend::for_tab(&top)));
+    let key = Worktree(top.clone(), inventory_backend(&top));
     let (started, ready) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         INVENTORIES.read(key.clone(), top.clone(), None, || {
@@ -49,7 +50,7 @@ pub(crate) struct Observation {
     pub top: Folder,
     pub started: Instant,
     pub snapshot: Option<Arc<GitSnapshot>>,
-    backend: Option<gentle_core::backend::Backend>,
+    backend: Option<Backend>,
     // Metadata lookup can fail after Git has already resolved the root.
     scope: Option<Folder>,
 }
@@ -61,7 +62,7 @@ impl Observation {
             top,
             started,
             snapshot: None,
-            backend: (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd)),
+            backend: inventory_backend(cwd),
             scope: None,
         }
     }
@@ -81,38 +82,37 @@ impl Observation {
     }
 
     pub fn matches_backend(&self, cwd: &Folder) -> bool {
-        self.backend == (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd))
+        self.backend == inventory_backend(cwd)
     }
 }
 
 /// A resolved root and a failed inventory are different from no repository.
 pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
     let requested = Instant::now();
+    let backend = inventory_backend(cwd);
     let top = super::toplevel_with(cwd, git)?;
     // A freshly initialized parent of a folder of projects can encompass
     // the whole workspace. Keep indexed and committed monorepos whole.
+    // Remote repositories retain their whole-tree scope: the index is not
+    // on this computer and the exec transport only needs Git commands.
     let unindexed = if !cwd.is_remote() && top != *cwd {
-        let failed = || Observation::unresolved_scope(cwd, top.clone(), requested);
-        let Ok(metadata) = top.join(".git").metadata() else {
-            return Some(failed());
+        let Some(indexed) = has_index(cwd) else {
+            return Some(Observation::unresolved_scope(cwd, top, requested));
         };
-        // A linked worktree has a .git file, not a directory.
-        if metadata.is_dir() {
-            let Ok(indexed) = top.join(".git/index").try_exists() else {
-                return Some(failed());
-            };
-            !indexed
-        } else {
-            false
-        }
+        !indexed
     } else {
         false
     };
     let scope = if unindexed { cwd } else { &top };
-    let backend = (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd));
     let root = Worktree(top.clone(), backend.clone());
     let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, || {
-        scan(scope, &top, unindexed).map(Arc::new)
+        // Scope is a sharing key, not a launch directory. Resolving a WSL
+        // path to a mounted drive can change which backend host paths select.
+        if inventory_backend(cwd) != backend {
+            return None;
+        }
+        let result = scan(cwd, &top, unindexed)?;
+        (inventory_backend(cwd) == backend).then(|| Arc::new(result))
     });
     Some(Observation {
         cwd: cwd.clone(),
@@ -129,28 +129,49 @@ fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
     (code == 0).then_some(stdout)
 }
 
-fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
-    // Both queries succeed on an unborn branch. A failed or truncated read
-    // must never mean detached HEAD or permission to skip the HEAD diff.
-    let name = git(cwd, &["branch", "--show-current"])?;
-    let name = name.trim();
-    let branch = (!name.is_empty()).then(|| name.to_owned());
-    let unborn = if let Some(branch) = &branch {
-        let reference = format!("refs/heads/{branch}");
-        // A pattern also matches refs below it (e.g. main/topic for main).
-        git(
-            cwd,
-            &[
-                "for-each-ref",
-                "--count=1",
-                "--format=%(refname)",
-                &reference,
-            ],
-        )?
-        .trim_end()
-            != reference
+// Match backend::git's local fallback for folders unreachable by the choice.
+fn inventory_backend(cwd: &Folder) -> Option<Backend> {
+    if cwd.is_remote() {
+        return None;
+    }
+    let choice = crate::features::backend::for_tab(cwd);
+    Some(if choice.path(&cwd.to_string_lossy()).is_some() {
+        choice
     } else {
-        false
+        Backend::Local
+    })
+}
+
+fn has_index(cwd: &Folder) -> Option<bool> {
+    // Git accounts for gitfiles, linked worktrees, GIT_DIR and GIT_INDEX_FILE.
+    // Older versions can report a path relative to the invoking directory.
+    let path = git(cwd, &["rev-parse", "--git-path", "index"])?;
+    let path = path.trim_end_matches(['\r', '\n']);
+    if path.is_empty() {
+        return None;
+    }
+    cwd.join(super::printed_path(cwd, path).path())
+        .try_exists()
+        .ok()
+}
+
+fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
+    // Git 2.20: --revs-only omits an unborn HEAD, while a detached HEAD
+    // resolves to the literal HEAD. Never interpret a failed read as either.
+    let head = git(
+        cwd,
+        &["rev-parse", "--symbolic-full-name", "--revs-only", "HEAD"],
+    )?;
+    let unborn = head.trim().is_empty();
+    let branch = match head.trim() {
+        "HEAD" => None,
+        "" => Some(
+            git(cwd, &["symbolic-ref", "HEAD"])?
+                .trim()
+                .strip_prefix("refs/heads/")?
+                .to_owned(),
+        ),
+        name => Some(name.strip_prefix("refs/heads/")?.to_owned()),
     };
     let mut args = vec![
         "--no-optional-locks",
@@ -168,6 +189,8 @@ fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
     let mut diff = vec![
         "-c",
         "diff.autoRefreshIndex=false",
+        "-c",
+        "diff.relative=false",
         "diff",
         "--numstat",
         "-z",
@@ -238,6 +261,64 @@ mod tests {
         assert_eq!(scoped.files[0].path, "opened/new.txt");
         assert_eq!(scoped.files[0].added, Some(2));
         assert_eq!(whole.files.len(), 2);
+    }
+
+    #[test]
+    fn separate_git_dir_scopes_only_until_the_index_exists() {
+        let base = std::env::temp_dir().join(format!(
+            "gpui-separate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let top = Folder::here(base.join("repo"));
+        let opened = top.at(top.join("opened"));
+        std::fs::create_dir_all(opened.path()).unwrap();
+        super::super::run(&top, &["init", "-q", "--separate-git-dir", "../meta"]).unwrap();
+        std::fs::write(top.join("outside.txt"), "outside\n").unwrap();
+        std::fs::write(opened.join("new.txt"), "inside\n").unwrap();
+        let scoped = snapshot(&opened).unwrap();
+        super::super::run(&opened, &["add", "new.txt"]).unwrap();
+        let indexed = snapshot(&opened).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+        assert_eq!(scoped.files.len(), 1);
+        assert_eq!(scoped.files[0].path, "opened/new.txt");
+        assert_eq!(indexed.files.len(), 2);
+        assert!(indexed.files.iter().any(|f| f.path == "outside.txt"));
+    }
+
+    #[test]
+    fn detached_inventory_uses_the_opened_folder_and_portable_git_queries() {
+        let Some(top) = super::super::tests::stat_dirty_repo("detached") else {
+            return;
+        };
+        super::super::run(&top, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
+        let (machine, heard) = super::super::tests::played_machine(true);
+        let opened = Folder::on(machine, top.join("nested"));
+        std::fs::create_dir(opened.path()).unwrap();
+        let detached = snapshot(&opened).unwrap();
+        std::fs::remove_dir_all(top.path()).unwrap();
+        assert_eq!(detached.branch, None);
+        assert_eq!(detached.files.len(), 2);
+        let edit = detached
+            .files
+            .iter()
+            .find(|f| f.path == "edit.txt")
+            .unwrap();
+        assert_eq!((edit.added, edit.removed), (Some(2), Some(1)));
+        for exec in heard.lock().unwrap().iter() {
+            assert_eq!(exec["cwd"], opened.to_string_lossy().as_ref());
+            assert_eq!(exec["argv"][0], "git");
+            assert!(
+                !exec["argv"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|arg| arg == "--show-current")
+            );
+        }
     }
 
     #[test]
