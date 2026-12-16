@@ -59,43 +59,42 @@ fn open(cx: &mut TestAppContext) -> Harness {
     cx.update(gpui_kit::init);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let log = seen.clone();
-    let mut surface = None;
-    let window = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(1100.), px(720.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    let snapshot = Snapshot {
-                        id: "ui-1".into(),
-                        version: 1,
-                        kind: "diagram".into(),
-                        title: "Checkout".into(),
-                        spec: spec(),
-                        closed: false,
-                    };
-                    let view = cx.new(|cx| DiagramView::new(&snapshot, cx));
-                    surface = Some(view.clone());
-                    cx.new(|cx| Host {
-                        _events: cx.subscribe(&view, move |_, _, event: &DiagramEvent, _| {
-                            log.borrow_mut().push(Seen::from(event))
-                        }),
-                        view,
-                    })
-                },
-            )
-        })
-        .expect("open the test window")
-        .0;
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1100.), px(720.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let snapshot = Snapshot {
+                    id: "ui-1".into(),
+                    version: 1,
+                    kind: "diagram".into(),
+                    title: "Checkout".into(),
+                    spec: spec(),
+                    closed: false,
+                };
+                let view = cx.new(|cx| DiagramView::new(&snapshot, cx));
+                cx.new(|cx| Host {
+                    _events: cx.subscribe(&view, move |_, _, event: &DiagramEvent, _| {
+                        log.borrow_mut().push(Seen::from(event))
+                    }),
+                    view,
+                })
+            },
+        )
+    });
+    let (window, host) = cx
+        .foreground_executor()
+        .block_test(opening)
+        .expect("open the test window");
     let harness = Harness {
         window,
-        view: surface.expect("the surface was built"),
+        view: cx.read(|cx| host.read(cx).view.clone()),
         seen,
     };
     // The first frame measures the canvas, the second fits the diagram in it.

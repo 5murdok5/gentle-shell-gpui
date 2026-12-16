@@ -23,6 +23,8 @@ pub use login::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
 };
 
+#[cfg(windows)]
+pub use job::child_job;
 pub use job::contain;
 #[cfg(windows)]
 pub use launch::neutral_dir;

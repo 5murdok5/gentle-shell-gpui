@@ -3573,6 +3573,24 @@ impl Server {
         Ok((process, incoming, file.to_owned()))
     }
 
+    fn apply_agent_env(env: &mut Vec<(String, std::ffi::OsString)>, launch: Option<&Launch>) {
+        let Some(launch) = launch else { return };
+        env.extend(
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.into())),
+        );
+        // Derive ownership per child. Older servers reject new launch.env keys.
+        if launch
+            .env
+            .iter()
+            .any(|(key, value)| key == "GENTLE_SHELL_GPUI_INSTANCE" && !value.is_empty())
+        {
+            env.push(("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()));
+        }
+    }
+
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
@@ -3587,14 +3605,7 @@ impl Server {
             None => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
-        if let Some(launch) = launch {
-            spec.env.extend(
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.into())),
-            );
-        }
+        Self::apply_agent_env(&mut spec.env, launch);
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
@@ -4428,6 +4439,33 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_owner_is_only_on_the_desktop_servers_child() {
+        let mut env = vec![("EXISTING".into(), "kept".into())];
+        let original = env.clone();
+        Server::apply_agent_env(&mut env, None);
+        assert_eq!(env, original);
+        let mut launch = Launch::default();
+        launch.env.push(("GENTLE_UI_MODE".into(), "auto".into()));
+        Server::apply_agent_env(&mut env, Some(&launch));
+        assert_eq!(&env[1..], &[("GENTLE_UI_MODE".into(), "auto".into())]);
+        let mut env = original;
+        launch
+            .env
+            .push(("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()));
+        Server::apply_agent_env(&mut env, Some(&launch));
+        assert_eq!(
+            env,
+            vec![
+                ("EXISTING".into(), "kept".into()),
+                ("GENTLE_UI_MODE".into(), "auto".into()),
+                ("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()),
+                ("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()),
+            ]
+        );
+        assert!(!wire::LAUNCH_ENV.contains(&"GENTLE_SHELL_GPUI_GIT_OWNER"));
+    }
 
     #[test]
     fn a_session_works_while_a_subagent_or_job_it_started_runs() {

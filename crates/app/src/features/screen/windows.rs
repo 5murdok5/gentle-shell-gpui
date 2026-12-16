@@ -2,14 +2,13 @@
 //! pictures through `PrintWindow` and GDI, input through `SendInput`. The
 //! process is per-monitor DPI aware, so every coordinate is physical pixels.
 
-use std::io::Cursor;
 use std::path::Path;
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::screen::{Button, Chord, Key, Window};
-use image::RgbaImage;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, STILL_ACTIVE};
+use image::RgbImage;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -38,17 +37,40 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetShellWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PW_RENDERFULLCONTENT, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
+    ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
 /// Visible, titled app windows, frontmost first.
 pub fn windows() -> Result<Vec<Window>, String> {
     dpi_aware();
+    let desktop = unsafe { GetShellWindow() };
+    Ok(top_level()?
+        .into_iter()
+        .filter(|hwnd| *hwnd != desktop && listed(*hwnd))
+        .filter_map(describe)
+        .collect())
+}
+
+/// Window `id` as `windows` would list it, without listing the others;
+/// `None` when it isn't a shown top-level app window.
+pub fn window(id: u64) -> Result<Option<Window>, String> {
+    dpi_aware();
+    let hwnd = HWND(id as usize as *mut _);
+    let shown = unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
+        && hwnd != unsafe { GetShellWindow() }
+        && listed(hwnd);
+    Ok(if shown { describe(hwnd) } else { None })
+}
+
+/// Every top-level window, frontmost first.
+fn top_level() -> Result<Vec<HWND>, String> {
     let mut handles: Vec<HWND> = Vec::new();
     unsafe {
         EnumWindows(
@@ -57,12 +79,7 @@ pub fn windows() -> Result<Vec<Window>, String> {
         )
     }
     .map_err(|e| format!("couldn't list windows: {e}"))?;
-    let desktop = unsafe { GetShellWindow() };
-    Ok(handles
-        .into_iter()
-        .filter(|hwnd| *hwnd != desktop && listed(*hwnd))
-        .filter_map(describe)
-        .collect())
+    Ok(handles)
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -179,8 +196,8 @@ fn hwnd(w: &Window) -> HWND {
 
 // ── Pictures ────────────────────────────────────────────────────────────────
 
-/// A PNG of the window as it draws itself, even when covered.
-pub fn capture_window(w: &Window) -> Result<Vec<u8>, String> {
+/// The window as it draws itself, even when covered.
+pub fn capture_window(w: &Window) -> Result<RgbImage, String> {
     dpi_aware();
     let hwnd = hwnd(w);
     // PrintWindow draws the whole window rect, invisible border included;
@@ -201,16 +218,14 @@ pub fn capture_window(w: &Window) -> Result<Vec<u8>, String> {
         ((frame.right - frame.left) as u32).min(picture.width().saturating_sub(left as u32));
     let height =
         ((frame.bottom - frame.top) as u32).min(picture.height().saturating_sub(top as u32));
-    let cropped =
-        image::imageops::crop_imm(&picture, left as u32, top as u32, width, height).to_image();
-    png(&cropped)
+    Ok(image::imageops::crop_imm(&picture, left as u32, top as u32, width, height).to_image())
 }
 
-/// A PNG of the primary monitor.
-pub fn capture_screen() -> Result<Vec<u8>, String> {
+/// The primary monitor.
+pub fn capture_screen() -> Result<RgbImage, String> {
     dpi_aware();
     let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let picture = grab(width, height, |dc| unsafe {
+    grab(width, height, |dc| unsafe {
         let screen = GetDC(None);
         let copied = BitBlt(
             dc,
@@ -225,12 +240,11 @@ pub fn capture_screen() -> Result<Vec<u8>, String> {
         );
         ReleaseDC(None, screen);
         copied.is_ok()
-    })?;
-    png(&picture)
+    })
 }
 
-/// What `draw` paints into a `width`×`height` 32-bit bitmap, as RGBA.
-fn grab(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Result<RgbaImage, String> {
+/// What `draw` paints into a `width`×`height` 32-bit bitmap, as RGB.
+fn grab(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Result<RgbImage, String> {
     if width <= 0 || height <= 0 {
         return Err("nothing to capture: zero size".into());
     }
@@ -261,51 +275,74 @@ fn grab(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Result<RgbaI
         let drawn = draw(dc);
         let _ = GdiFlush();
         let len = width as usize * height as usize * 4;
-        let mut pixels = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
+        let bgrx = std::slice::from_raw_parts(bits as *const u8, len);
+        // BGRX (GDI leaves the fourth byte undefined) to RGB, before the
+        // bitmap goes.
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 3);
+        for [b, g, r, _] in bgrx.as_chunks::<4>().0 {
+            pixels.extend_from_slice(&[*r, *g, *b]);
+        }
         SelectObject(dc, previous);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
         if !drawn {
             return Err("the window didn't draw itself".into());
         }
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            // GDI leaves alpha undefined.
-            px[3] = 255;
-        }
-        RgbaImage::from_raw(width as u32, height as u32, pixels)
+        RgbImage::from_raw(width as u32, height as u32, pixels)
             .ok_or_else(|| "bad bitmap size".into())
     }
-}
-
-fn png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
-    let mut out = Cursor::new(Vec::new());
-    picture
-        .write_to(&mut out, image::ImageFormat::Png)
-        .map_err(|e| format!("couldn't encode PNG: {e}"))?;
-    Ok(out.into_inner())
 }
 
 // ── Processes ───────────────────────────────────────────────────────────────
 
 /// The process that started `pid`.
 pub fn parent(pid: u32) -> Option<u32> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    processes()
+        .into_iter()
+        .find_map(|(p, parent)| (p == pid).then_some(parent))
+}
+
+/// Every process and its parent, from one Toolhelp snapshot.
+fn processes() -> Vec<(u32, u32)> {
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = None;
+    let mut all = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
     while more {
-        if entry.th32ProcessID == pid {
-            found = Some(entry.th32ParentProcessID);
-            break;
-        }
+        all.push((entry.th32ProcessID, entry.th32ParentProcessID));
         more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
     let _ = unsafe { CloseHandle(snapshot) };
-    found
+    all
+}
+
+/// Ask `pid` and the processes it started to close, as `taskkill /PID
+/// <pid> /T` (without `/F`) does: `WM_CLOSE` to each of their top-level
+/// windows. A process without windows keeps running, as with taskkill.
+pub fn close(pid: u32) {
+    let all = processes();
+    let mut tree = vec![pid];
+    let mut at = 0;
+    while let Some(&p) = tree.get(at) {
+        for (child, _) in all.iter().filter(|(c, parent)| *parent == p && *c != p) {
+            if !tree.contains(child) {
+                tree.push(*child);
+            }
+        }
+        at += 1;
+    }
+    for hwnd in top_level().unwrap_or_default() {
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        if tree.contains(&owner) {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
 }
 
 /// Whether `pid` is still running.
@@ -328,8 +365,10 @@ pub fn input_ready() -> Result<(), String> {
 }
 
 /// Restore the window if minimized and bring it to the foreground; input
-/// is only sent once its process owns the foreground.
-pub fn focus(w: &Window) -> Result<(), String> {
+/// is only sent once its process owns the foreground and, for input at
+/// `point`, no other app's window covers it there (a click would land on
+/// that one). `w` as it is then.
+pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     dpi_aware();
     let hwnd = hwnd(w);
     unsafe {
@@ -350,13 +389,24 @@ pub fn focus(w: &Window) -> Result<(), String> {
             }
         }
     }
-    std::thread::sleep(Duration::from_millis(100));
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-    if pid != w.pid {
-        return Err(format!("couldn't bring {} to the front", w.app));
+    // Checked until then (up to a second), not after a fixed wait.
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+        if pid == w.pid {
+            let Some(point) = point else {
+                return Ok(w.clone());
+            };
+            if let Some(now) = gentle_core::screen::in_front(&windows()?, w.id, point) {
+                return Ok(now.clone());
+            }
+        }
+        if Instant::now() >= until {
+            return Err(format!("couldn't bring {} to the front", w.app));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 /// Click `count` times at `x`, `y` in the window.
@@ -374,8 +424,10 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
     send(&inputs)
 }
 
-/// Type `text` into the focused control, as Unicode key events.
-pub fn type_text(_w: &Window, text: &str) -> Result<(), String> {
+/// Type `text` into the focused control, as Unicode key events: one per
+/// UTF-16 unit (so `per_key` changes nothing here), all in one `SendInput`
+/// call without pauses.
+pub fn type_text(_w: &Window, text: &str, _per_key: bool) -> Result<(), String> {
     let mut inputs = Vec::new();
     for ch in text.chars() {
         match ch {

@@ -99,7 +99,7 @@ fn alt_composes(ks: &Keystroke) -> bool {
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => c.is_ascii_graphic() && !ks.key.eq_ignore_ascii_case(text),
-                // gpui-pre-macos flushes Option dead keys with Option+Space
+                // GPUI's macOS platform flushes Option dead keys with Option+Space
                 // (NBSP), yielding "<ascii-dead-key>\u{00a0}".
                 (Some(c), Some('\u{00a0}')) if chars.next().is_none() => {
                     c.is_ascii_graphic() && !ks.key.eq_ignore_ascii_case(&c.to_string())
@@ -589,7 +589,7 @@ mod tests {
     fn option_non_ascii_and_dead_keys_compose_on_macos() {
         // Spanish layout: Option+Ñ produces `~` directly or as a dead key
         // (small tilde, empty key_char, or dead key + Option+Space NBSP from
-        // gpui-pre-macos). Every form must yield to NSInputContext instead of
+        // GPUI's macOS platform). Every form must yield to NSInputContext instead of
         // sending ESC + UTF-8 `ñ` (`[0x1B, 0xC3, 0xB1]`).
         let direct = ks("ñ", Some("~"), alt());
         assert!(is_text_input(&direct));

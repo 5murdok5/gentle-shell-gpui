@@ -119,7 +119,7 @@ impl CanvasView {
             };
             for shape in &self.doc.shapes {
                 let at = placed(shape.id);
-                // Tessellated once, on first sight; its box comes with it.
+                // Outlined once, on first sight; its box comes with it.
                 let bounds = self
                     .geo
                     .borrow_mut()

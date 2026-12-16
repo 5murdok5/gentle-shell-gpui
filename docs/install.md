@@ -8,7 +8,7 @@ How to install, run and update the Gentle Shell app. The [README](../README.md) 
 
 - Gentle Shell: `npm install -g gentle-pi --allow-scripts=gentle-pi` (npm 11 blocks its postinstall otherwise), then `gentle-shell setup` once. Setup installs Engram through Homebrew; on macOS that may first need `brew trust gentleman-programming/tap`. On Windows, a Gentle Shell installed from the `gentle-ai` TUI (`%LOCALAPPDATA%\gentle-shell\install`) is found and used as it is, with its own Node, homes and config; gentle-ai keeps updating it.
 - Node.js on your PATH (not needed for gentle-ai's managed install on Windows). The app merges in your login shell's PATH, so nvm, fnm and mise work even when you launch the app from Finder; on Windows it reads the PATH saved in the registry, so tools installed after the app started are found too.
-- For builds from source, current stable Rust (the CI toolchain). The exact workspace minimum is unverified; see [Development requirements](development.md#requirements).
+- Rust 1.100 or newer.
 - Linux also needs the GPUI system libraries, WebKitGTK (the in-app browser) and GStreamer (video backgrounds), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`.
 
 ## First run — Setup checks what's missing

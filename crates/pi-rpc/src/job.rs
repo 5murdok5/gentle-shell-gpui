@@ -26,6 +26,9 @@ pub fn contain(child: &Child) {
 }
 
 #[cfg(windows)]
+pub use windows_job::child_job;
+
+#[cfg(windows)]
 mod windows_job {
     use std::os::windows::io::AsRawHandle as _;
     use std::process::Child;
@@ -53,6 +56,20 @@ mod windows_job {
                 child.id()
             );
         }
+    }
+
+    /// A private job for a single command. Closing the returned handle ends
+    /// its descendants even if the command has already exited. Assign before
+    /// resuming a suspended child so its very first subprocess is covered.
+    pub fn child_job(child: &Child) -> windows::core::Result<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+
+        let job = create()?;
+        // SAFETY: create returns a fresh handle; `owner` takes sole ownership.
+        let owner = unsafe { OwnedHandle::from_raw_handle(job.0) };
+        // SAFETY: owner and child keep both handles open for the call.
+        unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))? };
+        Ok(owner)
     }
 
     fn running(process: HANDLE) -> bool {

@@ -1181,6 +1181,8 @@ fn is_node_script(path: &str) -> bool {
 ///   folder: `"%~dp0\<path>"` (pnpm, which doubles `%` since 11, and yarn),
 ///   `"%dp0%\<path>"` (npm), `"$basedir/<path>"`, `"$basedir_win/<path>"`,
 ///   or absolute when it is on another drive.
+/// - a shell wrapper may name it through a variable: `CHECKOUT="/abs"` then
+///   `REAL="$CHECKOUT/bin/x.mjs"`; only an absolute folder counts.
 fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     if let Some(target) = text
         .lines()
@@ -1188,9 +1190,21 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(target.trim()));
     }
+    let variables = shell_variables(text);
     text.lines()
         .flat_map(|line| line.split('"').skip(1).step_by(2))
-        .filter(|quoted| is_node_script(quoted))
+        .filter_map(move |quoted| {
+            let expanded = variables.iter().rev().find_map(|(name, value)| {
+                quoted
+                    .strip_prefix(&format!("${name}/"))
+                    .map(|rest| format!("{value}/{rest}"))
+            });
+            expanded
+                .as_deref()
+                .or(Some(quoted))
+                .filter(|q| is_node_script(q))
+                .map(str::to_string)
+        })
         .find_map(|quoted| {
             if let Some(path) = quoted.strip_prefix("%~dp0") {
                 return Some(join_relative(dir, &path.replace("%%", "%")));
@@ -1200,11 +1214,75 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
                 .find_map(|base| quoted.strip_prefix(base));
             match relative {
                 Some(path) => Some(join_relative(dir, path)),
-                None => Path::new(quoted)
+                None => Path::new(&quoted)
                     .is_absolute()
                     .then(|| PathBuf::from(quoted)),
             }
         })
+}
+
+/// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper,
+/// the last one of a name winning, as the shell runs it. Only top-level lines
+/// count: a name assigned again after the first control-flow line (an `if`,
+/// `case`, loop or function) depends on a condition, so it resolves nothing.
+/// A value counts when it is absolute, with no space, `$` or parenthesis in it.
+fn shell_variables(text: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let first_branch = lines.iter().position(|line| opens_branch(line));
+    let mut variables: Vec<(String, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(name) = assigned_name(line) else {
+            continue;
+        };
+        variables.retain(|(seen, _)| seen != name);
+        if first_branch.is_some_and(|branch| index > branch) {
+            continue;
+        }
+        let value = line.split_once('=').unwrap_or_default().1;
+        if let Some(value) = absolute_value(value) {
+            variables.push((name.to_string(), value.to_string()));
+        }
+    }
+    variables
+}
+
+/// The name of an assignment on its own line: `NAME=` or `export NAME=`, for a
+/// name made of letters, digits and `_`. Whatever the value is, it replaces
+/// whatever the name held before.
+fn assigned_name(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (name, _) = line.split_once('=')?;
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(is_name))
+        .then_some(name)
+}
+
+/// The assigned value when the app can follow it: a folder that is absolute,
+/// optionally quoted, with no space, `$` or parenthesis in it.
+fn absolute_value(value: &str) -> Option<&str> {
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    let plain = ![' ', '$', '(', ')'].iter().any(|c| value.contains(*c));
+    (value.starts_with('/') && plain).then_some(value)
+}
+
+/// A line that opens a conditional, a loop or a function body. A keyword is a
+/// whole word: `do`, not the `do` of `docs=...`.
+fn opens_branch(line: &str) -> bool {
+    let first = line
+        .split_whitespace()
+        .next()
+        .unwrap_or(line)
+        .trim_end_matches([';', '&', '|']);
+    [
+        "if", "then", "elif", "else", "case", "esac", "for", "while", "until", "do", "done", "{",
+        "(",
+    ]
+    .contains(&first)
+        || line.starts_with(['{', '('])
+        || line.contains("()")
 }
 
 /// `dir` joined with `relative`, a path with `\` or `/` separators.
@@ -3251,6 +3329,105 @@ mod managed_tests {
         ] {
             assert_eq!(rfc3339_instant(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn shell_wrapper_naming_its_script_through_a_variable_resolves() {
+        let dir = Path::new("/home/me/.local/bin");
+        let wrapper = [
+            r#"#!/bin/sh"#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"REAL="$CHECKOUT/bin/gentle-shell.mjs""#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        // A POSIX wrapper names `/abs` folders, which are not absolute on Windows:
+        // there it resolves nothing and setup falls back to its safe result.
+        if cfg!(windows) {
+            assert_eq!(shim_script(&wrapper, dir), None);
+            return;
+        }
+        assert_eq!(
+            shim_script(&wrapper, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // Only an absolute folder counts: a relative or computed one is not resolved.
+        let relative = [
+            r#"ROOT="src""#,
+            r#"REAL="$ROOT/bin/gentle-shell.mjs""#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&relative, dir), None);
+        // The shell runs the last assignment of a name, so that one counts.
+        let reassigned = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"ROOT="/opt/new""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&reassigned, dir).as_deref(),
+            Some(Path::new("/opt/new/bin/gentle-shell.mjs"))
+        );
+        // A name assigned again inside a conditional depends on a condition, so
+        // it resolves nothing.
+        let conditional = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"if [ -d /opt/new ]; then"#,
+            r#"  ROOT="/opt/new""#,
+            r#"fi"#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&conditional, dir), None);
+        // Assignments before a loop stay top-level, like a real interceptor.
+        let looped = [
+            r#"#!/bin/sh"#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"REAL="$CHECKOUT/bin/gentle-shell.mjs""#,
+            r#"for a in "$@"; do"#,
+            r#"  case "$a" in --version) exit 0 ;; esac"#,
+            r#"done"#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&looped, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // A keyword is a whole word: `docs=` is an assignment, not `do`.
+        let similar = [
+            r#"#!/bin/sh"#,
+            r#"docs="/opt/docs""#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"exec "$CHECKOUT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&similar, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // A later assignment the app cannot resolve still replaces the earlier one.
+        let overwritten = [
+            r#"#!/bin/sh"#,
+            r#"docs="/opt/docs""#,
+            r#"ROOT="/opt/old""#,
+            r#"ROOT="$HOME/new""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&overwritten, dir), None);
+        let exported = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"export ROOT="relative/dir""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&exported, dir), None);
     }
 
     #[test]

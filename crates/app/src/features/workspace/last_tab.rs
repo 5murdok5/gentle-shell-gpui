@@ -188,7 +188,7 @@ impl Workspace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
@@ -216,7 +216,7 @@ mod tests {
         }
     }
 
-    fn tracked_panes(cx: &mut VisualTestContext) {
+    pub(in crate::features::workspace) fn tracked_panes(cx: &mut VisualTestContext) {
         cx.update(|_, cx| {
             cx.set_global(PaneFactories {
                 terminal: Some(Rc::new(|_, _, cx| {

@@ -4897,7 +4897,8 @@ mod tests {
                 let mut view =
                     super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
                 view.backend.started = true;
-                view.activity.queued = 2;
+                view.activity.queue =
+                    gentle_core::message_queue::parse(&serde_json::json!({"steering": ["a", "b"]}));
                 view.extension
                     .widgets
                     .insert("lint".into(), vec!["ok".into()]);

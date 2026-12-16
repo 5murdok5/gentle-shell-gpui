@@ -2151,13 +2151,12 @@ mod tests {
         let machine = crate::features::remote::Runner::over("studio", connection.unwrap());
         let there = Folder::on(machine, "/home/me/app");
         let root = std::env::temp_dir();
-        let (window, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = opened.clone();
@@ -2262,13 +2261,12 @@ mod tests {
             )
         });
         let root = std::env::temp_dir();
-        let (window, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = opened.clone();

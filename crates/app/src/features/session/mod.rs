@@ -1068,6 +1068,32 @@ impl SessionView {
             .or_else(|| self.session_file.clone())
     }
 
+    /// The conversation a start is launching to resume, while that launch is
+    /// in flight: kept after `pending_session` is taken so open-tab checks
+    /// still see it until `session_file` takes over (or the launch fails).
+    ///
+    /// A launch is in flight only while the backend is `Starting`: once it is
+    /// up, failed, exited or never started (its folder gone), or its launch
+    /// task was dropped and the tab left without a backend, the tab is not
+    /// launching anything, whatever the field still holds. Checking the
+    /// status here is the one place that covers every way a launch ends, so
+    /// a path that abandons one can't leave the conversation counted as open.
+    pub(crate) fn launching_session(&self) -> Option<&PathBuf> {
+        matches!(self.backend.status, state::BackendStatus::Starting)
+            .then_some(self.backend.launching_session.as_ref())
+            .flatten()
+    }
+
+    /// Put the tab in the middle of a resume launch of `path`, as `start`
+    /// leaves it once it has taken `pending_session` and before the backend
+    /// answers: for tests of what the window sees meanwhile.
+    #[cfg(test)]
+    pub(crate) fn launching_for_test(&mut self, path: PathBuf) {
+        self.backend.pending_session = None;
+        self.backend.status = state::BackendStatus::Starting;
+        self.backend.launching_session = Some(path);
+    }
+
     /// The conversation file its running backend has open now: `None`
     /// while the backend is not up or is still switching to another one.
     /// Renaming that file goes through `set_session_name` ([`Self::rename`]),
@@ -1261,6 +1287,22 @@ impl SessionView {
             .unwrap_or(false)
     }
 
+    /// The workspace closed a screen over this tab with Esc and handed the
+    /// keyboard back here. Its repeats while held, and a quick second
+    /// press, settle as after an Esc this tab handled: they neither cancel
+    /// a question the agent is waiting on nor stop the turn (#1179).
+    pub fn escape_closed_over(&mut self) {
+        self.live.escape_closed = Some(std::time::Instant::now());
+        self.live.escape_down = true;
+    }
+
+    /// Whether an Esc counts as held here, and whether one closed something
+    /// over this tab ([`Self::escape_closed_over`]).
+    #[cfg(test)]
+    pub(crate) fn escape_marks(&self) -> (bool, bool) {
+        (self.live.escape_down, self.live.escape_closed.is_some())
+    }
+
     fn toggle_agents(&mut self, _: &ToggleAgents, _: &mut Window, cx: &mut Context<Self>) {
         if self.agents_panel.open {
             self.close_agents(cx);
@@ -1278,11 +1320,15 @@ impl SessionView {
     /// [`double_interrupt::WINDOW`] and a second within it stops. Any other
     /// key or a held Esc starts over, and an Esc that closes something never
     /// arms. An Esc right after one that closed something only propagates: a
-    /// quick run of presses to close things never stops the agent by
-    /// accident.
+    /// quick run of presses to close things never stops the agent or cancels
+    /// its question by accident.
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
+        let settling = self
+            .live
+            .escape_closed
+            .is_some_and(|at| now.duration_since(at) < ESCAPE_SETTLE);
         let closed = if self.usage.context_details_open {
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
@@ -1298,6 +1344,11 @@ impl SessionView {
             self.close_agents(cx);
             true
         } else if !self.extension.dialogs.is_empty() {
+            // A held Esc, or one right after an Esc that closed something
+            // (here or a screen over this tab), leaves the question waiting.
+            if held || settling {
+                return;
+            }
             self.answer_dialog(UiAnswer::Cancelled, window, cx);
             true
         } else if self.voice_escape(cx) {
@@ -1318,10 +1369,6 @@ impl SessionView {
             }
             return;
         }
-        let settling = self
-            .live
-            .escape_closed
-            .is_some_and(|at| now.duration_since(at) < ESCAPE_SETTLE);
         let stoppable = self.stoppable() && !settling;
         match self.live.escape_stop.press(now, stoppable, held) {
             Outcome::Close => self.stop_and_send_queued(cx),

@@ -6,8 +6,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick,
+    Mode, Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick, picture_size,
 };
+use image::RgbImage;
 use serde_json::{Value, json};
 
 use super::native;
@@ -56,17 +57,16 @@ fn answer(op: Op) -> Result<Value, Value> {
         ),
         Op::Screenshot { window, app, pid } => {
             if window.is_none() && app.is_none() && pid.is_none() {
-                let png = native::capture_screen().map_err(|e| error("failed", e))?;
-                return save(&png, None);
+                let picture = native::capture_screen().map_err(|e| error("failed", e))?;
+                return save(picture, None);
             }
-            let list = windows()?;
             let found = match window {
-                Some(id) => list.iter().find(|w| w.id == id),
-                None => pick(&list, app.as_deref(), pid),
+                Some(id) => find(id)?,
+                None => pick(&windows()?, app.as_deref(), pid).cloned(),
             }
-            .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
-            let png = native::capture_window(found).map_err(|e| error("failed", e))?;
-            save(&png, Some(found))
+            .ok_or_else(not_found)?;
+            let picture = native::capture_window(&found).map_err(|e| error("failed", e))?;
+            save(picture, Some(&found))
         }
         Op::Quit { pid } => {
             if !launched.pids.contains(&pid) {
@@ -75,7 +75,7 @@ fn answer(op: Op) -> Result<Value, Value> {
                     "gentle-screen only quits apps it launched",
                 ));
             }
-            kill(pid);
+            stop(pid);
             launched.pids.retain(|p| *p != pid);
             launched.save();
             Ok(ok(json!({ "quit": pid })))
@@ -88,6 +88,23 @@ fn windows() -> Result<Vec<Window>, Value> {
     native::windows().map_err(|e| error("failed", e))
 }
 
+/// Window `id`, looked up alone (not the whole list).
+fn find(id: u64) -> Result<Option<Window>, Value> {
+    native::window(id).map_err(|e| error("failed", e))
+}
+
+fn not_found() -> Value {
+    error("not_found", "no such window (see `gentle-screen windows`)")
+}
+
+/// After input, before the window's picture (`--screenshot`): time for
+/// the app to handle the events and draw a few frames at 60 Hz (Calculator
+/// showed a click with no wait at all; apps with transitions take longer,
+/// and the agent can look again). Plain input doesn't wait: the agent's
+/// next command is a new process anyway, and the events are queued in
+/// order.
+const SETTLE: Duration = Duration::from_millis(60);
+
 fn describe(w: &Window, launched: &Launched) -> Value {
     json!({
         "window": w.id,
@@ -99,14 +116,13 @@ fn describe(w: &Window, launched: &Launched) -> Value {
     })
 }
 
-/// Click, type, key or scroll in a window of an app `launch` started.
+/// Click, type, key or scroll in a window of an app `launch` started: in
+/// the background when the OS can (macOS), else through the front. The
+/// answer's `mode` says which.
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let id = op.input_window().unwrap_or_default();
-    let list = windows()?;
-    let w = list
-        .iter()
-        .find(|w| w.id == id)
-        .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
+    let screenshot = op.wants_screenshot();
+    let w = &find(id)?.ok_or_else(not_found)?;
     if !launched.allows(w.pid) {
         return Err(error(
             "not_allowed",
@@ -117,33 +133,95 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         ));
     }
     native::input_ready().map_err(|e| error("permission", e))?;
-    native::focus(w).map_err(|e| error("failed", e))?;
-    let done = match op {
+    let op = match op {
+        Op::Click { x, y, .. } => {
+            inside(w, x, y)?;
+            op
+        }
+        Op::Scroll {
+            window,
+            x,
+            y,
+            dy,
+            foreground,
+            screenshot,
+        } => {
+            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
+            inside(w, x, y)?;
+            Op::Scroll {
+                window,
+                x: Some(x),
+                y: Some(y),
+                dy,
+                foreground,
+                screenshot,
+            }
+        }
+        op => op,
+    };
+    let mode = if !op.foreground_only() && background(w, &op).map_err(|e| error("failed", e))? {
+        Mode::Background
+    } else {
+        // The window as it is once in front: bringing it there can move it.
+        let w = &native::focus(w, op.point(w.width, w.height)).map_err(|e| error("failed", e))?;
+        foreground(w, op).map_err(|e| error("failed", e))?;
+        Mode::Foreground
+    };
+    if !screenshot {
+        return Ok(ok(json!({ "done": true, "mode": mode })));
+    }
+    std::thread::sleep(SETTLE);
+    // The input happened: a picture that fails says so beside `done`
+    // rather than as an error the agent would retry the input for. The
+    // window is read again, since the input may have moved or closed it.
+    let picture = match find(id) {
+        Ok(Some(w)) => native::capture_window(&w)
+            .map_err(|e| error("failed", e))
+            .and_then(|picture| save(picture, Some(&w))),
+        Ok(None) => Err(not_found()),
+        Err(e) => Err(e),
+    };
+    Ok(ok(match picture {
+        Ok(answer) => json!({ "done": true, "mode": mode, "screenshot": answer["ok"] }),
+        Err(e) => json!({ "done": true, "mode": mode, "screenshot_error": e["error"] }),
+    }))
+}
+
+/// The op without bringing the app forward: whether it was done.
+#[cfg(target_os = "macos")]
+fn background(w: &Window, op: &Op) -> Result<bool, String> {
+    native::background(w, op)
+}
+
+/// Windows and Linux have no background path.
+#[cfg(not(target_os = "macos"))]
+fn background(_: &Window, _: &Op) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// The op through the front (its app brought forward first): events at the
+/// window's place, the pointer moving to it.
+fn foreground(w: &Window, op: Op) -> Result<(), String> {
+    match op {
         Op::Click {
             x,
             y,
             button,
             count,
             ..
-        } => {
-            inside(w, x, y)?;
-            native::click(w, x, y, button, count)
+        } => native::click(w, x, y, button, count),
+        Op::Type { text, per_key, .. } => native::type_text(w, &text, per_key),
+        Op::Key { keys, .. } => {
+            parse_keys(&keys).and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c)))
         }
-        Op::Type { text, .. } => native::type_text(w, &text),
-        Op::Key { keys, .. } => parse_keys(&keys)
-            .map_err(|e| e.to_string())
-            .and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c))),
-        Op::Scroll { x, y, dy, .. } => {
-            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
-            inside(w, x, y)?;
-            native::scroll(w, x, y, dy)
-        }
+        Op::Scroll {
+            x: Some(x),
+            y: Some(y),
+            dy,
+            ..
+        } => native::scroll(w, x, y, dy),
         _ => Ok(()),
-    };
-    done.map_err(|e| error("failed", e))?;
-    // Let the app react before the agent looks again.
-    std::thread::sleep(Duration::from_millis(200));
-    Ok(ok(json!({ "done": true })))
+    }
 }
 
 fn inside(w: &Window, x: f64, y: f64) -> Result<(), Value> {
@@ -160,30 +238,32 @@ fn inside(w: &Window, x: f64, y: f64) -> Result<(), Value> {
     }
 }
 
-/// Write `png` (a window's scaled to its size) to the temporary folder.
-fn save(png: &[u8], window: Option<&Window>) -> Result<Value, Value> {
-    let mut image = image::load_from_memory(png).map_err(|e| error("failed", e.to_string()))?;
-    if let Some(w) = window {
-        let (width, height) = (
-            w.width.round().max(1.) as u32,
-            w.height.round().max(1.) as u32,
-        );
-        if (image.width(), image.height()) != (width, height) {
-            image = image.resize_exact(width, height, image::imageops::FilterType::Triangle);
-        }
+/// Write `picture` (a window's scaled to its size, so its pixels are click
+/// points) to the temporary folder as a JPEG.
+fn save(mut picture: RgbImage, window: Option<&Window>) -> Result<Value, Value> {
+    if let Some(w) = window
+        && let Some((width, height)) = picture_size(picture.dimensions(), (w.width, w.height))
+    {
+        // Area averaging: fast, and sharp enough for text at these ratios.
+        picture = image::imageops::thumbnail(&picture, width, height);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let path =
-        std::env::temp_dir().join(format!("gentle-screen-{}-{stamp}.png", std::process::id()));
-    image
-        .save_with_format(&path, image::ImageFormat::Png)
-        .map_err(|e| error("failed", e.to_string()))?;
+        std::env::temp_dir().join(format!("gentle-screen-{}-{stamp}.jpg", std::process::id()));
+    let failed = |e: String| error("failed", e);
+    let file = std::fs::File::create(&path).map_err(|e| failed(e.to_string()))?;
+    let mut out = std::io::BufWriter::new(file);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+        .encode_image(&picture)
+        .map_err(|e| failed(e.to_string()))?;
+    std::io::Write::flush(&mut out).map_err(|e| failed(e.to_string()))?;
     Ok(ok(json!({
         "path": path,
-        "width": image.width(),
-        "height": image.height(),
+        "mime": "image/jpeg",
+        "width": picture.width(),
+        "height": picture.height(),
         "window": window.map(|w| w.id),
     })))
 }
@@ -214,7 +294,9 @@ fn launch(
     launched.save();
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(250));
+        // Checked every 50 ms: a new window shows up within a frame or two
+        // of the check that first can see it.
+        std::thread::sleep(Duration::from_millis(50));
         let Ok(list) = native::windows() else {
             continue;
         };
@@ -272,15 +354,27 @@ fn detach(process: &mut std::process::Command) {
     }
 }
 
-fn kill(pid: u32) {
-    #[cfg(unix)]
-    let _ = std::process::Command::new("kill")
-        .arg(pid.to_string())
-        .status();
-    #[cfg(windows)]
-    let _ = pi_rpc::command("taskkill")
-        .args(["/PID", &pid.to_string(), "/T"])
-        .status();
+/// Ask the app to end, as `kill <pid>` (SIGTERM) did, without spawning it.
+#[cfg(unix)]
+fn stop(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    // A pid of 0 or less would signal a whole process group.
+    if let Ok(pid) = i32::try_from(pid)
+        && pid > 0
+    {
+        // SAFETY: a plain signal to one process `launch` started.
+        unsafe { kill(pid, SIGTERM) };
+    }
+}
+
+/// Ask the app (and the processes it started) to close their windows, as
+/// `taskkill /PID <pid> /T` did, without spawning it.
+#[cfg(windows)]
+fn stop(pid: u32) {
+    native::close(pid);
 }
 
 /// The processes `launch` started (`<data dir>/screen/launched.json`),

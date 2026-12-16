@@ -6,7 +6,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 
 | Requirement | Details |
 | --- | --- |
-| Rust | Current stable ([install](install.md#requirements)); CI selects the stable toolchain. The terminal engine, rio-vt, is developed against 1.99.1, and older compilers are untested. The workspace uses `edition = "2024"`, with no `rust-toolchain` or `rust-version`; its exact minimum is unverified. `File::try_lock` is a standard-library API stabilized in 1.89, not a new dependency. |
+| Rust | Stable ([install](install.md#requirements)). The terminal engine, rio-vt, is developed against 1.99.1, and older compilers are untested. The minimum is 1.100 (`rust-version` in `[workspace.package]`): GPUI's macros use `str::trim_prefix`, stable since then. The workspace sets no `rust-toolchain`: CI installs `dtolnay/rust-toolchain@stable`. |
 | Components | `clippy` (CI installs it explicitly) and `rustfmt`. |
 | C++ compiler | For `simdutf`, a dependency of the terminal engine (rio-vt): Xcode's command line tools on macOS, `g++` on Linux (`build-essential`), the C++ build tools of Visual Studio on Windows (which the MSVC toolchain needs anyway). |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. |
@@ -329,7 +329,7 @@ Caches: GitHub keeps 10 GB per repository and evicts the least recently used pas
 
 Dependabot (`.github/dependabot.yml`) opens weekly PRs, a week after each release (cooldown): one for all GitHub Actions, one for the crates' minor and patch bumps, and one per major bump (in `0.x`, `0.9 → 0.10` counts as major). They go through CI and Security like any PR; a bump that doesn't compile is closed with the reason.
 
-It ignores the crates that move with GPUI: `gpui-kit` and `resvg`/`fontdb`/`gtk` majors, and `gpui-pre` entirely. Upgrade them by hand, together: bump `gpui-kit`, set `gpui-pre` (dev-dependency) to the exact GPUI version it brings (`cargo tree -i gpui-pre`), then align `resvg` and `fontdb` with the ones GPUI uses and `gtk` with `wry`'s (`cargo tree -d` shows duplicates). Check the app in a temporary `HOME` before merging.
+It ignores the crates that move with GPUI: `gpui-kit` and `resvg`/`fontdb`/`gtk` majors, and `gpui` entirely. Upgrade them by hand, together: bump `gpui-kit`, set `gpui` (dev-dependency) to the exact GPUI version it brings (`cargo tree -i gpui`), then align `resvg` and `fontdb` with the ones GPUI uses and `gtk` with `wry`'s (`cargo tree -d` shows duplicates). Check the app in a temporary `HOME` before merging.
 
 ## Releases
 
