@@ -750,7 +750,7 @@ impl SessionView {
         cx.notify();
     }
 
-    pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
         self.refresh_git_after(None, cx);
     }
 
@@ -767,13 +767,13 @@ impl SessionView {
         let Some(cwd) = self.git_folder(cx) else {
             return;
         };
+        let requested = Instant::now();
         let (seq, after) = self.git.begin_refresh(after);
         cx.spawn(async move |this, cx| {
             let (cwd, observed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let observed = git::observe(&cwd, after)
-                        .map(|(top, snapshot)| (snapshot, git::repository_path(&cwd, &top)));
+                    let observed = git::observe(&cwd, after);
                     (cwd, observed)
                 })
                 .await;
@@ -781,21 +781,64 @@ impl SessionView {
                 if this.git_folder(cx).as_ref() != Some(&cwd) || !this.git.accept_completion(seq) {
                     return;
                 }
-                // Don't clear a known dirty badge on a failed refresh of this repository.
-                let (snapshot, repository) = observed
-                    .map(|(snapshot, repository)| {
-                        let previous = this.git.snapshot.take().filter(|old| {
-                            repository == this.git.repository && !old.files.is_empty()
-                        });
-                        (snapshot.or(previous), repository)
-                    })
-                    .unwrap_or_default();
-                this.git.snapshot = snapshot;
-                this.git.repository = repository;
-                cx.notify();
+                if let Some(read) = observed {
+                    this.apply_observation(read, cx);
+                } else if this.git.latest_scan.is_none_or(|last| requested > last) {
+                    this.git.latest_scan = Some(requested);
+                    if this.git.observed.take().is_some() {
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
+    }
+
+    /// Files has already paid for this read. Other folders can only share it
+    /// after Git confirmed the same backend, worktree and inventory scope.
+    pub(crate) fn observe_sidebar_git(&mut self, read: &git::Observation, cx: &mut Context<Self>) {
+        let Some(cwd) = self.git_folder(cx) else {
+            return;
+        };
+        if cwd != read.cwd
+            && !self
+                .git
+                .observed
+                .as_ref()
+                .is_some_and(|old| old.cwd == cwd && old.same_inventory(read))
+        {
+            return;
+        }
+        let mut shared = read.clone();
+        shared.cwd = cwd;
+        self.apply_observation(shared, cx);
+    }
+
+    fn apply_observation(&mut self, read: git::Observation, cx: &mut Context<Self>) {
+        let old = self.git.observed.as_ref();
+        let stale = self
+            .git
+            .latest_scan
+            .is_some_and(|last| last >= read.started);
+        if stale || !read.matches_backend(&read.cwd) {
+            return;
+        }
+        self.git.latest_scan = Some(read.started);
+        // A failed scan is not a clean worktree. Keep dirty data only for
+        // the same inventory, without advancing its observation time.
+        if read.snapshot.is_none()
+            && old.is_some_and(|old| {
+                old.same_inventory(&read)
+                    && old.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
+            })
+        {
+            return;
+        }
+        let changed = self.git.snapshot() != read.snapshot.as_deref();
+        self.git.observed = Some(read);
+        if changed {
+            cx.notify();
+        }
     }
 
     /// [`Self::refresh_git`] at most once per [`GIT_REFRESH_INTERVAL`]: a
@@ -1238,6 +1281,10 @@ fn git_refresh_wait(since_last: Option<Duration>) -> Duration {
 }
 
 impl super::state::GitStatus {
+    pub(super) fn snapshot(&self) -> Option<&git::GitSnapshot> {
+        self.observed.as_ref()?.snapshot.as_deref()
+    }
+
     fn begin_refresh(&mut self, after: Option<Instant>) -> (u64, Option<Instant>) {
         self.seq += 1;
         self.at = Some(Instant::now());
@@ -1270,9 +1317,9 @@ mod tests {
         let (write_seq, write) = state.begin_refresh(Some(std::time::Instant::now()));
         let (latest, ordinary) = state.begin_refresh(None);
         // The last request reaches the pool first, while the old scan is held.
-        let first = git::observe(&repo, ordinary).unwrap().1.unwrap();
+        let first = git::observe(&repo, ordinary).unwrap().snapshot.unwrap();
         pending.join().unwrap();
-        let second = git::observe(&repo, write).unwrap().1.unwrap();
+        let second = git::observe(&repo, write).unwrap().snapshot.unwrap();
         std::fs::remove_dir_all(repo.path()).unwrap();
         assert_eq!(state.seq, latest);
         assert!(write_seq < latest);

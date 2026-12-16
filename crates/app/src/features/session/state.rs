@@ -12,7 +12,7 @@ use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
 use super::view;
-use crate::features::git::GitSnapshot;
+use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
 
 /// Thinking levels a reasoning model has before the backend lists its own
@@ -488,9 +488,9 @@ impl TodoIsland {
 /// The working tree's state and the pacing of its refreshes.
 #[derive(Default)]
 pub(super) struct GitStatus {
-    pub(super) snapshot: Option<std::sync::Arc<GitSnapshot>>,
-    /// Shortened path of the repository when the session folder sits inside a larger one.
-    pub(super) repository: Option<String>,
+    pub(super) observed: Option<Observation>,
+    /// Also advances on failure, even when the previous dirty result stays visible.
+    pub(super) latest_scan: Option<Instant>,
     /// When the working tree was last refreshed.
     pub(super) at: Option<Instant>,
     /// Bumped per refresh; a deferred refresh runs only if none ran since.

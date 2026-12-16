@@ -191,6 +191,11 @@ struct Editing {
     _subscription: Subscription,
 }
 
+struct GitPoll {
+    root: git::Observation,
+    followed: Option<git::Observation>,
+}
+
 /// The repository the root lives in and its working-tree state.
 #[derive(Clone, PartialEq)]
 struct GitState {
@@ -313,6 +318,7 @@ struct Listed {
 type Listing = Result<(Vec<Entry>, bool), String>;
 
 impl EventEmitter<FileTreeEvent> for FileTreeView {}
+impl EventEmitter<git::Observation> for FileTreeView {}
 
 impl Focusable for FileTreeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -990,39 +996,49 @@ impl FileTreeView {
         &mut self,
     ) -> (
         u64,
-        impl Future<Output = Option<GitState>> + Send + 'static + use<>,
+        impl Future<Output = Option<GitPoll>> + Send + 'static + use<>,
     ) {
         self.git_request += 1;
         // A prior scan may already have collected status before an external edit.
         // Use the request time, not when a background thread becomes available.
         let requested = std::time::Instant::now();
         let root = self.root.clone();
-        let previous = self.git.as_ref().and_then(|g| g.as_ref()).cloned();
         let followed = self.followed.clone();
         (self.git_request, async move {
-            let (toplevel, snapshot) = git::observe(&Folder::here(root), Some(requested))?;
-            let snapshot = snapshot.or_else(|| {
-                previous
-                    .filter(|old| old.toplevel == toplevel && !old.snapshot.files.is_empty())
-                    .map(|old| old.snapshot)
-            })?;
-            let followed = followed.and_then(|tree| git::observe(&tree, Some(requested))?.1);
-            Some(GitState {
-                toplevel,
-                snapshot,
-                followed,
-            })
+            let root = git::observe(&Folder::here(root), Some(requested))?;
+            let followed = followed.and_then(|tree| git::observe(&tree, Some(requested)));
+            Some(GitPoll { root, followed })
         })
     }
 
-    fn apply_git(&mut self, request: u64, state: Option<GitState>, cx: &mut Context<Self>) {
-        if request <= self.git_applied {
+    fn apply_git(&mut self, request: u64, poll: Option<GitPoll>, cx: &mut Context<Self>) {
+        if request <= self.git_applied || self.there.is_some() {
             return;
         }
         self.git_applied = request;
-        // This computer's status, read before Files moved to another
-        // machine's folder, marks none of its entries.
-        if self.git.as_ref() == Some(&state) || self.there.is_some() {
+        let state = poll.and_then(|poll| {
+            // A tab can be behind even when Files hasn't changed. Never
+            // advertise a retained dirty snapshot as a new successful read.
+            for read in std::iter::once(&poll.root).chain(poll.followed.as_ref()) {
+                if read.snapshot.is_some() {
+                    cx.emit(read.clone());
+                }
+            }
+            let toplevel = poll.root.top;
+            let snapshot = poll.root.snapshot.or_else(|| {
+                self.git
+                    .as_ref()?
+                    .as_ref()
+                    .filter(|old| old.toplevel == toplevel && !old.snapshot.files.is_empty())
+                    .map(|old| old.snapshot.clone())
+            })?;
+            Some(GitState {
+                toplevel,
+                snapshot,
+                followed: poll.followed.and_then(|read| read.snapshot),
+            })
+        });
+        if self.git.as_ref() == Some(&state) {
             return;
         }
         let paths_changed = self.git.as_ref().and_then(|g| g.as_ref()).map(|g| paths(g))
@@ -3257,8 +3273,9 @@ mod remote_tests {
         };
         let (tree, cx) = open_tree(local.to_path_buf(), cx);
         cx.run_until_parked();
-        let (top, old) = git::observe(&local, None).unwrap();
-        let old = old.unwrap();
+        let read = git::observe(&local, None).unwrap();
+        let top = read.top;
+        let old = read.snapshot.unwrap();
         assert!(!old.files.iter().any(|file| file.path == "same.txt"));
         let edited = top.join("same.txt");
         let earlier = tree.read_with(cx, |tree, _| tree.git_request);
