@@ -307,8 +307,9 @@ pub fn input_ready() -> Result<(), String> {
     }
 }
 
-/// Ask the window manager to activate `w`, and raise it.
-pub fn focus(w: &Window) -> Result<(), String> {
+/// Ask the window manager to activate `w`, and raise it; `w` as it is once
+/// it's in front.
+pub fn focus(w: &Window) -> Result<Window, String> {
     let d = connect()?;
     let id = w.id as u32;
     let active = d.atom("_NET_ACTIVE_WINDOW")?;
@@ -326,16 +327,20 @@ pub fn focus(w: &Window) -> Result<(), String> {
         .configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
         .map_err(x)?;
     d.sync()?;
-    // The window manager can ignore the request. Check the active window
-    // it reports on the root before sending any XTEST events: until it
-    // names this one (up to a second), not once after a fixed wait.
+    // The window manager can ignore the request, or raise the window after
+    // it reports it active. Before sending any XTEST events, check the
+    // active window it reports on the root and that no other app's window
+    // covers this one (a click would land on that one): until both hold (up
+    // to a second), not once after a fixed wait.
     let until = Instant::now() + Duration::from_secs(1);
     loop {
         let front = d
             .property(d.root, active, AtomEnum::WINDOW)
             .and_then(|p| p.value32()?.next());
-        if front == Some(id) {
-            return Ok(());
+        if front == Some(id)
+            && let Some(now) = gentle_core::screen::in_front(&windows()?, w.id)
+        {
+            return Ok(now.clone());
         }
         if Instant::now() >= until {
             return Err(super::FOCUS_FAILED.into());

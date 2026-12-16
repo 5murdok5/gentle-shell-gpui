@@ -13,8 +13,10 @@
 //! - `parent(pid)`: a process's parent, for `may_drive`, from the OS (no
 //!   process spawned); `alive(pid)`.
 //! - `input_ready()`: Ok, or why input can't be sent (a permission).
-//! - `focus(&Window)`, then `click`, `type_text`, `key`, `scroll` with
-//!   window-relative coordinates.
+//! - `focus(&Window)`: its app in front and no other app's window over it
+//!   (`gentle_core::screen::in_front`), answering the window as it is then;
+//!   then `click`, `type_text`, `key`, `scroll` with window-relative
+//!   coordinates.
 //! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;
