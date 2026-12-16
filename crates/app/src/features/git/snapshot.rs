@@ -85,6 +85,22 @@ impl Observation {
         self.backend == inventory_backend(cwd)
     }
 
+    /// A failed root lookup may be retried for a local child of a known scope.
+    /// A local poll must never initiate a lookup on a remote machine.
+    pub(crate) fn has_child_in_scope(&self, cwd: &Folder) -> bool {
+        let Some(scope) = &self.scope else {
+            return false;
+        };
+        !cwd.is_remote()
+            && !scope.is_remote()
+            && cwd.strip_prefix(scope.path()).is_ok_and(|rest| {
+                !rest.as_os_str().is_empty()
+                    && rest
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+    }
+
     /// Revalidate another folder off the UI thread without another status scan.
     pub(crate) fn still_covers(&self, cwd: &Folder) -> bool {
         self.matches_backend(cwd) && discover(cwd).is_some_and(|fresh| self.same_inventory(&fresh))

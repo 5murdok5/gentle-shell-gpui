@@ -984,6 +984,77 @@ mod history_refresh_tests {
         session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
     }
 
+    fn workspace_with_child(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let sub = root.join("package");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.into()), 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(sub, window, cx);
+                ws.sessions()[0].update(cx, |s, cx| s.refresh_git(cx));
+            });
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_after_missing_child_identity(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        // Use the same spelling as Git even when the temp directory is a symlink.
+        #[cfg(unix)]
+        let root = scratch.0.canonicalize().unwrap().join("app");
+        #[cfg(not(unix))]
+        let root = scratch.0.join("app");
+        // The child's first root lookup fails before the repository exists.
+        let (workspace, mut cx) = workspace_with_child(cx, &root);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), None));
+        if !repository(&root, "first") {
+            return;
+        }
+        std::fs::write(root.join("external.txt"), "new").unwrap();
+        let poll = git::observe(&Folder::here(&root), None).unwrap();
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_rejects_dirty_child_after_equal_poll(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace_with_child(cx, &root);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+        let temporary = root.join("temporary.txt");
+        std::fs::write(&temporary, "new").unwrap();
+        let delayed = git::observe(&Folder::here(root.join("package")), None).unwrap();
+        assert_eq!(delayed.snapshot.as_ref().unwrap().files.len(), 1);
+        std::fs::remove_file(temporary).unwrap();
+        let poll = git::observe(&Folder::here(&root), None).unwrap();
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.update(&mut cx, |s, cx| s.observe_sidebar_git(&delayed, cx));
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+    }
+
     #[gpui_kit::test]
     fn files_updates_review_counts_in_every_matching_tab(cx: &mut TestAppContext) {
         let scratch = crate::TestDir::new();
@@ -1093,13 +1164,13 @@ mod history_refresh_tests {
         let added = root.join("external.txt");
         std::fs::write(&added, "outside editor").unwrap();
         if matches!(subfolder, Subfolder::Shared) {
-            // Only package needs the first update. Both folders need the
-            // second, emitted before the first verification can run.
-            let first = git::observe(&Folder::here(&second), None).unwrap();
-            for tab in &sessions {
-                tab.update(&mut cx, |s, cx| s.observe_sidebar_git(&first, cx));
-            }
+            // A newer direct read leaves only package eligible for the first
+            // poll. Both need its successor before verification can run.
             let first = git::observe(&Folder::here(root), None).unwrap();
+            let direct = git::observe(&Folder::here(&second), None).unwrap();
+            for tab in &sessions {
+                tab.update(&mut cx, |s, cx| s.observe_sidebar_git(&direct, cx));
+            }
             let extra = root.join("another.txt");
             std::fs::write(&extra, "second poll").unwrap();
             let latest = git::observe(&Folder::here(root), None).unwrap();

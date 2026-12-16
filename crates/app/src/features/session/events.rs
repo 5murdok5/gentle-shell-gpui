@@ -794,26 +794,30 @@ impl SessionView {
         .detach();
     }
 
-    /// A prior match nominates a folder for verification, never for publication.
-    /// Recheck after the lookup: the tab or its latest inventory may have moved.
+    /// Nominate a prior match or a child whose root lookup failed. Only the
+    /// background check can confirm its inventory. Even an unchanged snapshot
+    /// must advance freshness so a delayed direct scan cannot replace it.
     pub(crate) fn sidebar_git_candidate(
         &self,
         read: &git::Observation,
         cx: &App,
     ) -> Option<git::Folder> {
-        let old = self.git.observed.as_ref()?;
-        if old.cwd == read.cwd
-            || !old.same_inventory(read)
-            || self
-                .git
-                .latest_scan
-                .is_some_and(|last| last >= read.started)
-            || old.snapshot == read.snapshot
+        if self
+            .git
+            .latest_scan
+            .is_some_and(|last| last >= read.started)
         {
             return None;
         }
         let cwd = self.git_folder(cx)?;
-        (old.cwd == cwd && read.matches_backend(&cwd)).then_some(cwd)
+        if cwd == read.cwd {
+            return None;
+        }
+        let candidate = match &self.git.observed {
+            Some(old) => old.cwd == cwd && old.same_inventory(read),
+            None => read.snapshot.is_some() && read.has_child_in_scope(&cwd),
+        };
+        (candidate && read.matches_backend(&cwd)).then_some(cwd)
     }
 
     /// Accept only a read made for this folder or freshly verified for it.
