@@ -2092,7 +2092,7 @@ fn paint_frame(
     // One layer for the grid: a screen of text is thousands of glyphs, and
     // each took its own place in the window's draw order on every frame
     // the shell wrote. Within it backgrounds still go under the text.
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         paint_images(&frame.images, ImageLayer::Background, window);
         for (bounds, color) in &frame.backgrounds {
             window.paint_quad(fill(*bounds, *color));

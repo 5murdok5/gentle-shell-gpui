@@ -535,6 +535,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_pane)))
             .on_action(cx.listener(Self::on_close_pane))
             .on_action(cx.listener(Self::behind_screen(Self::on_reopen_closed)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_continue_last_session)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_next_pane)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_prev_pane)))
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
@@ -1267,9 +1268,9 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| gpui_kit::open_window(options, cx, |_, _| workspace.clone()))
-            .unwrap();
+        let content = workspace.clone();
+        let opening = cx.update(|cx| gpui_kit::open_window(options, cx, move |_, _| content));
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, _| window.set_rem_size(px(16. * scale)));
         cx.run_until_parked();
@@ -1537,15 +1538,14 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| {
-                let probe = DragProbe {
-                    workspace: workspace.clone(),
-                    downs: downs.clone(),
-                };
-                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let probe = DragProbe {
+                workspace: workspace.clone(),
+                downs: downs.clone(),
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);

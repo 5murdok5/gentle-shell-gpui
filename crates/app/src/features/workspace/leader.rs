@@ -147,7 +147,7 @@ impl Workspace {
                     // the empty workspace through it.
                     if self.tab().is_none()
                         && !window.is_action_available(action.as_ref(), cx)
-                        && window.is_action_available_in(action.as_ref(), &self.focus)
+                        && window.is_action_available_in(action.as_ref(), &self.focus, cx)
                     {
                         self.focus.focus(window, cx);
                     }

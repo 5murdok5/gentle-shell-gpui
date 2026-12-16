@@ -168,12 +168,13 @@ impl Backend {
     /// How this computer sees `path`, a path the backend printed (`git
     /// rev-parse --show-toplevel`): the reverse of [`Self::path`]. In WSL,
     /// `/mnt/c/a` is `C:\a` and `/home/a` is `\\wsl.localhost\<distro>\home\a`;
-    /// elsewhere it is unchanged.
+    /// elsewhere it is unchanged. A path this computer already spells (a
+    /// drive, a share, `//wsl.localhost/…` with forward slashes too) is kept.
     pub fn host_path(&self, path: &str) -> String {
         let Self::Wsl { distro } = self else {
             return path.to_string();
         };
-        if !path.starts_with('/') {
+        if !path.starts_with('/') || path.starts_with("//") {
             return path.to_string();
         }
         if let Some(rest) = path.strip_prefix("/mnt/") {
@@ -525,6 +526,24 @@ mod tests {
             prefix: vec!["orb".into()],
         };
         assert_eq!(orb.host_path("/Users/ana/api"), "/Users/ana/api");
+    }
+
+    /// A path already spelled as this computer sees it comes back as it is:
+    /// a WSL share (either separator), a drive path, a verbatim one. Only a
+    /// path the distro printed (`/…`) is mapped.
+    #[test]
+    fn host_paths_stay_as_they_are() {
+        let ubuntu = wsl();
+        for host in [
+            r"\\wsl.localhost\Ubuntu\home\ana\s\a.jsonl",
+            "//wsl.localhost/Ubuntu/home/ana/s/a.jsonl",
+            r"\\wsl$\Ubuntu\home\ana\s\a.jsonl",
+            "//wsl$/Ubuntu/home/ana/s/a.jsonl",
+            r"C:\Users\ana\s\a.jsonl",
+            r"\\?\C:\Users\ana\s\a.jsonl",
+        ] {
+            assert_eq!(ubuntu.host_path(host), host, "{host}");
+        }
     }
 
     /// The argv really runs the program in the folder, spaces and all.

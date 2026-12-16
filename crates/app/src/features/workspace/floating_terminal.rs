@@ -42,7 +42,7 @@ impl Workspace {
         };
         // A later dialog or launch may already own the keyboard.
         if float.view.focus_handle(cx).is_focused(window) {
-            if window.is_action_available_in(&OpenPalette, &origin) {
+            if window.is_action_available_in(&OpenPalette, &origin, cx) {
                 origin.focus(window, cx);
             } else if self.overlay.is_some() {
                 self.focus.focus(window, cx);

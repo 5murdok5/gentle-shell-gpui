@@ -1,7 +1,7 @@
-//! Drawing the page: shapes are tessellated once, in page units, and kept
-//! by id; each frame only moves their vertices onto the screen (camera,
-//! and the live move or resize of a selection), so panning, zooming and
-//! dragging never re-tessellate. The dotted grid, the live stroke and the
+//! Drawing the page: shapes are outlined once, in page units, and kept by
+//! id; each frame replays those outlines onto the screen (camera, and the
+//! live move or resize of a selection), so panning, zooming and dragging
+//! never recompute an ink outline. The dotted grid, the live stroke and the
 //! selection chrome are painted on top.
 
 use std::cell::RefCell;
@@ -14,10 +14,6 @@ use gpui_kit::*;
 
 use crate::shared::ui;
 
-/// Lyon's flattening tolerance, page units. The outlines' control points
-/// are already dense, so a coarse bound looks the same and keeps a stroke to
-/// a few hundred vertices (0.02 made pages of ink cost ~1 GB).
-const TOLERANCE: f32 = 0.25;
 /// Pattern fill: hatch spacing and line width, page units.
 const HATCH_GAP: f32 = 9.;
 /// Grid spacing at 100 %, and the closest dots may get on screen (px).
@@ -26,14 +22,65 @@ const GRID_MIN_PX: f32 = 16.;
 /// How long a laser point glows.
 pub(super) const LASER_LIFE: f32 = 1.1;
 
-/// A shape's tessellated pieces, in page units.
+/// A shape's outlined pieces, in page units.
 #[derive(Default)]
 pub(super) struct Geo {
     /// The shape's box, kept so culling and erasing never walk its points.
     pub bounds: Rect,
-    fill: Option<Path<Pixels>>,
-    hatch: Option<Path<Pixels>>,
-    stroke: Option<Path<Pixels>>,
+    fill: Option<Contours>,
+    hatch: Option<Contours>,
+    stroke: Option<Contours>,
+}
+
+/// One step of a contour, in page units.
+#[derive(Clone, Copy)]
+enum Seg {
+    Move(P),
+    Line(P),
+    Curve { to: P, ctrl: P },
+    Close,
+}
+
+/// A path in page units, filled non-zero, or stroked `stroke` page units
+/// wide. GPUI's paths can't move once built, so each frame replays these
+/// onto the screen.
+#[derive(Clone, Default)]
+pub(super) struct Contours {
+    segs: Vec<Seg>,
+    stroke: Option<f32>,
+}
+
+impl Contours {
+    fn stroked(width: f32) -> Self {
+        Self {
+            segs: Vec::new(),
+            stroke: Some(width),
+        }
+    }
+
+    fn move_to(&mut self, p: P) {
+        self.segs.push(Seg::Move(p));
+    }
+
+    fn line_to(&mut self, p: P) {
+        self.segs.push(Seg::Line(p));
+    }
+
+    fn curve_to(&mut self, to: P, ctrl: P) {
+        self.segs.push(Seg::Curve { to, ctrl });
+    }
+
+    fn close(&mut self) {
+        self.segs.push(Seg::Close);
+    }
+
+    fn polygon(&mut self, points: &[P]) {
+        self.move_to(points[0]);
+        for p in &points[1..] {
+            self.line_to(*p);
+        }
+        self.close();
+    }
 }
 
 pub(super) type GeoCache = Rc<RefCell<HashMap<u64, Geo>>>;
@@ -94,25 +141,45 @@ impl Affine {
         Rect::from_corners(self.apply([r.x, r.y]), self.apply([r.right(), r.bottom()]))
     }
 
-    fn place(&self, path: &Path<Pixels>, origin: Point<Pixels>) -> Path<Pixels> {
-        let (ox, oy) = (f32::from(origin.x), f32::from(origin.y));
-        let map = |p: Point<Pixels>| {
-            point(
-                px(f32::from(p.x) * self.sx + self.tx + ox),
-                px(f32::from(p.y) * self.sy + self.ty + oy),
-            )
-        };
-        let mut out = path.clone();
-        for v in &mut out.vertices {
-            v.xy_position = map(v.xy_position);
+    /// Replays `contours` onto the screen into `builder`.
+    fn replay(&self, contours: &Contours, origin: Point<Pixels>, builder: &mut PathBuilder) {
+        let at = |p: P| origin + pt(self.apply(p));
+        for seg in &contours.segs {
+            match *seg {
+                Seg::Move(p) => builder.move_to(at(p)),
+                Seg::Line(p) => builder.line_to(at(p)),
+                Seg::Curve { to, ctrl } => builder.curve_to(at(to), at(ctrl)),
+                Seg::Close => builder.close(),
+            }
         }
-        let a = map(path.bounds.origin);
-        let b = map(path.bounds.bottom_right());
-        out.bounds = Bounds::from_corners(
-            point(a.x.min(b.x), a.y.min(b.y)),
-            point(a.x.max(b.x), a.y.max(b.y)),
-        );
-        out
+    }
+
+    /// Whether every point of `contours` stays finite on the screen. A
+    /// finite box doesn't promise it: smoothing huge coordinates can
+    /// overflow a midpoint, and GPUI rejects a path holding such a point.
+    fn finite(&self, contours: &Contours) -> bool {
+        contours.segs.iter().all(|seg| {
+            let points: &[P] = match seg {
+                Seg::Move(p) | Seg::Line(p) => std::slice::from_ref(p),
+                Seg::Curve { to, ctrl } => &[*to, *ctrl],
+                Seg::Close => &[],
+            };
+            points
+                .iter()
+                .all(|p| self.apply(*p).iter().all(|v| v.is_finite()))
+        })
+    }
+
+    /// `contours` on the screen, ready to paint; `None` when it has a
+    /// non-finite point.
+    fn place(&self, contours: &Contours, origin: Point<Pixels>) -> Option<Path> {
+        let mut builder = match contours.stroke {
+            // A stroke scales with the page, as its outline once did.
+            Some(width) => PathBuilder::stroke(px(width * (self.sx * self.sy).abs().sqrt())),
+            None => fill_builder(),
+        };
+        self.replay(contours, origin, &mut builder);
+        builder.build().ok()
     }
 }
 
@@ -121,30 +188,30 @@ fn pt(p: P) -> Point<Pixels> {
 }
 
 fn fill_builder() -> PathBuilder {
-    PathBuilder::fill().with_style(PathStyle::Fill(
-        FillOptions::non_zero().with_tolerance(TOLERANCE),
-    ))
+    PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::NonZero,
+    }))
 }
 
 /// A closed loop through `points` smoothed with quadratic curves through
 /// their midpoints (how perfect-freehand outlines are meant to be drawn).
-fn smooth_loop(builder: &mut PathBuilder, points: &[P]) {
+fn smooth_loop(builder: &mut Contours, points: &[P]) {
     let n = points.len();
     if n < 3 {
         return;
     }
     let mid = |a: P, b: P| [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-    builder.move_to(pt(mid(points[0], points[1])));
+    builder.move_to(mid(points[0], points[1]));
     for i in 1..=n {
         let c = points[i % n];
         let next = points[(i + 1) % n];
-        builder.curve_to(pt(mid(c, next)), pt(c));
+        builder.curve_to(mid(c, next), c);
     }
     builder.close();
 }
 
 /// A segment with round ends, `r` thick on each side.
-fn capsule(builder: &mut PathBuilder, a: P, b: P, r: f32) {
+fn capsule(builder: &mut Contours, a: P, b: P, r: f32) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = dx.hypot(dy);
     let (nx, ny) = if len < 1e-4 {
@@ -163,21 +230,13 @@ fn capsule(builder: &mut PathBuilder, a: P, b: P, r: f32) {
         let t = angle + std::f32::consts::PI + std::f32::consts::PI * i as f32 / STEPS as f32;
         ring.push([a[0] + r * t.cos(), a[1] + r * t.sin()]);
     }
-    builder.move_to(pt(ring[0]));
-    for p in &ring[1..] {
-        builder.line_to(pt(*p));
-    }
-    builder.close();
+    builder.polygon(&ring);
 }
 
-fn polygon_path(points: &[P]) -> Option<Path<Pixels>> {
-    let mut b = fill_builder();
-    b.move_to(pt(points[0]));
-    for p in &points[1..] {
-        b.line_to(pt(*p));
-    }
-    b.close();
-    b.build().ok()
+fn polygon_path(points: &[P]) -> Contours {
+    let mut b = Contours::default();
+    b.polygon(points);
+    b
 }
 
 /// An ink outline as a filled path.
@@ -186,7 +245,7 @@ pub(super) fn ink_path(
     style: &Style,
     highlighter: bool,
     last: bool,
-) -> Option<Path<Pixels>> {
+) -> Option<Contours> {
     let outline = freehand::outline(
         points,
         &canvas::stroke_options(style.pen, highlighter, style.width(), last),
@@ -194,9 +253,9 @@ pub(super) fn ink_path(
     if outline.len() < 3 {
         return None;
     }
-    let mut b = fill_builder();
+    let mut b = Contours::default();
     smooth_loop(&mut b, &outline);
-    b.build().ok()
+    Some(b)
 }
 
 /// The pen previews' squiggle box (page units) and its size (index into
@@ -206,13 +265,13 @@ const PREVIEW_H: f32 = 26.;
 const PREVIEW_SIZE: u8 = 2;
 
 thread_local! {
-    /// Each pen's preview, tessellated once.
-    static PEN_PREVIEWS: [Option<Path<Pixels>>; 3] = Pen::ALL.map(pen_preview_path);
+    /// Each pen's preview, outlined once.
+    static PEN_PREVIEWS: [Option<Contours>; 3] = Pen::ALL.map(pen_preview_path);
 }
 
 /// One wave drawn slow at its ends and fast in the middle, as a hand
 /// would, so the pen's speed-driven width shows.
-fn pen_preview_path(pen: Pen) -> Option<Path<Pixels>> {
+fn pen_preview_path(pen: Pen) -> Option<Contours> {
     const N: usize = 24;
     let points: Vec<P> = (0..N)
         .map(|i| {
@@ -244,26 +303,29 @@ pub(super) fn pen_preview(pen: Pen, color: Hsla, bounds: Bounds<Pixels>, window:
     };
     let i = Pen::ALL.iter().position(|p| *p == pen).unwrap_or(0);
     PEN_PREVIEWS.with(|paths| {
-        if let Some(path) = &paths[i] {
-            window.paint_path(at.place(path, bounds.origin), color);
+        if let Some(path) = paths[i]
+            .as_ref()
+            .and_then(|contours| at.place(contours, bounds.origin))
+        {
+            window.paint_path(path, color);
         }
     });
 }
 
-fn hatch_path(poly: &[P], width: f32) -> Option<Path<Pixels>> {
+fn hatch_path(poly: &[P], width: f32) -> Option<Contours> {
     let lines = geom::hatch(poly, HATCH_GAP.max(width * 3.));
     if lines.is_empty() {
         return None;
     }
-    let mut b = fill_builder();
+    let mut b = Contours::default();
     let r = (width * 0.35).clamp(0.5, 2.5);
     for (a, c) in lines {
         capsule(&mut b, a, c, r);
     }
-    b.build().ok()
+    Some(b)
 }
 
-/// Tessellates a shape and measures its box; text, notes and images are
+/// Outlines a shape and measures its box; text, notes and images are
 /// elements and get only the box.
 pub(super) fn build(shape: &Shape) -> Geo {
     let style = &shape.style;
@@ -281,35 +343,35 @@ pub(super) fn build(shape: &Shape) -> Geo {
         } => {
             geo.stroke = ink_path(points, style, *highlighter, true);
             if let Some(poly) = poly.as_ref().filter(|_| style.fill != Fill::None) {
-                let mut b = fill_builder();
+                let mut b = Contours::default();
                 smooth_loop(&mut b, poly);
-                geo.fill = b.build().ok();
+                geo.fill = Some(b);
             }
         }
         Kind::Rect { .. } | Kind::Ellipse { .. } => {
             let poly = poly.unwrap_or_default();
             if poly.len() >= 3 {
-                let mut ring = PathBuilder::stroke(px(style.width()));
-                ring.add_polygon(&poly.iter().map(|p| pt(*p)).collect::<Vec<_>>(), true);
-                geo.stroke = ring.build().ok();
+                let mut ring = Contours::stroked(style.width());
+                ring.polygon(&poly);
+                geo.stroke = Some(ring);
                 if style.fill != Fill::None {
-                    geo.fill = polygon_path(&poly);
+                    geo.fill = Some(polygon_path(&poly));
                 }
             }
         }
         Kind::Line { a, b } => {
-            let mut path = fill_builder();
+            let mut path = Contours::default();
             capsule(&mut path, *a, *b, half);
-            geo.stroke = path.build().ok();
+            geo.stroke = Some(path);
         }
         Kind::Arrow { a, b } => {
-            let mut path = fill_builder();
+            let mut path = Contours::default();
             capsule(&mut path, *a, *b, half);
             if let Some((l, r)) = geom::arrow_head(*a, *b, canvas::arrow_head_size(style.width())) {
                 capsule(&mut path, *b, l, half);
                 capsule(&mut path, *b, r, half);
             }
-            geo.stroke = path.build().ok();
+            geo.stroke = Some(path);
         }
         Kind::Text { .. } | Kind::Note { .. } | Kind::Image { .. } => {}
     }
@@ -355,34 +417,68 @@ pub(super) fn paint_items(
     batch.flush(window);
 }
 
-/// Consecutive opaque paths of one color drawn as a single path: every path
-/// is a primitive the GPU renders on its own, so a page of handwriting would
-/// cost one per stroke. Order is kept (only neighbours merge), and only
-/// opaque ones do: translucent overlaps must still darken where they cross.
+/// Consecutive opaque filled paths of one color drawn as a single path:
+/// every path is a primitive the GPU renders on its own, so a page of
+/// handwriting would cost one per stroke. Order is kept (only neighbours
+/// merge), and only opaque ones do: translucent overlaps must still darken
+/// where they cross. Stroked outlines are painted on their own.
+///
+/// One path fills non-zero over all its loops, so two loops wound in
+/// opposite directions cancel where they overlap. Only a path whose box
+/// (`area`, on the screen) clears everything already merged joins; one
+/// that overlaps starts the next batch, which keeps its coverage whole.
 #[derive(Default)]
-struct Batch(Option<(Hsla, Path<Pixels>)>);
+struct Batch(Option<Merged>);
+
+struct Merged {
+    color: Hsla,
+    path: PathBuilder,
+    area: Rect,
+}
 
 impl Batch {
-    fn draw(&mut self, path: Path<Pixels>, color: Hsla, window: &mut Window) {
-        if color.a < 1. {
+    fn draw(
+        &mut self,
+        contours: &Contours,
+        at: Affine,
+        area: Rect,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        // GPUI would reject the whole merged path for one bad point,
+        // taking the valid paths already in it along.
+        if !at.finite(contours) {
+            return;
+        }
+        let finite = [area.x, area.y, area.w, area.h]
+            .iter()
+            .all(|v| v.is_finite());
+        if color.a < 1. || contours.stroke.is_some() || !finite {
             self.flush(window);
-            window.paint_path(path, color);
+            if let Some(path) = at.place(contours, origin) {
+                window.paint_path(path, color);
+            }
             return;
         }
         match &mut self.0 {
-            Some((current, merged)) if *current == color => {
-                merged.bounds = merged.bounds.union(&path.bounds);
-                merged.vertices.extend(path.vertices);
+            Some(merged) if merged.color == color && !merged.area.intersects(&area) => {
+                at.replay(contours, origin, &mut merged.path);
+                merged.area = merged.area.union(&area);
             }
             _ => {
                 self.flush(window);
-                self.0 = Some((color, path));
+                let mut path = fill_builder();
+                at.replay(contours, origin, &mut path);
+                self.0 = Some(Merged { color, path, area });
             }
         }
     }
 
     fn flush(&mut self, window: &mut Window) {
-        if let Some((color, path)) = self.0.take() {
+        if let Some(Merged { color, path, .. }) = self.0.take()
+            && let Ok(path) = path.build()
+        {
             window.paint_path(path, color);
         }
     }
@@ -397,6 +493,9 @@ fn paint_geo(
 ) {
     let style = &item.style;
     let alpha = style.alpha() * item.fade;
+    // Every piece of the shape lies within its box: a fill and the outline
+    // around it overlap, so they never share a batch either.
+    let area = item.at.rect(&geo.bounds);
     let stroke = color(style.color);
     let fill = color(style.fill_color());
     if let Some(path) = &geo.fill {
@@ -404,15 +503,18 @@ fn paint_geo(
             Fill::Semi | Fill::Pattern => 0.22,
             _ => 1.,
         };
-        batch.draw(item.at.place(path, origin), fill.opacity(alpha * a), window);
+        batch.draw(path, item.at, area, origin, fill.opacity(alpha * a), window);
     }
     if let Some(path) = &geo.hatch {
-        batch.draw(item.at.place(path, origin), fill.opacity(alpha), window);
+        batch.draw(path, item.at, area, origin, fill.opacity(alpha), window);
     }
     if let Some(path) = &geo.stroke {
         let a = if item.highlighter { 0.42 } else { 1. };
         batch.draw(
-            item.at.place(path, origin),
+            path,
+            item.at,
+            area,
+            origin,
             stroke.opacity(alpha * a),
             window,
         );
@@ -452,7 +554,7 @@ pub(super) fn grid(bounds: Bounds<Pixels>, camera: &canvas::Camera, window: &mut
 #[derive(Default)]
 pub(super) struct Chrome {
     /// The stroke being drawn: its path in page units and how it looks.
-    pub live: Option<(Path<Pixels>, Style, bool)>,
+    pub live: Option<(Contours, Style, bool)>,
     /// The shape being dragged out, in page units.
     pub preview: Option<(Geo, Style)>,
     pub camera: Affine,
@@ -511,12 +613,11 @@ impl Chrome {
             paint_geo(geo, &item, origin, &mut batch, window);
             batch.flush(window);
         }
-        if let Some((path, style, highlighter)) = &self.live {
+        if let Some((contours, style, highlighter)) = &self.live
+            && let Some(path) = self.camera.place(contours, origin)
+        {
             let a = if *highlighter { 0.42 } else { 1. };
-            window.paint_path(
-                self.camera.place(path, origin),
-                color(style.color).opacity(style.alpha() * a),
-            );
+            window.paint_path(path, color(style.color).opacity(style.alpha() * a));
         }
         let accent = ui::accent();
         for r in &self.boxes {
@@ -561,10 +662,9 @@ impl Chrome {
                 window.paint_path(path, accent);
             }
             if self.lasso.len() > 2
-                && let Some(path) = polygon_path(&self.lasso)
+                && let Some(path) = Affine::default().place(&polygon_path(&self.lasso), origin)
             {
-                let ident = Affine::default();
-                window.paint_path(ident.place(&path, origin), accent.opacity(0.06));
+                window.paint_path(path, accent.opacity(0.06));
             }
         }
         if let Some((p, r)) = self.eraser {
@@ -593,12 +693,11 @@ impl Chrome {
                 continue;
             }
             for (r, alpha) in [(6. * life + 2., 0.18 * life), (2.2 * life + 0.8, life)] {
-                let mut path = fill_builder();
-                capsule(&mut path, a, b, r);
-                if let Ok(path) = path.build() {
-                    let ident = Affine::default();
+                let mut contours = Contours::default();
+                capsule(&mut contours, a, b, r);
+                if let Some(path) = Affine::default().place(&contours, origin) {
                     window.paint_path(
-                        ident.place(&path, origin),
+                        path,
                         if alpha < 0.5 {
                             red.opacity(alpha)
                         } else {
@@ -614,4 +713,27 @@ impl Chrome {
 /// Seconds since `t`.
 pub(super) fn age(t: Instant) -> f32 {
     t.elapsed().as_secs_f32()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Affine, Contours, smooth_loop};
+
+    #[test]
+    fn a_contour_whose_smoothing_overflows_is_not_finite_on_screen() {
+        let screen = Affine {
+            sx: 1.,
+            sy: 1.,
+            tx: 0.,
+            ty: 0.,
+        };
+        // Its box is finite; the midpoint between the two far points isn't.
+        let mut huge = Contours::default();
+        smooth_loop(&mut huge, &[[0., 0.], [2e38, 10.], [2e38, 20.], [0., 30.]]);
+        assert!(!screen.finite(&huge));
+
+        let mut drawn = Contours::default();
+        smooth_loop(&mut drawn, &[[0., 0.], [20., 10.], [20., 20.], [0., 30.]]);
+        assert!(screen.finite(&drawn));
+    }
 }

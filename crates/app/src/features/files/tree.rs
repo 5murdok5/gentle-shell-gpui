@@ -3061,13 +3061,12 @@ mod remote_tests {
             cx.on_action(move |open: &OpenFile, _| seen.borrow_mut().push(open.clone()));
         });
         let root = local.clone();
-        let (window, tree) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, tree) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
         let events: Rc<RefCell<Vec<FileTreeEvent>>> = Rc::default();
         let heard_events = events.clone();
@@ -3258,13 +3257,12 @@ mod remote_tests {
                 path: None,
             });
         });
-        let (window, tree) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx))
             })
-            .unwrap();
+        });
+        let (window, tree) = cx.foreground_executor().block_test(opening).unwrap();
         (tree, VisualTestContext::from_window(window, cx).into_mut())
     }
 

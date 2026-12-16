@@ -134,14 +134,6 @@ impl Render for LiveLayer {
 /// placeholders drawn before it have recorded where they landed.
 struct Indicators(LiveSlots);
 
-impl IntoElement for Indicators {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Indicators {
     type RequestLayoutState = ();
     type PrepaintState = Vec<(AnyElement, Bounds<Pixels>)>;
