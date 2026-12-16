@@ -163,7 +163,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         Mode::Background
     } else {
         // The window as it is once in front: bringing it there can move it.
-        let w = &native::focus(w).map_err(|e| error("failed", e))?;
+        let w = &native::focus(w, op.point(w.width, w.height)).map_err(|e| error("failed", e))?;
         foreground(w, op).map_err(|e| error("failed", e))?;
         Mode::Foreground
     };

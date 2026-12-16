@@ -125,6 +125,18 @@ impl Op {
         }
     }
 
+    /// The window-relative point an input op lands on in a `width`×`height`
+    /// window (a scroll without one, its middle), so input waits until no
+    /// other app's window covers it. Typing and keys go to the focused
+    /// window wherever it is: `None`.
+    pub fn point(&self, width: f64, height: f64) -> Option<(f64, f64)> {
+        match *self {
+            Op::Click { x, y, .. } => Some((x, y)),
+            Op::Scroll { x, y, .. } => Some((x.unwrap_or(width / 2.), y.unwrap_or(height / 2.))),
+            _ => None,
+        }
+    }
+
     /// Whether an input op asked for the foreground path only
     /// (`--foreground`, `"foreground": true`).
     pub fn foreground_only(&self) -> bool {
@@ -223,23 +235,20 @@ pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>
     false
 }
 
-/// Window `id` from `windows` (frontmost first) once a click at its place
-/// would reach it: no window of another process listed before it overlaps
-/// it. An app the OS already calls active still has its windows reordered
-/// a few frames later, and a click sent before that lands on the window
-/// that was over it.
-pub fn in_front(windows: &[Window], id: u64) -> Option<&Window> {
+/// Window `id` from `windows` (frontmost first) once input at `point`
+/// (window-relative) would reach it: no window of another process listed
+/// before it covers that point. An app the OS already calls active still
+/// has its windows reordered a few frames later, and a click sent before
+/// that lands on the window that was over it.
+pub fn in_front(windows: &[Window], id: u64, point: (f64, f64)) -> Option<&Window> {
     let at = windows.iter().position(|w| w.id == id)?;
     let target = &windows[at];
-    let overlaps = |w: &Window| {
-        w.x < target.x + target.width
-            && target.x < w.x + w.width
-            && w.y < target.y + target.height
-            && target.y < w.y + w.height
-    };
+    let (x, y) = (target.x + point.0, target.y + point.1);
+    let covers =
+        |w: &Window| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y);
     windows[..at]
         .iter()
-        .all(|w| w.pid == target.pid || !overlaps(w))
+        .all(|w| w.pid == target.pid || !covers(w))
         .then_some(target)
 }
 
@@ -1143,19 +1152,38 @@ mod tests {
             height,
         };
         let target = w(1, 10, 100., 100., 200., 300.);
-        // Another app's window over it: not yet.
+        let at = (20., 30.);
+        // Another app's window over the point: not yet.
         let cover = w(2, 20, 0., 0., 400., 400.);
-        assert_eq!(in_front(&[cover.clone(), target.clone()], 1), None);
+        assert_eq!(in_front(&[cover.clone(), target.clone()], 1, at), None);
         // Reordered: in front, as it is now.
-        assert_eq!(in_front(&[target.clone(), cover.clone()], 1), Some(&target));
-        // Windows above it that don't overlap it, or are its own app's.
-        let beside = w(3, 20, 300., 100., 100., 100.);
+        let list = [target.clone(), cover];
+        assert_eq!(in_front(&list, 1, at), Some(&target));
+        // Another app's window over part of it, not the point (an
+        // always-on-top one stays there): the point is reachable.
+        let corner = w(3, 20, 250., 350., 100., 100.);
+        let list = [corner.clone(), target.clone()];
+        assert_eq!(in_front(&list, 1, at), Some(&target));
+        // The same window over the point (screen 260, 360).
+        assert_eq!(in_front(&list, 1, (160., 260.)), None);
+        // Its own app's windows above it don't count.
         let own = w(4, 10, 0., 0., 400., 400.);
-        assert_eq!(in_front(&[beside, own, target.clone()], 1), Some(&target));
-        // Overlapping by a single point's width still covers.
-        let corner = w(5, 30, 299., 399., 50., 50.);
-        assert_eq!(in_front(&[corner, target.clone()], 1), None);
-        assert_eq!(in_front(&[target], 9), None);
+        assert_eq!(in_front(&[own, target.clone()], 1, at), Some(&target));
+        assert_eq!(in_front(&[target], 9, at), None);
+    }
+
+    #[test]
+    fn only_input_at_a_point_waits_for_the_window_to_be_uncovered() {
+        let op = |line: &str| parse_args(&args(line)).unwrap();
+        assert_eq!(op("click 42 10 20").point(200., 100.), Some((10., 20.)));
+        assert_eq!(
+            op("scroll 42 100 --at 5,6").point(200., 100.),
+            Some((5., 6.))
+        );
+        assert_eq!(op("scroll 42 100").point(200., 100.), Some((100., 50.)));
+        // Keys and text go to the focused window: no point to uncover.
+        assert_eq!(op("type 42 hi").point(200., 100.), None);
+        assert_eq!(op("key 42 enter").point(200., 100.), None);
     }
 
     #[test]

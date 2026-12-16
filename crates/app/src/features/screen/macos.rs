@@ -256,9 +256,10 @@ pub fn input_ready() -> Result<(), String> {
     }
 }
 
-/// Bring `w`'s app forward and wait until `w` is in front; `w` as it is
-/// then (a window manager may have moved it).
-pub fn focus(w: &Window) -> Result<Window, String> {
+/// Bring `w`'s app forward and, for input at `point`, wait until no other
+/// app's window covers it there; `w` as it is then (a window manager may
+/// have moved it).
+pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_app_kit::{
         NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
@@ -269,7 +270,8 @@ pub fn focus(w: &Window) -> Result<Window, String> {
     // The window server reorders the windows a few frames after the app
     // reads as active (about 30 ms here): a click before that lands on the
     // window that was over it, and the app never sees it. So input waits
-    // until no other app's window covers `w`. Windows of apps that aren't
+    // until no other app's window covers the point (typing and keys go to
+    // the active app wherever its window is). Windows of apps that aren't
     // regular (a window manager's focus border, an overlay) take no clicks
     // and stay over it, so they don't count.
     let regular = |pid: u32| {
@@ -277,6 +279,9 @@ pub fn focus(w: &Window) -> Result<Window, String> {
             .is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
     };
     let in_front = || {
+        let Some(point) = point else {
+            return Some(w.clone());
+        };
         let list = windows().ok()?;
         // Only the windows above it matter: ask about their apps alone.
         let at = list.iter().position(|other| other.id == w.id)?;
@@ -285,7 +290,7 @@ pub fn focus(w: &Window) -> Result<Window, String> {
             .take(at + 1)
             .filter(|other| other.pid == w.pid || regular(other.pid))
             .collect();
-        gentle_core::screen::in_front(&list, w.id).cloned()
+        gentle_core::screen::in_front(&list, w.id, point).cloned()
     };
     // Already active: activating again would make the next click only
     // bring its window forward in some apps.

@@ -365,9 +365,10 @@ pub fn input_ready() -> Result<(), String> {
 }
 
 /// Restore the window if minimized and bring it to the foreground; input
-/// is only sent once its process owns the foreground and no other app's
-/// window covers it (a click would land on that one). `w` as it is then.
-pub fn focus(w: &Window) -> Result<Window, String> {
+/// is only sent once its process owns the foreground and, for input at
+/// `point`, no other app's window covers it there (a click would land on
+/// that one). `w` as it is then.
+pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     dpi_aware();
     let hwnd = hwnd(w);
     unsafe {
@@ -393,10 +394,13 @@ pub fn focus(w: &Window) -> Result<Window, String> {
     loop {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-        if pid == w.pid
-            && let Some(now) = gentle_core::screen::in_front(&windows()?, w.id)
-        {
-            return Ok(now.clone());
+        if pid == w.pid {
+            let Some(point) = point else {
+                return Ok(w.clone());
+            };
+            if let Some(now) = gentle_core::screen::in_front(&windows()?, w.id, point) {
+                return Ok(now.clone());
+            }
         }
         if Instant::now() >= until {
             return Err(format!("couldn't bring {} to the front", w.app));
