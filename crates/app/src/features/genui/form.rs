@@ -499,7 +499,11 @@ impl PanelView {
                     .children(error.map(problem))
                     .into_any_element();
             }
+            // The question names the group, so two questions' "Yes" stay apart.
             FieldType::Radio => v_flex()
+                .id(SharedString::from(format!("genui-choices-{}", field.id)))
+                .role(Role::ListBox)
+                .aria_label(field.label.clone())
                 .gap_0p5()
                 .children(field.options.iter().enumerate().map(|(i, option)| {
                     let on = choice.as_str() == Some(option.value.as_str());
@@ -549,6 +553,9 @@ impl PanelView {
             FieldType::Select | FieldType::Multiselect => {
                 let multiple = field.kind == FieldType::Multiselect;
                 h_flex()
+                    .id(SharedString::from(format!("genui-choices-{}", field.id)))
+                    .role(Role::ListBox)
+                    .aria_label(field.label.clone())
                     .flex_wrap()
                     .gap_1p5()
                     .children(field.options.iter().enumerate().map(|(i, option)| {

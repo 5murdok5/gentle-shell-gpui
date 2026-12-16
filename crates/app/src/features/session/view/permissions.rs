@@ -105,6 +105,8 @@ impl SessionView {
                             .role(Role::ListBoxOption)
                             .aria_label(language::text(cx, mode.label_key()))
                             .aria_selected(is_current)
+                            // The keyboard's row, apart from the mode in force.
+                            .when(i == cursor, |this| this.aria_active_descendant())
                             .relative()
                             .w_full()
                             .gap_3()

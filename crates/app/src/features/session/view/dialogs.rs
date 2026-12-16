@@ -216,6 +216,10 @@ impl SessionView {
                         ui::option_row(("option", i), selected)
                             .debug_selector(move || format!("dialog-option-{i}"))
                             .aria_label(label.clone())
+                            // Selected is what is checked (or in force); the
+                            // keyboard's row is the active one.
+                            .aria_selected(checkbox.map_or(is_current, |(checked, _)| checked))
+                            .when(selected, |this| this.aria_active_descendant())
                             .when_some(checkbox, |this, (checked, _)| {
                                 this.child(checkbox_box(checked))
                             })
