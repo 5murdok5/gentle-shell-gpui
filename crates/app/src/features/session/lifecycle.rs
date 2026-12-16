@@ -674,7 +674,7 @@ impl SessionView {
                         spec.args.push("--session".into());
                         spec.args.push(path.clone());
                     }
-                    let spec = spec.clone();
+                    let spec = direct_agent_spec(&spec);
                     cx.background_executor()
                         .spawn(async move { PiProcess::spawn(&spec) })
                         .await
@@ -980,6 +980,22 @@ async fn this_machine_up(
 /// server didn't answer.
 const THIS_MACHINE_WAIT: Duration = Duration::from_secs(15);
 
+/// WSL and containers receive their variables through the inner `env` command.
+/// Keep the original spec unchanged for version probes.
+fn direct_agent_spec(spec: &pi_rpc::LaunchSpec) -> pi_rpc::LaunchSpec {
+    let mut child = spec.clone();
+    if let Some(host) = child
+        .args
+        .iter()
+        .position(|arg| arg == "GENTLE_SHELL_INTERACTIVE_HOST=1")
+    {
+        child
+            .args
+            .insert(host + 1, "GENTLE_SHELL_GPUI_GIT_OWNER=1".into());
+    }
+    child
+}
+
 /// What this machine's server adds to its own launch for a local tab: the
 /// tab's variables (`env`, and its canvas in `files`), the app's instance
 /// record (as `features::backend::launch_spec` gives a local agent), and the
@@ -1092,6 +1108,38 @@ mod tests {
 
     use super::{ModeAction, mode_action, queued_until};
     use super::{ReadFailure, ReadOutcome, Report, Settled, credentials_settled};
+
+    #[test]
+    fn git_owner_is_only_on_the_direct_rpc_child() {
+        for prefix in [
+            ["wsl.exe", "-d", "Ubuntu", "--exec"],
+            ["docker", "exec", "-i", "workspace"],
+        ] {
+            let launch = prefix.map(str::to_string);
+            let spec =
+                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
+                    .unwrap();
+            let child = super::direct_agent_spec(&spec);
+            let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
+            assert!(!spec.args.iter().any(|arg| arg == owner));
+            let env = child.args.iter().position(|arg| arg == "env").unwrap();
+            let shell = child
+                .args
+                .iter()
+                .position(|arg| arg == "gentle-shell")
+                .unwrap();
+            assert_eq!(
+                &child.args[shell..shell + 3],
+                ["gentle-shell", "--mode", "rpc"]
+            );
+            let vars = &child.args[env + 1..shell];
+            assert!(
+                vars.iter()
+                    .any(|arg| arg == "GENTLE_SHELL_INTERACTIVE_HOST=1")
+            );
+            assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
+        }
+    }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {
         ReadOutcome::CredentialsReloaded(ReloadCredentials {
