@@ -33,6 +33,14 @@ pub(super) fn within_image_cap(width: usize, height: usize) -> bool {
     width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE
 }
 
+/// What the pane keeps, in the order it arrived: the first is the first to
+/// go over the budget, whatever kind it is.
+#[derive(Clone, Copy)]
+enum Arrival {
+    Engine(u64),
+    Pasted(usize),
+}
+
 /// The images the engine decoded, by the keys it addresses them with (a
 /// Kitty image id, or a sixel/iTerm2 graphic id above `1 << 32`), and the
 /// ones it dropped since the last repaint: their textures are freed then.
@@ -41,14 +49,18 @@ pub(super) fn within_image_cap(width: usize, height: usize) -> bool {
 pub(super) struct ImageStore {
     pub(super) images: HashMap<u64, DecodedImage>,
     pub(super) dropped: Vec<Arc<RenderImage>>,
-    /// The keys by when their pixels arrived: the first is the first to go
+    /// What the pane keeps by when it arrived: the first is the first to go
     /// over the budget.
-    arrival_order: VecDeque<u64>,
+    arrival_order: VecDeque<Arrival>,
     /// The pixels the kept images hold.
     bytes: usize,
     /// The pixels of the pasted pictures the pane keeps for their cards:
     /// they share the budget with the engine's images.
     pasted_bytes: usize,
+    /// The pasted pictures the budget let go, an engine image's arrival
+    /// costing the oldest: the pane drains as many of its oldest, which frees
+    /// their textures; their PNGs stay.
+    pub(super) pasted_evicted: usize,
     budget: usize,
     /// The conversion asked last for each key: the result of an older one is
     /// stale, since the key was uploaded again meanwhile.
@@ -88,6 +100,7 @@ impl Default for ImageStore {
             arrival_order: VecDeque::new(),
             bytes: 0,
             pasted_bytes: 0,
+            pasted_evicted: 0,
             budget: PANE_IMAGE_BUDGET_BYTES,
             conversions: HashMap::new(),
             next_conversion: 0,
@@ -162,28 +175,52 @@ impl ImageStore {
 
     fn keep(&mut self, key: u64, decoded: DecodedImage) {
         self.bytes += decoded.width * decoded.height * 4;
-        self.arrival_order.push_back(key);
+        self.arrival_order.push_back(Arrival::Engine(key));
         self.images.insert(key, decoded);
-        while self.bytes + self.pasted_bytes > self.budget {
-            let Some(oldest) = self.arrival_order.pop_front() else {
-                break;
-            };
-            self.remove(oldest);
-        }
+        self.evict_over_budget();
     }
 
-    /// The pane keeps the pasted pictures whose bytes are `sizes`, the first
-    /// the oldest, and they count in the budget: how many of the oldest go
-    /// for them and the engine's images to fit it, off the count; the
-    /// caller drains that many.
+    /// The pane keeps the pasted pictures it just saved, `sizes` their
+    /// bytes: they count in the budget. Returns how many of its oldest
+    /// pasted pictures it lets go, to drain from its list; those an engine
+    /// image's arrival let go since count here too.
     pub(super) fn pasted_kept(&mut self, sizes: &[usize]) -> usize {
-        self.pasted_bytes += sizes.iter().sum::<usize>();
-        let mut gone = 0;
-        while self.bytes + self.pasted_bytes > self.budget && gone < sizes.len() {
-            self.pasted_bytes -= sizes[gone];
-            gone += 1;
+        for bytes in sizes {
+            self.pasted_bytes += bytes;
+            self.arrival_order.push_back(Arrival::Pasted(*bytes));
         }
-        gone
+        self.evict_over_budget();
+        std::mem::take(&mut self.pasted_evicted)
+    }
+
+    /// The pane lets go of its `count` oldest pasted pictures, `bytes`
+    /// altogether, past the count it keeps: they leave the order too.
+    pub(super) fn pasted_removed(&mut self, count: usize, bytes: usize) {
+        let mut gone = 0;
+        let mut order = VecDeque::with_capacity(self.arrival_order.len());
+        while let Some(arrival) = self.arrival_order.pop_front() {
+            match arrival {
+                Arrival::Pasted(_) if gone < count => gone += 1,
+                other => order.push_back(other),
+            }
+        }
+        self.arrival_order = order;
+        self.pasted_bytes -= bytes;
+    }
+
+    /// Over the budget, the oldest arrival goes, an engine image or a pasted
+    /// picture, until what is kept fits it.
+    fn evict_over_budget(&mut self) {
+        while self.bytes + self.pasted_bytes > self.budget {
+            match self.arrival_order.pop_front() {
+                Some(Arrival::Engine(key)) => self.remove(key),
+                Some(Arrival::Pasted(bytes)) => {
+                    self.pasted_bytes -= bytes;
+                    self.pasted_evicted += 1;
+                }
+                None => break,
+            }
+        }
     }
 
     /// The image of `key` goes for good, decoded or not: a conversion of
@@ -198,7 +235,8 @@ impl ImageStore {
         let Some(old) = self.images.remove(&key) else {
             return;
         };
-        self.arrival_order.retain(|kept| *kept != key);
+        self.arrival_order
+            .retain(|kept| !matches!(kept, Arrival::Engine(kept) if *kept == key));
         self.bytes -= old.width * old.height * 4;
         self.dropped.push(old.image);
     }
@@ -668,44 +706,58 @@ mod tests {
         );
     }
 
-    /// One budget covers the engine's images and the pasted pictures: an
-    /// engine image arriving after pasted pictures evicts the oldest engine
-    /// image, and pasted pictures arriving after engine images go, the oldest
-    /// first; bytes let go of free the budget.
+    /// One budget and one order of arrival cover the engine's images and the
+    /// pasted pictures: whichever came first goes, whatever kind it is. Each
+    /// paste counts its own pictures only.
     #[test]
-    fn one_budget_covers_the_engine_images_and_the_pasted_pictures() {
+    fn the_oldest_arrival_goes_whatever_kind_it_is() {
         // Room for two 2 x 2 images, 16 bytes each.
-        let mut images = ImageStore {
+        let store = || ImageStore {
             budget: 32,
             ..ImageStore::default()
         };
-        assert_eq!(images.pasted_kept(&[16]), 0, "within the budget");
+        // An engine image older than the pasted pictures goes for them.
+        let mut images = store();
         let raw = images.enqueue(1, 2, 2, vec![10; 16]);
         converted(&mut images, raw);
-        assert!(images.images.contains_key(&1), "16 + 16 bytes fit");
-        let raw = images.enqueue(2, 2, 2, vec![20; 16]);
-        converted(&mut images, raw);
-        assert!(
-            !images.images.contains_key(&1),
-            "the oldest engine image went"
-        );
-        assert_eq!(images.dropped.len(), 1);
+        assert_eq!(images.pasted_kept(&[16]), 0, "16 + 16 bytes fit");
+        assert_eq!(images.pasted_kept(&[16]), 0, "the oldest engine image goes");
+        assert!(!images.images.contains_key(&1));
+        assert_eq!(images.pasted_bytes, 32);
 
-        let mut images = ImageStore {
-            budget: 32,
-            ..ImageStore::default()
-        };
+        // Pasted pictures older than an engine image go for it.
+        let mut images = store();
+        assert_eq!(images.pasted_kept(&[16, 16]), 0);
         let raw = images.enqueue(1, 2, 2, vec![10; 16]);
         converted(&mut images, raw);
-        assert_eq!(images.pasted_kept(&[16, 16]), 1, "the oldest pasted goes");
-        assert_eq!(images.pasted_kept(&[64]), 1, "one too big goes too");
-        assert_eq!(images.pasted_bytes, 16, "the one that stayed is counted");
-        assert_eq!(images.pasted_kept(&[16]), 1, "16 + 16 + 16 is one over");
-        images.pasted_bytes = 0;
+        assert!(images.images.contains_key(&1), "the engine image stays");
+        assert_eq!(images.pasted_evicted, 1, "the oldest pasted picture went");
+        assert_eq!(images.pasted_bytes, 16);
+
+        // Four pastes of 16 bytes in a budget of 64 all stay.
+        let mut images = ImageStore {
+            budget: 64,
+            ..ImageStore::default()
+        };
+        for _ in 0..4 {
+            assert_eq!(images.pasted_kept(&[16]), 0);
+        }
+        assert_eq!(images.pasted_bytes, 64);
         assert_eq!(
             images.pasted_kept(&[16]),
+            1,
+            "the oldest pasted goes, not the new one"
+        );
+
+        // The count cap's pictures leave the count and the order.
+        let mut images = store();
+        assert_eq!(images.pasted_kept(&[16, 16]), 0);
+        images.pasted_removed(2, 32);
+        assert_eq!(images.pasted_bytes, 0);
+        assert_eq!(
+            images.pasted_kept(&[32]),
             0,
-            "bytes let go of free the budget"
+            "the whole budget is free again"
         );
     }
 

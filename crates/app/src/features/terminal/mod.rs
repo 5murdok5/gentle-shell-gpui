@@ -1299,6 +1299,7 @@ impl TerminalView {
                 cx,
             );
         }
+        let new_count = saved.len();
         let mut typed_paths = Vec::with_capacity(saved.len());
         let mut pasted = self.pasted.borrow_mut();
         for image in saved {
@@ -1317,13 +1318,21 @@ impl TerminalView {
         // their textures are freed at the next repaint, as the engine's
         // dropped images are. They share the pane's image budget with the
         // engine's images: past the count, and over it, the oldest go.
-        let sizes: Vec<usize> = pasted
-            .iter()
-            .map(|image| image.image.width * image.image.height * 4)
-            .collect();
+        let bytes = |image: &PastedImage| image.image.width * image.image.height * 4;
         let over = pasted.len().saturating_sub(MAX_PASTED_IMAGES);
         let mut images = self.images.borrow_mut();
-        let over = over + images.pasted_kept(&sizes[over..]);
+        // An engine image's arrival since may have let pictures go.
+        let evicted = std::mem::take(&mut images.pasted_evicted);
+        images
+            .dropped
+            .extend(pasted.drain(..evicted).map(|image| image.image.image));
+        images.pasted_removed(over, pasted[..over].iter().map(bytes).sum());
+        // Only the pictures just saved are new to the count.
+        let new_sizes: Vec<usize> = pasted[pasted.len() - new_count..]
+            .iter()
+            .map(bytes)
+            .collect();
+        let over = over + images.pasted_kept(&new_sizes);
         images
             .dropped
             .extend(pasted.drain(..over).map(|image| image.image.image));
@@ -2256,10 +2265,17 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut images = images.borrow_mut();
+                // Pasted pictures the budget let go since the last frame, the
+                // oldest first: their textures are freed with it.
+                let evicted = std::mem::take(&mut images.pasted_evicted);
+                let mut pasted = pasted.borrow_mut();
+                images
+                    .dropped
+                    .extend(pasted.drain(..evicted).map(|image| image.image.image));
                 let mut frame = build_frame(
                     &mut term,
                     &mut images,
-                    &mut PastedPaths::new(&pasted.borrow(), &mut spans.borrow_mut()),
+                    &mut PastedPaths::new(&pasted, &mut spans.borrow_mut()),
                     *hovered.borrow(),
                     bounds.origin,
                     metrics,
