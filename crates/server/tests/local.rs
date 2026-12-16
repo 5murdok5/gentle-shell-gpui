@@ -415,8 +415,19 @@ fn terminal_list_reports_where_each_shell_is_now() {
         .send(&json!({"type":"terminal_input","id":"i","terminal":terminal,"data":input}))
         .unwrap();
     terminal_output_until(&client, &terminal, b"cd-done\r\n");
+    // The shell's prompt may still arrive after `cd-done`: skip it.
+    client
+        .send(&json!({"type":"terminal_list", "id":"list"}))
+        .unwrap();
+    let listed = loop {
+        let record = receive(&client);
+        if record["type"] != "terminal_output" {
+            break record;
+        }
+        assert_eq!(record["terminal"], terminal);
+    };
     assert_eq!(
-        request(&client, json!({"type":"terminal_list", "id":"list"})),
+        listed,
         json!({"type":"terminals", "id":"list",
             "terminals":[{"terminal":terminal, "cwd":moved.canonicalize().unwrap()}]})
     );

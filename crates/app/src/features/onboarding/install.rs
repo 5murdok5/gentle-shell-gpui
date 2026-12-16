@@ -9,6 +9,10 @@ use crate::features::setup::{self, CheckId, Fix};
 
 impl OnboardingView {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        // Explicit recheck ("Check again") or post-install refresh must not
+        // reuse a stale cached `--version` answer (e.g. a PATH wrapper whose
+        // underlying checkout or PATH `pi` changed).
+        pi_rpc::forget_versions();
         self.checking = true;
         let words = setup::Words::read(cx);
         self._probe = cx.spawn(async move |this, cx| {

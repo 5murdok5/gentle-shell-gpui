@@ -28,7 +28,7 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
-    pub(super) model_picker: bool,
+    pub(in crate::features::session) model_picker: bool,
     pub(in crate::features::session) history_picker: bool,
     pub(in crate::features::session) history_cursor: usize,
     pub(in crate::features::session) history_scroll: ScrollHandle,

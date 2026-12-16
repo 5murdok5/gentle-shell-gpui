@@ -33,58 +33,90 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
         let mut matches = 0;
-        for mut space in self.sidebar_spaces(cx) {
+        let mut spaces = self.sidebar_spaces(cx);
+        for space in &mut spaces {
             space.tabs = self.accordion_tab_count(space.index, cx);
-            let tabs = self.accordion_tabs(space.index, cx);
-            let named = space.name.to_lowercase().contains(&query);
-            let sessions: Vec<&Detached> = detached
+        }
+        let sections = self.sidebar_project_sections();
+        for section in &sections {
+            let members = self.section_members(section, searching);
+            let rows = members
                 .iter()
-                .filter(|d| d.placement == Placement::Workspace(space.index))
-                .filter(|d| !searching || named || d.at.title.to_lowercase().contains(&query))
-                .collect();
-            if searching && tabs.is_empty() && sessions.is_empty() && !named {
-                continue;
-            }
-            matches += 1;
-            let open = searching || self.sidebar_space_listed(space.index);
-            list = list.child(self.space_row(&space, Some(open), "accordion-space", cx));
-            if !open {
-                continue;
-            }
-            // The indent guide: a tree's, under the workspace's chevron.
-            // With other workspaces listed, a long one scrolls on its own so
-            // the headings after it stay in reach.
-            let bounded = !searching && self.spaces.len() > 1;
-            let mut guide = v_flex()
-                .id(("accordion-tabs", space.index))
-                .track_scroll(&self.tab_list.group_scroll(space.index))
-                .when(bounded, |guide| {
-                    guide
-                        .max_h(rems(GROUP_MAX_HEIGHT / 16.))
-                        .overflow_y_scroll()
+                .filter_map(|&index| {
+                    let space = &spaces[index];
+                    let tabs = self.accordion_tabs(index, cx);
+                    let named = space.name.to_lowercase().contains(&query);
+                    let sessions: Vec<&Detached> = detached
+                        .iter()
+                        .filter(|d| d.placement == Placement::Workspace(index))
+                        .filter(|d| {
+                            !searching || named || d.at.title.to_lowercase().contains(&query)
+                        })
+                        .collect();
+                    (!searching || !tabs.is_empty() || !sessions.is_empty() || named)
+                        .then_some((space, tabs, sessions))
                 })
-                .flex_none()
-                .ml(rems(10. / 16.))
-                .pl(rems(4. / 16.))
-                .border_l_1()
-                .border_color(ui::border().opacity(0.6))
-                .gap_px();
-            if tabs.is_empty() && sessions.is_empty() {
-                guide = guide.child(Self::quiet_row(
-                    language::text(cx, "workspace.sidebar.no_sessions"),
-                    INDENT - 14.,
-                ));
-            }
-            for tab in &tabs {
-                guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
-                if tab.panes > 1 {
-                    guide = guide.children(self.split_sidebar_rows(tab, cx));
+                .collect::<Vec<_>>();
+            let grouped = if let ProjectSection::Group { name, members: all } = section {
+                if !searching || !rows.is_empty() {
+                    list = list.child(self.project_group_row(
+                        name,
+                        all,
+                        &spaces,
+                        !members.is_empty(),
+                        false,
+                        cx,
+                    ));
                 }
+                true
+            } else {
+                false
+            };
+            let mut rows_container = v_flex().gap_px().when(grouped, |d| d.pl(rems(10. / 16.)));
+            for (space, tabs, sessions) in rows {
+                matches += 1;
+                let open = searching || self.sidebar_space_listed(space.index);
+                rows_container =
+                    rows_container.child(self.space_row(space, Some(open), "accordion-space", cx));
+                if !open {
+                    continue;
+                }
+                // The indent guide: a tree's, under the workspace's chevron.
+                // With other workspaces listed, a long one scrolls on its own
+                // so the headings after it stay in reach.
+                let bounded = !searching && self.spaces.len() > 1;
+                let mut guide = v_flex()
+                    .id(("accordion-tabs", space.index))
+                    .track_scroll(&self.tab_list.group_scroll(space.index))
+                    .when(bounded, |guide| {
+                        guide
+                            .max_h(rems(GROUP_MAX_HEIGHT / 16.))
+                            .overflow_y_scroll()
+                    })
+                    .flex_none()
+                    .ml(rems(10. / 16.))
+                    .pl(rems(4. / 16.))
+                    .border_l_1()
+                    .border_color(ui::border().opacity(0.6))
+                    .gap_px();
+                if tabs.is_empty() && sessions.is_empty() {
+                    guide = guide.child(Self::quiet_row(
+                        language::text(cx, "workspace.sidebar.no_sessions"),
+                        INDENT - 14.,
+                    ));
+                }
+                for tab in &tabs {
+                    guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
+                    if tab.panes > 1 {
+                        guide = guide.children(self.split_sidebar_rows(tab, cx));
+                    }
+                }
+                for session in sessions {
+                    guide = guide.child(self.detached_row(session, cx));
+                }
+                rows_container = rows_container.child(guide);
             }
-            for session in sessions {
-                guide = guide.child(self.detached_row(session, cx));
-            }
-            list = list.child(guide);
+            list = list.child(rows_container);
         }
         let elsewhere = self.other_folders_group(&detached, cx);
         let machines = self.machines_section(cx);

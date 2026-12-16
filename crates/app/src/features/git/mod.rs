@@ -727,6 +727,7 @@ pub(crate) mod tests {
         sh(&["config", "user.email", "t@example.com"]);
         sh(&["config", "user.name", "T"]);
         sh(&["config", "commit.gpgsign", "false"]);
+        sh(&["config", "tag.gpgsign", "false"]);
         let top = toplevel(&dir).unwrap();
 
         // Before the first commit: no HEAD, nothing to unstage against.

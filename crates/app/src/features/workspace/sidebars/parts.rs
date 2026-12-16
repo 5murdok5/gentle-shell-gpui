@@ -108,11 +108,28 @@ impl Workspace {
 
     /// A direct workspace creation action, next to the list it affects.
     pub(super) fn workspace_section(&self, cx: &mut Context<Self>) -> Div {
+        let workspace = cx.weak_entity();
         h_flex()
             .px_2()
             .pt_2()
             .pb_1()
             .justify_between()
+            .drag_over::<WorkspaceDrag>(move |style, drag, _, cx| {
+                let grouped = workspace.upgrade().is_some_and(|ws| {
+                    ws.read(cx)
+                        .spaces
+                        .get(drag.index)
+                        .is_some_and(|space| space.project_group.is_some())
+                });
+                if grouped {
+                    style.bg(ui::petal().opacity(0.18))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(|this, drag: &WorkspaceDrag, window, cx| {
+                this.drop_workspace_on_section(drag.index, window, cx);
+            }))
             .child(ui::section_label(language::text(
                 cx,
                 "workspace.sidebar.workspaces",
@@ -515,7 +532,7 @@ impl Workspace {
             }))
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.move_workspace(drag.index, index, window, cx);
+                this.drop_workspace_on_row(drag.index, index, window, cx);
             }))
     }
 }
