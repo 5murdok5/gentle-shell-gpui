@@ -125,7 +125,7 @@ impl ImageStore {
         self.next_conversion += 1;
         self.conversions.insert(key, self.next_conversion);
         if !within_image_cap(width, height) {
-            self.remove(key);
+            self.forget(key);
             return None;
         }
         Some(RawImage {
@@ -607,6 +607,21 @@ mod tests {
             images.images.is_empty(),
             "the pixels the rejected upload replaced came back"
         );
+        assert!(images.dropped.is_empty(), "nothing was kept to free");
+    }
+
+    /// An upload the pane can't show holds no conversion afterwards:
+    /// nothing will come back to settle it.
+    #[test]
+    fn a_rejected_upload_leaves_no_pending_conversion() {
+        let mut images = ImageStore::default();
+        assert!(
+            images
+                .enqueue(7, MAX_IMAGE_SIDE + 1, 1, Vec::new())
+                .is_none()
+        );
+        assert!(images.conversions.is_empty(), "nothing is in flight");
+        assert!(images.images.is_empty());
         assert!(images.dropped.is_empty(), "nothing was kept to free");
     }
 
