@@ -268,6 +268,7 @@ mod tests {
         sh(&["config", "user.email", "t@example.com"]);
         sh(&["config", "user.name", "T"]);
         sh(&["config", "commit.gpgsign", "false"]);
+        sh(&["config", "tag.gpgsign", "false"]);
         commit("a.txt", "m1");
         commit("a.txt", "m2");
         sh(&["checkout", "-q", "-b", "feature"]);

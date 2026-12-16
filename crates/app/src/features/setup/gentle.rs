@@ -17,11 +17,21 @@ use super::{
 /// replaced with npm instead.
 const UPGRADE_SINCE: Version = (4, 1, 0);
 
+/// What `gentle-shell --version` said about Pi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiVersion {
+    Found(String),
+    /// `--version` explicitly printed `pi not found` (or an empty `pi` line).
+    NotFound,
+    /// `--version` omitted the `pi ` line (for example a PATH wrapper around a checkout).
+    Omitted,
+}
+
 /// What `gentle-shell --version` reported.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LauncherVersion {
     pub gentle_shell: String,
-    pub pi: Option<String>,
+    pub pi: PiVersion,
     pub home_mode: Option<String>,
     pub home_dir: Option<PathBuf>,
 }
@@ -30,15 +40,22 @@ pub struct LauncherVersion {
 pub fn parse_launcher_version(text: &str) -> Option<LauncherVersion> {
     let mut version = LauncherVersion {
         gentle_shell: String::new(),
-        pi: None,
+        pi: PiVersion::Omitted,
         home_mode: None,
         home_dir: None,
     };
     for line in text.lines().map(str::trim) {
         if let Some(v) = line.strip_prefix("gentle-shell ") {
             version.gentle_shell = v.trim().to_string();
+        } else if line == "pi" {
+            version.pi = PiVersion::NotFound;
         } else if let Some(v) = line.strip_prefix("pi ") {
-            version.pi = Some(v.trim().to_string()).filter(|v| v != "not found");
+            let v = v.trim();
+            version.pi = if v.is_empty() || v == "not found" {
+                PiVersion::NotFound
+            } else {
+                PiVersion::Found(v.to_string())
+            };
         } else if let Some(rest) = line.strip_prefix("home ") {
             let (mode, dir) = rest.split_once(' ').unwrap_or((rest, ""));
             version.home_mode = Some(mode.to_string());
@@ -49,6 +66,48 @@ pub fn parse_launcher_version(text: &str) -> Option<LauncherVersion> {
     (!version.gentle_shell.is_empty()).then_some(version)
 }
 
+/// Extract the version from `pi --version` output: the first line that starts
+/// with the version (`1.10.0`, `v1.10.0`) or with `pi <version>`. Other lines,
+/// such as `node v20.1.0 warning`, are ignored.
+fn parse_pi_cli_version(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            let first = tokens.next()?;
+            let token = if first == "pi" { tokens.next()? } else { first };
+            if !token.contains('.') {
+                return None;
+            }
+            parse_version(token).is_some().then_some(token)
+        })
+        .map(|token| token.strip_prefix('v').unwrap_or(token).to_string())
+        .next()
+}
+
+/// Probe `pi --version` on the merged PATH when a local launcher's `--version`
+/// omitted the `pi ` line (for example a PATH wrapper around a cloned checkout).
+fn path_pi_version() -> Option<String> {
+    let pi = pi_rpc::find_program("pi")?;
+    let (ok, out) = capture(&pi, &["--version"])?;
+    ok.then(|| parse_pi_cli_version(&out)).flatten()
+}
+
+/// Fill an omitted `pi ` line using `probe`; an explicit `pi not found` is
+/// never overridden by another `pi` on the PATH.
+fn resolve_omitted_pi(
+    mut version: LauncherVersion,
+    probe: impl FnOnce() -> Option<String>,
+) -> LauncherVersion {
+    if version.pi == PiVersion::Omitted
+        && let Some(pi) = probe()
+    {
+        version.pi = PiVersion::Found(pi);
+    }
+    version
+}
+
 /// The resolved launcher and what it reports, probed once per check run.
 pub struct Launcher {
     pub spec: pi_rpc::LaunchSpec,
@@ -57,9 +116,17 @@ pub struct Launcher {
 
 pub fn launcher() -> Result<Launcher, String> {
     let spec = crate::features::backend::home_shell_spec().map_err(|e| format!("{e:#}"))?;
+    let is_local = crate::features::backend::saved() == gentle_core::backend::Backend::Local;
     let version = pi_rpc::version_output(&spec)
         .as_deref()
-        .and_then(parse_launcher_version);
+        .and_then(parse_launcher_version)
+        .map(|version| {
+            if is_local {
+                resolve_omitted_pi(version, path_pi_version)
+            } else {
+                version
+            }
+        });
     Ok(Launcher { spec, version })
 }
 
@@ -88,7 +155,7 @@ pub fn check_gentle_shell(launcher: &Result<Launcher, String>, words: &Words) ->
 /// and Gentle Shell's own floor (Gentle Desktop). A version that doesn't
 /// parse (a source checkout) is not called outdated.
 fn launcher_status(version: &LauncherVersion, words: &Words) -> (Status, Fix) {
-    let Some(pi) = &version.pi else {
+    let PiVersion::Found(pi) = &version.pi else {
         return (Status::Failed(words.shell_no_pi.clone()), Fix::Auto);
     };
     let shell = &version.gentle_shell;
@@ -186,6 +253,12 @@ fn installation_action(
     let protected = found.is_some_and(|launcher| {
         launcher.version.is_none() && launcher.spec.requires_installer_repair()
     });
+    let source_checkout = found.is_some_and(|launcher| {
+        launcher
+            .version
+            .as_ref()
+            .is_some_and(|version| parse_version(&version.gentle_shell).is_none())
+    });
     let stderr = found
         .filter(|_| protected)
         .and_then(|launcher| pi_rpc::version_stderr(&launcher.spec));
@@ -196,6 +269,7 @@ fn installation_action(
                 parse_version(&version.gentle_shell).is_some_and(|v| v >= UPGRADE_SINCE)
             }),
             protected,
+            source_checkout,
             stderr: stderr.as_deref(),
         }),
         &|key| words.text(key),
@@ -294,6 +368,9 @@ pub enum Marker {
 }
 
 /// `pin` is `None` when it can't be read; then only gentle-pi is compared.
+/// A non-semver `gentle_pi` (a checkout whose `package.json` can't be read)
+/// never matches: without a version to compare, a recorded marker is not proof
+/// of a setup, so it is `StaleGentlePi` and Companion setup shows Outdated.
 pub fn marker_state(config: &Value, home_key: &str, pin: Option<&str>, gentle_pi: &str) -> Marker {
     let entry = &config["provisioned"][home_key];
     let (Some(gentle_ai), Some(at)) = (entry["gentleAi"].as_str(), entry["at"].as_str()) else {
@@ -304,12 +381,34 @@ pub fn marker_state(config: &Value, home_key: &str, pin: Option<&str>, gentle_pi
             recorded: gentle_ai.to_string(),
         };
     }
-    match entry["gentlePi"].as_str() {
-        Some(v) if v == gentle_pi => Marker::Match { at: at.to_string() },
-        recorded => Marker::StaleGentlePi {
-            recorded: recorded.map(str::to_string),
-        },
+    let recorded = entry["gentlePi"].as_str().map(str::to_string);
+    if parse_version(gentle_pi).is_none() {
+        return Marker::StaleGentlePi { recorded };
     }
+    match recorded.as_deref() {
+        Some(v) if v == gentle_pi => Marker::Match { at: at.to_string() },
+        _ => Marker::StaleGentlePi { recorded },
+    }
+}
+
+fn package_version(root: &Path) -> Option<String> {
+    read_json(&root.join("package.json"))?["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Version to compare against `provisioned[<home>].gentlePi`: for a non-semver
+/// launcher stamp (for example a cloned `main` checkout), prefer `package.json`'s
+/// `version` when the package root is known; otherwise keep the raw stamp.
+fn expected_gentle_pi(root: Option<&Path>, reported: &str) -> String {
+    if parse_version(reported).is_none()
+        && let Some(version) = root.and_then(package_version)
+    {
+        return version;
+    }
+    reported.to_string()
 }
 
 /// `export const INSTALLER_VERSION = "4.3.1";` → `4.3.1`.
@@ -400,12 +499,8 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
     let config = read_json(&pi_rpc::launcher_config_path()).unwrap_or(Value::Null);
     let root = pi_rpc::gentle_pi_root(&launcher.spec);
     let pin = gentle_ai_pin(root.as_deref());
-    match marker_state(
-        &config,
-        &home_key(&home),
-        pin.as_deref(),
-        &version.gentle_shell,
-    ) {
+    let expected = expected_gentle_pi(root.as_deref(), &version.gentle_shell);
+    match marker_state(&config, &home_key(&home), pin.as_deref(), &expected) {
         Marker::Match { at } => (
             Status::Ok(format!(
                 "Gentle AI {} {} {}",
@@ -430,7 +525,7 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
                 "{} {}; {} {}",
                 words.setup_stale_gentle_pi,
                 recorded.as_deref().unwrap_or(&words.setup_older_version),
-                version.gentle_shell,
+                expected,
                 words.setup_is_installed
             )),
             Fix::Auto,
@@ -632,9 +727,9 @@ mod tests {
         );
         for (version, expected) in [
             ("4.0.9", InstallAction::Npm),
-            ("dev", InstallAction::Npm),
             ("4.1.0", InstallAction::Upgrade),
             ("4.8.0", InstallAction::Upgrade),
+            ("4.8.0-main.3dc902975591", InstallAction::Upgrade),
         ] {
             launcher.version = parse_launcher_version(&format!("gentle-shell {version}\n"));
             assert_eq!(
@@ -652,14 +747,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.gentle_shell, "4.6.0");
-        assert_eq!(v.pi.as_deref(), Some("1.5.0"));
+        assert_eq!(v.pi, PiVersion::Found("1.5.0".into()));
         assert_eq!(v.home_mode.as_deref(), Some("isolated"));
         assert_eq!(
             v.home_dir,
             Some(PathBuf::from("/Users/me/.gentle-shell/agent"))
         );
         let none = parse_launcher_version("gentle-shell 4.6.0\npi not found\n").unwrap();
-        assert_eq!(none.pi, None);
+        assert_eq!(none.pi, PiVersion::NotFound);
+        let omitted =
+            parse_launcher_version("gentle-shell main - 43ea696fc - 10_Dec_2026\n").unwrap();
+        assert_eq!(omitted.pi, PiVersion::Omitted);
         assert_eq!(parse_launcher_version(""), None);
     }
 
@@ -737,6 +835,191 @@ mod tests {
             marker_state(&config, "/h", None, "4.6.0"),
             Marker::Match { .. }
         ));
+    }
+
+    #[test]
+    fn omitted_pi_line_is_distinguished_from_explicit_not_found() {
+        let words = Words::english();
+        let omitted =
+            parse_launcher_version("gentle-shell main - 43ea696fc - 10_Dec_2026\n").unwrap();
+        let explicit_missing =
+            parse_launcher_version("gentle-shell 4.6.0\npi not found\n").unwrap();
+        assert_ne!(omitted.pi, explicit_missing.pi);
+
+        // Omitted `pi ` falls back to PATH `pi --version` and enforces MIN_PI.
+        let resolved = resolve_omitted_pi(omitted.clone(), || Some("1.10.0".into()));
+        assert_eq!(
+            launcher_status(&resolved, &words),
+            (
+                Status::Ok("gentle-shell main - 43ea696fc - 10_Dec_2026 · pi 1.10.0".into()),
+                Fix::None
+            )
+        );
+        let old_pi = resolve_omitted_pi(omitted.clone(), || Some("1.1.0".into()));
+        assert!(matches!(
+            launcher_status(&old_pi, &words),
+            (Status::Outdated(why), Fix::Auto) if why.starts_with("pi 1.1.0")
+        ));
+        let missing_on_path = resolve_omitted_pi(omitted, || None);
+        assert_eq!(
+            launcher_status(&missing_on_path, &words),
+            (Status::Failed(words.shell_no_pi.clone()), Fix::Auto)
+        );
+
+        // Explicit `pi not found` must never consult PATH.
+        let untouched = resolve_omitted_pi(explicit_missing, || {
+            panic!("PATH pi must not override explicit `pi not found`")
+        });
+        assert_eq!(
+            launcher_status(&untouched, &words),
+            (Status::Failed(words.shell_no_pi.clone()), Fix::Auto)
+        );
+    }
+
+    #[test]
+    fn parses_pi_cli_version_output() {
+        assert_eq!(parse_pi_cli_version("1.10.0\n").as_deref(), Some("1.10.0"));
+        assert_eq!(parse_pi_cli_version("v1.10.0\n").as_deref(), Some("1.10.0"));
+        assert_eq!(
+            parse_pi_cli_version("pi 1.10.0\n").as_deref(),
+            Some("1.10.0")
+        );
+        assert_eq!(
+            parse_pi_cli_version("2026-12-10 notice\n1.1.0\n").as_deref(),
+            Some("1.1.0")
+        );
+        assert_eq!(parse_pi_cli_version("error: missing\n"), None);
+        assert_eq!(
+            parse_pi_cli_version("node v20.1.0 warning\n1.10.0\n"),
+            Some("1.10.0".into())
+        );
+        assert_eq!(parse_pi_cli_version("node v20.1.0 warning\n"), None);
+    }
+
+    /// A temporary directory removed when the test ends, even after a failed assert.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn expected_gentle_pi_prefers_package_version_for_non_semver_checkout() {
+        let dir = TempDir::new("gs-pkg-ver");
+        std::fs::write(
+            dir.path.join("package.json"),
+            r#"{"name":"gentle-pi","version":"5.3.0"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            expected_gentle_pi(Some(&dir.path), "main - 43ea696fc - 10_Dec_2026"),
+            "5.3.0"
+        );
+        assert_eq!(expected_gentle_pi(Some(&dir.path), "5.4.0"), "5.4.0");
+        assert_eq!(
+            expected_gentle_pi(None, "main - 43ea696fc - 10_Dec_2026"),
+            "main - 43ea696fc - 10_Dec_2026"
+        );
+    }
+
+    #[test]
+    fn non_semver_stamp_without_package_version_never_matches_the_marker() {
+        let config = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "5.3.0", "at": "2026-12-10T17:41:08.880Z"}}});
+        let stale = Marker::StaleGentlePi {
+            recorded: Some("5.3.0".into()),
+        };
+        assert_eq!(
+            marker_state(&config, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            stale
+        );
+        assert_eq!(marker_state(&config, "/h", None, "dev"), stale);
+        let other = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "4.0.0", "at": "2026-12-10T17:41:08.880Z"}}});
+        assert_eq!(
+            marker_state(&other, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::StaleGentlePi {
+                recorded: Some("4.0.0".into())
+            }
+        );
+        // Even a marker that records the stamp itself: there is no version to compare.
+        let same_stamp = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "main - 43ea696fc - 10_Dec_2026", "at": "2026-12-10T17:41:08.880Z"}}});
+        assert_eq!(
+            marker_state(&same_stamp, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::StaleGentlePi {
+                recorded: Some("main - 43ea696fc - 10_Dec_2026".into())
+            }
+        );
+        assert_eq!(
+            marker_state(
+                &config,
+                "/h",
+                Some("5.4.0"),
+                "main - 43ea696fc - 10_Dec_2026"
+            ),
+            Marker::StalePin {
+                recorded: "5.3.0".into()
+            }
+        );
+        assert_eq!(
+            marker_state(&Value::Null, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::Missing
+        );
+        let no_pi =
+            json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "at": "2026-12-10T17:41:08.880Z"}}});
+        assert_eq!(
+            marker_state(&no_pi, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::StaleGentlePi { recorded: None }
+        );
+        let empty_pi = json!({"provisioned": {"/h": {"gentleAi": "5.3.0", "gentlePi": "   ", "at": "2026-12-10T17:41:08.880Z"}}});
+        assert_eq!(
+            marker_state(&empty_pi, "/h", None, "main - 43ea696fc - 10_Dec_2026"),
+            Marker::StaleGentlePi {
+                recorded: Some("   ".into())
+            }
+        );
+    }
+
+    #[test]
+    fn source_checkout_launcher_refuses_npm_install() {
+        let words = Words::english();
+        let path = PathBuf::from("/local/bin/gentle-shell");
+        for version in ["main - 43ea696fc - 10_Dec_2026", "dev"] {
+            let launcher = Launcher {
+                spec: pi_rpc::LaunchSpec {
+                    program: path.clone(),
+                    args: Vec::new(),
+                    cwd: std::env::temp_dir(),
+                    env: Vec::new(),
+                    launcher: path.clone(),
+                    bundled: None,
+                },
+                version: parse_launcher_version(&format!("gentle-shell {version}\n")),
+            };
+            assert_eq!(
+                installation_action(Some(&launcher), &words),
+                Err(format!(
+                    "{} is a local checkout with no release version; update it directly instead.\nNo second gentle-pi copy was installed.",
+                    path.display()
+                )),
+                "{version}"
+            );
+        }
     }
 
     #[test]

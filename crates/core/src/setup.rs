@@ -9,10 +9,13 @@ pub enum InstallAction {
 }
 
 /// A resolved launcher. `can_upgrade` is `None` when it reported no version.
+/// `source_checkout` is `true` when it reported a non-semver version
+/// (for example a cloned `main` checkout or `dev` build).
 pub struct Launcher<'a> {
     pub path: &'a Path,
     pub can_upgrade: Option<bool>,
     pub protected: bool,
+    pub source_checkout: bool,
     pub stderr: Option<&'a str>,
 }
 
@@ -26,6 +29,12 @@ pub fn install_action(
         Some(launcher) if launcher.can_upgrade.is_none() && launcher.protected => Err(format!(
             "{}\n{}",
             failed_version(launcher.path, launcher.stderr, text),
+            text("setup.install.no_second_copy")
+        )),
+        Some(launcher) if launcher.source_checkout => Err(format!(
+            "{} {}\n{}",
+            launcher.path.display(),
+            text("setup.shell.source_checkout"),
             text("setup.install.no_second_copy")
         )),
         Some(launcher) if launcher.can_upgrade == Some(true) => Ok(InstallAction::Upgrade),
@@ -105,6 +114,7 @@ mod tests {
                 "setup.provider.signed_in",
                 "setup.provider.none",
                 "setup.shell.no_version",
+                "setup.shell.source_checkout",
                 "setup.install.no_second_copy",
             ] {
                 assert_ne!(
@@ -126,6 +136,7 @@ mod tests {
             path,
             can_upgrade: None,
             protected: true,
+            source_checkout: false,
             stderr,
         };
         assert_eq!(
@@ -174,6 +185,28 @@ mod tests {
     }
 
     #[test]
+    fn source_checkout_launcher_refuses_npm() {
+        let path = Path::new("/local/bin/gentle-shell");
+        assert_eq!(
+            install_action(
+                Some(Launcher {
+                    path,
+                    can_upgrade: Some(false),
+                    protected: false,
+                    source_checkout: true,
+                    stderr: None,
+                }),
+                &english()
+            )
+            .unwrap_err(),
+            format!(
+                "{} is a local checkout with no release version; update it directly instead.\nNo second gentle-pi copy was installed.",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
     fn npm_and_upgrade_choices_are_preserved() {
         let path = Path::new("/npm/gentle-shell");
         assert_eq!(install_action(None, &english()), Ok(InstallAction::Npm));
@@ -184,6 +217,7 @@ mod tests {
                         path,
                         can_upgrade,
                         protected: false,
+                        source_checkout: false,
                         stderr: Some("node missing"),
                     }),
                     &english()
@@ -198,6 +232,7 @@ mod tests {
                         path,
                         can_upgrade: Some(true),
                         protected,
+                        source_checkout: false,
                         stderr: None,
                     }),
                     &english()
