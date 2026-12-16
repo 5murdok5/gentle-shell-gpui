@@ -30,6 +30,11 @@ impl PromptHistory {
         }
     }
 
+    /// Whether it holds the same prompts as `other`, wherever ↑/↓ are.
+    pub fn same_prompts(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+
     /// Start from a resumed conversation's prompts (oldest first) when the
     /// tab has none of its own yet. Later loads of the same conversation
     /// (a restart, a resync) change nothing: what this tab sent is in them.

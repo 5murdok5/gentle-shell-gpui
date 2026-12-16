@@ -162,10 +162,29 @@ impl Workspace {
     /// The tabs on screen, in the order the Accordion draws them.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        (0..self.spaces.len())
+        self.sidebar_project_sections()
+            .iter()
+            .flat_map(|section| self.section_members(section, searching))
+            .copied()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
+    }
+
+    /// The workspaces a sidebar section draws. A folded group still draws
+    /// the shown workspace while its tabs are browsed, so the highlight can
+    /// start on the visible tab.
+    pub(super) fn section_members<'a>(
+        &self,
+        section: &'a ProjectSection<'_>,
+        searching: bool,
+    ) -> &'a [usize] {
+        let browsing_current =
+            self.tab_list.browsing() && section.visible_members(&[], true).contains(&self.current);
+        section.visible_members(
+            &self.collapsed_project_groups,
+            searching || browsing_current,
+        )
     }
 
     /// Whether a workspace's tabs are drawn: it is open, or it is the shown
@@ -238,7 +257,9 @@ impl Workspace {
     /// Every workspace's tabs, for the palette, then this machine's
     /// sessions no tab holds, under the workspace the sidebar lists them in.
     pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
-        let tabs = (0..self.spaces.len())
+        let tabs = self
+            .workspace_sidebar_order()
+            .into_iter()
             .flat_map(|space| self.sidebar_tabs(space, cx))
             .map(|tab| TabRow {
                 id: tab.id,
@@ -730,6 +751,33 @@ mod tests {
         assert_eq!(shown(&ws, cx), 13);
     }
 
+    /// Tab browsing walks the workspaces as the Accordion draws them: a
+    /// group's members together under its header, none of them while the
+    /// group is folded.
+    #[::gpui::test]
+    fn tab_browsing_follows_project_groups(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut grouped = Space::new("A2".into(), std::env::temp_dir());
+            grouped.tabs = vec![saved(31)];
+            grouped.project_group = Some("A".into());
+            ws.spaces.push(grouped);
+            ws.spaces[0].project_group = Some("A".into());
+        });
+        draw(cx);
+        let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.listed_tabs(cx).iter().map(|t| t.id).collect::<Vec<_>>()
+            })
+        };
+        // Stored A1, solo, A2; drawn A1, A2 under group A, then solo.
+        assert_eq!(listed(&ws, cx), vec![11, 12, 31, 21, 22]);
+        ws.update(cx, |ws, cx| ws.toggle_sidebar_project("A", cx));
+        draw(cx);
+        assert_eq!(listed(&ws, cx), vec![21, 22]);
+    }
+
     /// Activity in a folded workspace keeps no row: nothing can scroll its
     /// list later when it opens again somewhere else.
     #[::gpui::test]
@@ -1022,6 +1070,48 @@ mod tests {
         ws.read_with(cx, |ws, _| {
             assert!(!ws.sidebar_space_listed(0));
             assert!(ws.spaces.iter().all(|s| !s.sidebar_expanded));
+        });
+    }
+
+    /// The shown workspace inside a folded group opens only while browsing,
+    /// so the highlight starts on its shown tab and Enter stays there.
+    #[::gpui::test]
+    fn browsing_starts_on_the_shown_tab_in_a_folded_group(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            for space in &mut ws.spaces {
+                space.project_group = Some("G".into());
+                space.sidebar_expanded = false;
+            }
+            ws.collapsed_project_groups = vec!["G".into()];
+        });
+        press(cx, "ctrl-alt-w");
+        assert_eq!(highlighted(&ws, cx), Some(11));
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| assert_eq!(ws.current, 0));
+        assert_eq!(shown(&ws, cx), 11);
+    }
+
+    /// The switcher and the palette's tabs list workspaces as the sidebar
+    /// draws them, even when the saved order has a group's members apart.
+    #[::gpui::test]
+    fn palette_lists_follow_the_drawn_order(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut third = Space::new("C".into(), std::env::temp_dir());
+            third.tabs = [31].map(saved).into();
+            ws.spaces.push(third);
+            // Saved A(G), B, C(G): drawn A, C, B.
+            ws.spaces[0].project_group = Some("G".into());
+            ws.spaces[2].project_group = Some("G".into());
+        });
+        ws.read_with(cx, |ws, cx| {
+            let names: Vec<_> = ws.workspace_rows().into_iter().map(|r| r.name).collect();
+            assert_eq!(names, ["A", "C", "B"]);
+            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
+            assert_eq!(tabs, [11, 12, 31, 21, 22]);
         });
     }
 

@@ -107,7 +107,7 @@ impl Workspace {
         };
         // Acknowledge only after the mutation and its snapshot have been saved.
         // The existing debounce may save the same (or newer) state later.
-        workspaces::save(&self.snapshot(cx))
+        self.persist_snapshot(cx)
             .map_err(|error| format!("Change applied in Desktop, but saving failed: {error}"))?;
         Ok(Output::Message(message))
     }

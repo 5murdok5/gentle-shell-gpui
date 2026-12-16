@@ -101,7 +101,8 @@ impl PaletteView {
             .iter()
             .filter_map(|w| Some((fuzzy_score(&self.needle.lower, &w.name)?, w)))
             .collect();
-        scored.sort_by_key(|(score, w)| (*score, w.index));
+        // Stable: equal scores keep the order the workspaces came in (the sidebar's).
+        scored.sort_by_key(|(score, _)| *score);
         let mut rows: Vec<Row> = scored
             .into_iter()
             .take(if all { 6 } else { usize::MAX })
@@ -480,6 +481,29 @@ mod tests {
         view.read_with(cx, |this, _| {
             this.rows.iter().map(|row| row.group.clone()).collect()
         })
+    }
+
+    #[gpui::test]
+    fn unfiltered_switcher_keeps_sidebar_order_and_original_targets(cx: &mut TestAppContext) {
+        let rows = [(0, "A"), (2, "C"), (1, "B")]
+            .into_iter()
+            .map(|(index, name)| WorkspaceRow {
+                index,
+                name: name.into(),
+                tabs: 1,
+                current: index == 0,
+                activity: Default::default(),
+            })
+            .collect();
+        let (view, cx) = open(cx, Category::Workspaces, rows, Vec::new());
+        assert_eq!(
+            &titled(&view, cx)[..3],
+            [
+                ("A".into(), PaletteAction::SwitchWorkspace(0)),
+                ("C".into(), PaletteAction::SwitchWorkspace(2)),
+                ("B".into(), PaletteAction::SwitchWorkspace(1)),
+            ]
+        );
     }
 
     /// Recent folders follow the workspaces in their own group, most recent

@@ -1219,6 +1219,19 @@ test('images in user messages and tool results are kept, live and from a snapsho
   assert.deepEqual(c.tools.get('r2').images, [{ mimeType: 'image/jpeg', data: PNG }]);
 });
 
+test('a large image the server sent by reference is kept, to fetch when shown', () => {
+  const { c, loadSnapshot } = transcriptModel();
+  loadSnapshot({
+    messages: [{ role: 'user', content: [
+      { type: 'text', text: 'look' },
+      { type: 'image', mimeType: 'image/png', ref: 'ab12-300000' },
+      { type: 'image', mimeType: 'image/svg+xml', ref: 'cd34-300000' },
+    ] }],
+    state: { isStreaming: false },
+  });
+  assert.deepEqual(c.items[0].images, [{ mimeType: 'image/png', ref: 'ab12-300000' }]);
+});
+
 // ---------------------------------------------------------------------------
 // The polished client: bugs the audit found, and the motion that must be able to turn off.
 
@@ -1550,6 +1563,40 @@ test('one action in the composer: Stop while the agent works and nothing is type
   await field.fire('input');
   assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
   assert.equal(all(root).filter((n) => String(n.className).split(' ').includes('stop')).length, 0, 'no separate Stop button');
+});
+
+test('a photo attached while the agent works turns Stop into Send: the tap sends it as a steer and never stops the agent', async (t) => {
+  // The picked file read as a browser reads it, to the bytes of `pic()`.
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,${PNG}`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const act = classed(root, 'act')[0];
+  const picker = byTag(root, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  const attach = async () => {
+    for (const fn of picker.listeners.change) fn({ target: { files: [{ name: 'shot.png', type: 'image/png', size: 8 }], value: '' } });
+    await settle();
+  };
+  const commands = () => globalThis.fetch.mock.calls
+    .filter(({ arguments: [path] }) => path === 'api/command')
+    .map(({ arguments: [, request] }) => JSON.parse(request.body).command);
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+  await attach();
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent', 'a photo is something to send');
+  // The tap as a browser runs it: the button's click, then the form's submit unless stopped.
+  const before = commands().length; // the screen's own get_state and stats reads
+  let stopped = false;
+  await Promise.all(act.listeners.click.map((fn) => fn({ type: 'click', currentTarget: act, preventDefault() { stopped = true; } })));
+  if (!stopped) await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  assert.deepEqual(commands().slice(before), [{ type: 'steer', message: '', images: [pic()] }]);
+  assert.equal(commands().some((x) => x.type === 'abort'), false, 'the agent is not stopped');
+  // Removing the last photo, with nothing typed, gives Stop back.
+  await attach();
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
+  await buttonNamed(root, 'Remove image 1').click();
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
 test('answering an approval leaves «Approved · time» where it was asked; denying leaves «Denied»', async (t) => {

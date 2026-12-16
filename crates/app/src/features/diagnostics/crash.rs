@@ -22,9 +22,15 @@ pub fn path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join(FILE))
 }
 
+/// The previous crash log, once [`FILE`] has filled up.
+pub fn old_path() -> Option<PathBuf> {
+    crate::shared::data_dir::app().map(|dir| dir.join(OLD))
+}
+
 /// Write every panic to the crash log, then hand it to the hook that was
-/// there (Rust's own, which prints it). Called first thing at launch.
-pub fn install() {
+/// there (Rust's own, which prints it). Called first thing at launch;
+/// `command`: this process runs one of the agents' commands, not the app.
+pub fn install(command: bool) {
     let Some(path) = path() else {
         return;
     };
@@ -39,6 +45,8 @@ pub fn install() {
         let entry = crash_entry(&Crash {
             unix_ms: super::now_ms(),
             version: env!("CARGO_PKG_VERSION"),
+            pid: std::process::id(),
+            command,
             thread: thread.name().unwrap_or("unnamed"),
             location: &location,
             message: info
@@ -80,7 +88,28 @@ fn image_base() -> Option<usize> {
         .map(|module| module.0 as usize)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn image_base() -> Option<usize> {
+    unsafe extern "C" {
+        fn _dyld_get_image_header(image_index: u32) -> *const std::ffi::c_void;
+    }
+    // SAFETY: image 0 is the running executable, loaded for the life of
+    // the process; the call only reads dyld's list.
+    let header = unsafe { _dyld_get_image_header(0) };
+    (!header.is_null()).then_some(header as usize)
+}
+
+/// The start of the executable's first mapping (`/proc/self/maps`).
+#[cfg(target_os = "linux")]
+fn image_base() -> Option<usize> {
+    let exe = std::fs::read_link("/proc/self/exe").ok()?;
+    let exe = exe.to_str()?;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let line = maps.lines().find(|line| line.contains(exe))?;
+    usize::from_str_radix(line.split('-').next()?, 16).ok()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn image_base() -> Option<usize> {
     None
 }

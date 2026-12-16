@@ -1385,6 +1385,10 @@ pub(super) mod tests {
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
+                        collapsed_project_groups: Vec::new(),
+                        project_group_styles: Vec::new(),
+                        group_logos: Default::default(),
+                        group_rename: None,
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
@@ -2569,6 +2573,10 @@ exec /bin/cat >/dev/null
                             which_key: None,
                             tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                             recent_folders: Vec::new(),
+                            collapsed_project_groups: Vec::new(),
+                            project_group_styles: Vec::new(),
+                            group_logos: Default::default(),
+                            group_rename: None,
                         };
                         ws.panes.insert(
                             1,
@@ -2872,6 +2880,58 @@ exec /bin/cat >/dev/null
         });
         cx.run_until_parked();
         (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn resume_enter_opens_sessions_from_local_and_remote_tabs(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::resume_enter_opens_sessions_from_local_and_remote_tabs",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = with_remote_tab(cx);
+        for remote in [true, false] {
+            let composer = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if !remote {
+                        ws.close_overlay(window, cx);
+                        cx.set_global(crate::features::session::InertTestBackend(
+                            Default::default(),
+                        ));
+                        ws.open_tab(PaneKind::Agent, ws.root(), None, None, window, cx);
+                    }
+                    let session = ws.active_session().unwrap();
+                    assert_eq!(session.read(cx).remote_session().is_some(), remote);
+                    session.read(cx).composer()
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                composer.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    state.set_value("/resume", window, cx);
+                    state.set_cursor_position(
+                        gpui_kit::component::input::Position::new(0, 7),
+                        window,
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(composer.focus_handle(cx).is_focused(window));
+                assert_eq!(composer.read(cx).value().to_string(), "/resume");
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            workspace.read_with(&cx, |ws, cx| {
+                assert!(composer.read(cx).value().is_empty());
+                assert!(
+                    matches!(ws.overlay, Some((super::super::Overlay::Sessions(_), _))),
+                    "Sessions stays open (remote: {remote})"
+                );
+            });
+        }
     }
 
     #[gpui::test]

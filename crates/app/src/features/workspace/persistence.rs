@@ -329,6 +329,7 @@ impl Workspace {
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
+                    project_group: space.project_group.clone(),
                 }
             })
             .collect();
@@ -344,6 +345,18 @@ impl Workspace {
             tabs_sidebar_hidden: self.tabs_sidebar_hidden,
             presentation: Some(self.presentation_snapshot(cx)),
             recent_folders: self.recent_folders.clone(),
+            collapsed_project_groups: self
+                .collapsed_project_groups
+                .iter()
+                .filter(|name| self.project_group_exists(name))
+                .cloned()
+                .collect(),
+            project_groups: self
+                .project_group_styles
+                .iter()
+                .filter(|style| !style.is_default() && self.project_group_exists(&style.name))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -375,15 +388,23 @@ impl Workspace {
         }
     }
 
+    pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
+        let state = self.snapshot(cx);
+        workspaces::save(&state)?;
+        self.group_logos.saved(&state.project_groups, cx);
+        Ok(())
+    }
+
     pub(super) fn save_now(&mut self, cx: &App) {
         self.save_task = None;
-        if let Err(err) = workspaces::save(&self.snapshot(cx)) {
+        if let Err(err) = self.persist_snapshot(cx) {
             eprintln!("gentle-shell-gpui: could not save workspaces: {err}");
         }
     }
 
     /// Save soon, at most once per half second.
     pub(super) fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.forget_unused_groups();
         if self.save_task.is_some() {
             return;
         }
@@ -393,6 +414,20 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| this.save_now(cx));
         }));
+    }
+
+    /// A later group with the same name must not inherit the old badge or fold.
+    fn forget_unused_groups(&mut self) {
+        let spaces = &self.spaces;
+        let exists = |name: &String| {
+            spaces
+                .iter()
+                .any(|s| s.project_group.as_ref() == Some(name))
+        };
+        self.project_group_styles
+            .retain(|style| exists(&style.name));
+        self.group_logos.current.retain(|name, _| exists(name));
+        self.collapsed_project_groups.retain(exists);
     }
 
     // ── Actions ─────────────────────────────────────────────────────────────

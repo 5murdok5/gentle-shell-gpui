@@ -12,7 +12,7 @@ use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
 use super::view;
-use crate::features::git::GitSnapshot;
+use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
 
 /// Thinking levels a reasoning model has before the backend lists its own
@@ -163,6 +163,9 @@ pub(super) struct Preloaded {
     /// file seeded is not the backend's.
     pub(super) history: gentle_core::prompt_history::PromptHistory,
     pub(super) todo: Vec<TodoTask>,
+    /// The prompt history as the file left it: one that changed since (a
+    /// prompt sent meanwhile) is not put back.
+    pub(super) seeded: gentle_core::prompt_history::PromptHistory,
 }
 
 impl Backend {
@@ -195,6 +198,8 @@ pub(super) struct ModelInfo {
     pub(super) reasoning: bool,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
+    /// `$input/$output` per million tokens; `None` without a price.
+    pub(super) price: Option<String>,
 }
 
 impl ModelInfo {
@@ -212,6 +217,12 @@ impl ModelInfo {
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
+            price: value["cost"]["input"].as_f64().and_then(|input| {
+                gentle_core::profiles::format_model_price(
+                    input,
+                    value["cost"]["output"].as_f64().unwrap_or(0.),
+                )
+            }),
         })
     }
 }
@@ -372,7 +383,11 @@ pub(super) struct ExtensionUi {
 #[derive(Default)]
 pub(super) struct TurnActivity {
     pub(super) phase: Option<&'static str>,
-    pub(super) queued: usize,
+    /// Messages waiting behind the turn (`queue_update`), in delivery order.
+    pub(super) queue: Vec<gentle_core::message_queue::QueuedMessage>,
+    /// The backend an edit of a queued message waits on for `clear_queue`
+    /// (see `SessionView::edit_waiting`).
+    pub(super) editing: Option<WeakLink>,
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
@@ -485,15 +500,19 @@ impl TodoIsland {
 /// The working tree's state and the pacing of its refreshes.
 #[derive(Default)]
 pub(super) struct GitStatus {
-    pub(super) snapshot: Option<GitSnapshot>,
-    /// Shortened path of the repository when the session folder sits inside a larger one.
-    pub(super) repository: Option<String>,
+    pub(super) observed: Option<Observation>,
+    /// Also advances on failure, even when the previous dirty result stays visible.
+    pub(super) latest_scan: Option<Instant>,
     /// When the working tree was last refreshed.
     pub(super) at: Option<Instant>,
-    /// Bumped per refresh; a deferred refresh runs only if none ran since.
+    /// Bumped per refresh request.
     pub(super) seq: u64,
-    /// A deferred refresh is waiting.
-    pub(super) scheduled: bool,
+    /// Even a later ordinary refresh must see the last requested edit.
+    pub(super) required_after: Option<Instant>,
+    /// Only a published result supersedes earlier reads, not a pending request.
+    pub(super) applied_seq: u64,
+    /// While a timer is pending, the refresh sequence at the latest edit.
+    pub(super) scheduled: Option<u64>,
 }
 
 /// Gentle Desktop's RPC channel (`gentle-shell.desktop-rpc/v1`) in one tab.

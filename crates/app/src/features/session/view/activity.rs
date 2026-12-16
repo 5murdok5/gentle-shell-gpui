@@ -292,41 +292,39 @@ impl SessionView {
             // Drawer: the task list's ring, which raises the list from
             // behind the composer.
             .children(self.render_todo_ring(cx))
-            .when(self.activity.queued > 0, |this| {
+            .when(!self.activity.queue.is_empty(), |this| {
+                let queued = self.activity.queue.len();
                 let unit = language::text(
                     cx,
-                    if self.activity.queued == 1 {
+                    if queued == 1 {
                         "session.activity.queued.one"
                     } else {
                         "session.activity.queued.other"
                     },
                 );
-                this.child(ui::chip(
-                    format!("{} {unit}", self.activity.queued),
-                    ui::warning(),
-                ))
-                .when(busy && !stopping, |this| {
-                    this.child(
-                        ActionButton::new("send-queued-now")
-                            .debug_selector(|| "send-queued-now".into())
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::ArrowUp))
-                            .when(!collapse, |button| {
-                                button.label(language::text(cx, "session.activity.send_now"))
-                            })
-                            .tooltip(language::text(cx, "session.activity.send_now_hint"))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if view.activity.queued > 0
-                                    && view.busy()
-                                    && view.turn_since() == since
-                                    && view.live.stopping != since
-                                {
-                                    view.stop_and_send_queued(cx);
-                                }
-                            })),
-                    )
-                })
+                this.child(ui::chip(format!("{queued} {unit}"), ui::warning()))
+                    .when(busy && !stopping, |this| {
+                        this.child(
+                            ActionButton::new("send-queued-now")
+                                .debug_selector(|| "send-queued-now".into())
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::ArrowUp))
+                                .when(!collapse, |button| {
+                                    button.label(language::text(cx, "session.activity.send_now"))
+                                })
+                                .tooltip(language::text(cx, "session.activity.send_now_hint"))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if !view.activity.queue.is_empty()
+                                        && view.busy()
+                                        && view.turn_since() == since
+                                        && view.live.stopping != since
+                                    {
+                                        view.stop_and_send_queued(cx);
+                                    }
+                                })),
+                        )
+                    })
             })
             // Tern-style: jobs and widgets live in chips here instead of a
             // side panel. The task list floats at the top of the
@@ -386,6 +384,81 @@ impl SessionView {
                     .h_0()
                     .child(card)
             }))
+    }
+
+    /// The messages queued behind the turn, one line each over the activity
+    /// line, in delivery order. A click edits one without stopping the turn
+    /// ([`SessionView::edit_queued`]); the others stay queued. Several scroll
+    /// within a few rows' height.
+    pub(super) fn render_queue(
+        &self,
+        rem_size: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        use gentle_core::message_queue::{EditTarget, one_line};
+        use ui::ScrollArea as _;
+        if self.activity.queue.is_empty() {
+            return None;
+        }
+        let since = self.turn_since();
+        // A stop took the queue out already: nothing left to edit.
+        let stopping = since.is_some() && self.live.stopping == since;
+        let collapse = self.pane_width.get() < f32::from(rems(TINY / 16.).to_pixels(rem_size));
+        let edit = language::text(cx, "session.activity.edit_queued");
+        let hint = language::text(cx, "session.activity.edit_queued_hint");
+        let rows = (0..self.activity.queue.len()).filter_map(|i| {
+            let target = EditTarget::at(&self.activity.queue, i)?;
+            let hint = hint.clone();
+            Some(
+                h_flex()
+                    .id(ElementId::NamedInteger("queued-message".into(), i as u64))
+                    .debug_selector(move || format!("queued-message-{i}"))
+                    .w_full()
+                    .min_w_0()
+                    .h(rems(22. / 16.))
+                    .flex_none()
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .text_color(ui::muted())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(one_line(&self.activity.queue[i].text)),
+                    )
+                    .when(!stopping, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .text_color(ui::faint())
+                                    .child(Icon::new(IconName::Pencil).xsmall())
+                                    .when(!collapse, |d| d.child(edit.clone())),
+                            )
+                            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let since = view.turn_since();
+                                if since.is_none() || view.live.stopping != since {
+                                    view.edit_queued(target.clone(), cx);
+                                }
+                            }))
+                    }),
+            )
+        });
+        Some(
+            v_flex()
+                .id("queued-messages")
+                .w_full()
+                .min_w_0()
+                .max_h(rems(4. * 22. / 16.))
+                .text_size(rems(12. / 16.))
+                .scroll_y()
+                .children(rows),
+        )
     }
 
     // ── Status chips (Tern-style: everything that used to sit in a side
@@ -808,10 +881,14 @@ impl SessionView {
         )
     }
 
+    pub(crate) fn review_count(&self) -> Option<usize> {
+        Some(self.git.snapshot()?.files.len())
+    }
+
     /// The working tree's changes: the `±` icon with the file count in
     /// amber, as on the sidebar's Changes tab; a click opens the review.
     fn render_changes_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let files = self.git.snapshot.as_ref()?.files.len();
+        let files = self.review_count()?;
         if files == 0 {
             return None;
         }

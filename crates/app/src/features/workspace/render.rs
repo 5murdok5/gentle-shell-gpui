@@ -25,6 +25,39 @@ fn sidebar_surface(side: Side, edge: Hsla, content: impl IntoElement) -> Div {
         .child(content)
 }
 
+/// While a screen is open, an invisible cover over the title bar's tabs and
+/// buttons: nothing there takes a click, hover or scroll (#1179). The window
+/// controls beside it stay usable, and the cover still moves the window as
+/// the bar does: Windows asks for its caption area, and elsewhere a press
+/// followed by a move starts the move.
+fn title_bar_cover(window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let pressed = window.use_keyed_state("title-bar-cover", cx, |_, _| false);
+    div()
+        .id("title-bar-cover")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, {
+            let pressed = pressed.clone();
+            move |_, _, cx| pressed.write(cx, true)
+        })
+        .on_mouse_down_out({
+            let pressed = pressed.clone();
+            move |_, _, cx| pressed.write(cx, false)
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let pressed = pressed.clone();
+            move |_, _, cx| pressed.write(cx, false)
+        })
+        .on_mouse_move(move |_, window, cx| {
+            if *pressed.read(cx) {
+                pressed.write(cx, false);
+                window.start_window_move();
+            }
+        })
+}
+
 fn drag_saved_width(
     action: Option<gentle_core::workspaces::SidebarDrag>,
     pointer: f32,
@@ -415,7 +448,7 @@ impl Render for Workspace {
             .capture_any_mouse_down(|_, window, _| {
                 crate::features::browser::reclaim_keyboard(window)
             })
-            .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_tab)))
             .on_action(cx.listener(Self::on_open_remote_session))
             .on_action(cx.listener(Self::on_browse_machine))
             .on_action(cx.listener(Self::on_show_in_pane))
@@ -426,70 +459,86 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_ask_agent))
             .on_action(cx.listener(Self::on_open_terminal_at))
             .on_action(cx.listener(Self::on_open_machine_terminal))
-            .on_action(cx.listener(Self::on_new_terminal_tab))
-            .on_action(cx.listener(Self::on_new_canvas_tab))
-            .on_action(cx.listener(Self::on_close_tab))
-            .on_action(cx.listener(Self::on_next_tab))
-            .on_action(cx.listener(Self::on_prev_tab))
-            .on_action(cx.listener(Self::on_activate_tab1))
-            .on_action(cx.listener(Self::on_activate_tab2))
-            .on_action(cx.listener(Self::on_activate_tab3))
-            .on_action(cx.listener(Self::on_activate_tab4))
-            .on_action(cx.listener(Self::on_activate_tab5))
-            .on_action(cx.listener(Self::on_activate_tab6))
-            .on_action(cx.listener(Self::on_activate_tab7))
-            .on_action(cx.listener(Self::on_activate_tab8))
-            .on_action(cx.listener(Self::on_activate_tab9))
-            .on_action(cx.listener(Self::on_next_workspace))
-            .on_action(cx.listener(Self::on_prev_workspace))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_canvas_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_close_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_next_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_prev_tab)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab1)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab2)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab3)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab4)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab5)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab6)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab7)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab8)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_activate_tab9)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_next_workspace)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_prev_workspace)))
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace1, w, cx| this.go_to_workspace(1, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace1, w, cx| {
+                    this.go_to_workspace(1, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace2, w, cx| this.go_to_workspace(2, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace2, w, cx| {
+                    this.go_to_workspace(2, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace3, w, cx| this.go_to_workspace(3, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace3, w, cx| {
+                    this.go_to_workspace(3, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace4, w, cx| this.go_to_workspace(4, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace4, w, cx| {
+                    this.go_to_workspace(4, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace5, w, cx| this.go_to_workspace(5, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace5, w, cx| {
+                    this.go_to_workspace(5, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace6, w, cx| this.go_to_workspace(6, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace6, w, cx| {
+                    this.go_to_workspace(6, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace7, w, cx| this.go_to_workspace(7, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace7, w, cx| {
+                    this.go_to_workspace(7, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace8, w, cx| this.go_to_workspace(8, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace8, w, cx| {
+                    this.go_to_workspace(8, w, cx)
+                })),
             )
             .on_action(
-                cx.listener(|this, _: &GoToWorkspace9, w, cx| this.go_to_workspace(9, w, cx)),
+                cx.listener(Self::behind_screen(|this, _: &GoToWorkspace9, w, cx| {
+                    this.go_to_workspace(9, w, cx)
+                })),
             )
-            .on_action(cx.listener(Self::on_next_agent))
-            .on_action(cx.listener(Self::on_prev_agent))
-            .on_action(cx.listener(Self::on_focus_composer))
-            .on_action(cx.listener(Self::on_focus_files))
-            .on_action(cx.listener(Self::on_focus_changes))
-            .on_action(cx.listener(Self::on_split_right))
-            .on_action(cx.listener(Self::on_tile_pane))
-            .on_action(
-                cx.listener(|this, _: &TogglePaneZoom, window, cx| {
-                    this.toggle_pane_zoom(window, cx)
-                }),
-            )
-            .on_action(cx.listener(Self::on_split_down))
-            .on_action(cx.listener(Self::on_new_agent_pane))
-            .on_action(cx.listener(Self::on_new_terminal_pane))
+            .on_action(cx.listener(Self::behind_screen(Self::on_next_agent)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_prev_agent)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_composer)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_files)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_changes)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_right)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_tile_pane)))
+            .on_action(cx.listener(Self::behind_screen(
+                |this, _: &TogglePaneZoom, window, cx| this.toggle_pane_zoom(window, cx),
+            )))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_down)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_agent_pane)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_pane)))
             .on_action(cx.listener(Self::on_close_pane))
-            .on_action(cx.listener(Self::on_reopen_closed))
-            .on_action(cx.listener(Self::on_focus_next_pane))
-            .on_action(cx.listener(Self::on_focus_prev_pane))
-            .on_action(cx.listener(Self::on_toggle_sidebar))
-            .on_action(cx.listener(Self::on_toggle_compact_sidebar))
+            .on_action(cx.listener(Self::behind_screen(Self::on_reopen_closed)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_next_pane)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_prev_pane)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_toggle_compact_sidebar)))
             .on_action(cx.listener(Self::on_browse_tabs))
             .on_action(cx.listener(Self::on_open_providers))
             .on_action(cx.listener(Self::on_open_sessions))
@@ -498,18 +547,18 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
-            .on_action(cx.listener(Self::on_focus_pane_left))
-            .on_action(cx.listener(Self::on_focus_pane_right))
-            .on_action(cx.listener(Self::on_focus_pane_up))
-            .on_action(cx.listener(Self::on_focus_pane_down))
-            .on_action(cx.listener(Self::on_resize_pane_left))
-            .on_action(cx.listener(Self::on_resize_pane_right))
-            .on_action(cx.listener(Self::on_resize_pane_up))
-            .on_action(cx.listener(Self::on_resize_pane_down))
-            .on_action(cx.listener(Self::on_split_left))
-            .on_action(cx.listener(Self::on_split_up))
-            .on_action(cx.listener(Self::on_toggle_pane_mode))
-            .on_action(cx.listener(Self::on_exit_pane_mode))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_left)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_right)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_up)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_down)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_left)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_right)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_up)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_resize_pane_down)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_left)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_split_up)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_toggle_pane_mode)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_exit_pane_mode)))
             .key_context(if self.pane_mode {
                 "GentleWorkspace pane_mode"
             } else {
@@ -586,6 +635,7 @@ impl Render for Workspace {
                             .pr_2()
                             .gap_3()
                             .justify_between()
+                            .relative()
                             .child(
                                 h_flex()
                                     .id("title-bar-chip-strip")
@@ -819,7 +869,10 @@ impl Render for Workspace {
                                                 })),
                                         )
                                     }),
-                            ),
+                            )
+                            .when(self.overlay.is_some(), |bar| {
+                                bar.child(title_bar_cover(window, cx))
+                            }),
                     ),
             )
             .child(
@@ -1546,6 +1599,37 @@ pub(super) mod tests {
             assert_eq!(view.read(cx).category(), Category::Workspaces);
         });
         assert_eq!(downs.get(), 0);
+    }
+
+    /// #1179: with a screen open the title bar takes no click: the title-bar
+    /// + under it neither opens the switcher in the screen's place nor
+    /// reaches the bar. Closing the screen makes it answer again.
+    #[gpui_kit::test]
+    fn the_title_bar_takes_no_click_under_a_screen(cx: &mut TestAppContext) {
+        let (workspace, downs, mut cx) = probed_vertical_workspace(cx);
+        let at = cx
+            .debug_bounds("title-new-workspace")
+            .expect("the title-bar + with vertical tabs")
+            .center();
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        draw(&mut cx);
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(
+                matches!(ws.overlay, Some((Overlay::Docs(_), _))),
+                "the click under the screen reached the title bar"
+            );
+        });
+        assert_eq!(downs.get(), 0);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        draw(&mut cx);
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(matches!(ws.overlay, Some((Overlay::Palette(_), _))));
+        });
     }
 
     /// The other two ways to the same switcher keep working: the Ctrl+Alt+K

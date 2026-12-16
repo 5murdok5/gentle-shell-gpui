@@ -4711,7 +4711,9 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         backend
     };
     view.update(cx, |view, cx| {
-        view.activity.queued = 2;
+        view.activity.queue = gentle_core::message_queue::parse(
+            &json!({"steering": ["change course"], "followUp": ["then sum up"]}),
+        );
         cx.notify();
     });
     assert!(drawn(cx, "send-queued-now"));
@@ -4736,6 +4738,216 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         assert!(sent[2].get("streamingBehavior").is_none());
     }
     assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// Clicking a queued message edits it without stopping the turn: the rows
+/// come from `queue_update`; the click takes the queue out with
+/// `clear_queue`, puts the clicked text in the composer ahead of the draft
+/// and queues the others again, each in its own queue and order.
+#[cfg(unix)]
+#[gpui::test]
+fn clicking_a_queued_message_edits_it_and_requeues_the_others(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["first", "second"], "followUp": ["later"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    let mut update = queue.clone();
+    update["type"] = "queue_update".into();
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(update)], window, cx);
+    });
+    assert!(drawn(cx, "queued-message-0"));
+    assert!(drawn(cx, "queued-message-2"));
+    assert!(drawn(cx, "send-queued-now"), "Send now stays");
+
+    click(cx, "queued-message-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    // A second marker: what the answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let sent: Vec<_> = commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["type"], "clear_queue");
+    assert_eq!(sent[1]["type"], "steer");
+    assert_eq!(sent[1]["message"], "first");
+    assert_eq!(sent[2]["type"], "follow_up");
+    assert_eq!(sent[2]["message"], "later");
+    assert_eq!(composer_text(&view, cx), "second\n\ndraft");
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "no stop"
+    );
+    use gpui_kit::Focusable as _;
+    assert!(
+        cx.update(|window, cx| view
+            .read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)),
+        "the composer has the focus"
+    );
+}
+
+/// With `A, B` queued, edit `A` and press Enter on the draft before
+/// `clear_queue` answers; `also` runs in the same turn, before the answer.
+#[cfg(unix)]
+fn edit_and_press_enter(
+    view: &Entity<SessionView>,
+    backend: &Backend,
+    cx: &mut VisualTestContext,
+    also: impl FnOnce(&mut SessionView, &mut Context<SessionView>),
+) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let queue = json!({"steering": ["A", "B"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+        view.submit(window, cx);
+        also(view, cx);
+    });
+}
+
+/// The `type` and `message` of every prompt, queue and abort command sent.
+#[cfg(unix)]
+fn queue_commands(backend: &Backend) -> Vec<(Value, Value)> {
+    read_commands(backend)
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .map(|c| (c["type"].clone(), c["message"].clone()))
+        .collect()
+}
+
+/// Enter while an edit waits for `clear_queue`'s answer sends nothing, so
+/// nothing lands ahead of the messages the edit queues again: the draft
+/// stays in the composer, behind the edited text.
+#[cfg(unix)]
+#[gpui::test]
+fn enter_while_an_edit_waits_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("steer"), json!("B")),
+        ]
+    );
+    assert_eq!(composer_text(&view, cx), "A\n\ndraft");
+}
+
+/// A backend replaced before the edit's answer never answers it: the draft
+/// Enter was pressed on is still in the composer, and Enter sends again.
+#[cfg(unix)]
+#[gpui::test]
+fn a_backend_gone_during_an_edit_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.stop(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+
+    let backend = Backend::start(&view, cx);
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+    assert_eq!(sent, [(json!("prompt"), json!("draft"))]);
+}
+
+/// A stop while an edit waits sends nothing more: the draft Enter was
+/// pressed on stays in the composer, unsent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_stop_during_an_edit_sends_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |view, cx| view.stop(cx));
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("clear_queue"), Value::Null),
+            (json!("abort"), Value::Null),
+        ]
+    );
+    assert!(
+        composer_text(&view, cx).ends_with("draft"),
+        "{}",
+        composer_text(&view, cx)
+    );
+}
+
+/// Pi returns a queued message's text only, its images gone: an `[Image #N]`
+/// in it put back in the composer is not taken for the draft's own image.
+#[cfg(unix)]
+#[gpui::test]
+fn an_edited_message_does_not_take_the_drafts_images(cx: &mut TestAppContext) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let (view, cx) = running_tab_with_escape(cx);
+    let item = gpui_kit::ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::Image(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        )],
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft [Image #1] ");
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["see [Image #1]"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update(cx, |view, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.stop(&view, cx);
+
+    let text = "see 🖼 #1\n\ndraft [Image #1] ";
+    assert_eq!(composer_text(&view, cx), text);
+    assert_eq!(
+        composer_tokens(&view, cx),
+        vec![image_chip(1, text.find("[Image").unwrap())],
+        "only the draft's own token is its image"
+    );
 }
 
 /// Lets go of Esc: the next press is a new one, not a key repeat.
@@ -5232,6 +5444,123 @@ fn has_conversation_counts_turns_and_pending_resumes(cx: &mut TestAppContext) {
         view.backend.pending_session = Some("saved.jsonl".into());
     });
     assert!(has(cx), "a conversation waiting to be resumed counts");
+}
+
+#[gpui::test]
+fn deferred_writes_survive_an_intervening_ordinary_refresh(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("deferred-writes") else {
+        return;
+    };
+    let (view, cx) = tab_in(cx, repo.to_path_buf());
+    cx.run_until_parked();
+    let old = git::snapshot(&repo).unwrap();
+    let pending = git::hold_inventory(git::toplevel(&repo).unwrap(), old);
+    let write = |cx: &mut VisualTestContext, path: &str| {
+        std::fs::write(repo.join(path), "new").unwrap();
+        view.update_in(cx, |view, window, cx| {
+            let events = [
+                json!({"type":"tool_execution_start", "toolCallId":path, "toolName":"write", "args":{"path":path}}),
+                json!({"type":"tool_execution_end", "toolCallId":path, "toolName":"write", "result":{}}),
+            ];
+            view.handle_batch(events.into_iter().map(pi_rpc::Incoming::Event), window, cx);
+        });
+    };
+    view.update(cx, |view, _| view.git.at = Some(std::time::Instant::now()));
+    write(cx, "first.txt");
+    view.update(cx, |view, cx| view.refresh_git(cx));
+    cx.run_until_parked();
+    pending.join().unwrap();
+    let first = view.read_with(cx, |view, _| view.review_count());
+
+    // The first timer is still waiting, but this edit wasn't in the intervening scan.
+    write(cx, "second.txt");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    std::fs::remove_dir_all(repo.path()).unwrap();
+    assert_eq!(first, Some(3));
+    view.read_with(cx, |view, _| assert_eq!(view.review_count(), Some(4)));
+}
+
+#[gpui::test]
+fn files_updates_review_counts_without_publishing_stale_or_failed_reads(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("shared-review") else {
+        return;
+    };
+    let (view, cx) = tab_in(cx, repo.to_path_buf());
+    let old = git::observe(&repo, None).unwrap();
+    std::fs::write(repo.join("external.txt"), "new").unwrap();
+    let current = git::observe(&repo, None).unwrap();
+    git::run(&repo, &["add", "-A"]).unwrap();
+    git::run(&repo, &["commit", "-qm", "intermediate"]).unwrap();
+    let delayed_clean = git::observe(&repo, None).unwrap();
+    assert!(delayed_clean.snapshot.as_ref().unwrap().files.is_empty());
+    std::fs::write(repo.join("external.txt"), "edited again").unwrap();
+    let mut failed = git::observe(&repo, None).unwrap();
+    failed.snapshot = None;
+    view.update(cx, |view, cx| {
+        view.observe_sidebar_git(&current, cx);
+        assert_eq!(view.review_count(), Some(3));
+        view.observe_sidebar_git(&old, cx);
+        assert_eq!(view.review_count(), Some(3));
+        view.observe_sidebar_git(&failed, cx);
+        assert_eq!(view.review_count(), Some(3));
+        // Files finished its followed tree after the newer session scan failed.
+        view.observe_sidebar_git(&delayed_clean, cx);
+        assert_eq!(view.review_count(), Some(3));
+    });
+    git::run(&repo, &["add", "-A"]).unwrap();
+    git::run(&repo, &["commit", "-qm", "clean"]).unwrap();
+    let clean = git::observe(&repo, None).unwrap();
+    view.update(cx, |view, cx| {
+        view.observe_sidebar_git(&clean, cx);
+        assert_eq!(view.review_count(), Some(0));
+    });
+    std::fs::remove_dir_all(repo.path()).unwrap();
+}
+
+#[gpui::test]
+fn files_updates_review_counts_survives_unknown_scope_in_a_subfolder(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("unknown-scope") else {
+        return;
+    };
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let (view, cx) = tab_in(cx, sub.clone());
+    let cwd = git::Folder::here(sub);
+    let dirty = git::observe(&cwd, None).unwrap();
+    assert_ne!(dirty.top, cwd);
+    let failed =
+        git::Observation::unresolved_scope(&cwd, dirty.top.clone(), std::time::Instant::now());
+    view.update(cx, |view, cx| {
+        view.observe_sidebar_git(&dirty, cx);
+        assert_eq!(view.review_count(), Some(2));
+        view.observe_sidebar_git(&failed, cx);
+        assert_eq!(view.review_count(), Some(2));
+    });
+    std::fs::remove_dir_all(repo.path()).unwrap();
+}
+
+#[gpui::test]
+fn changing_folder_rejects_an_outstanding_git_inventory(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("moving-tab") else {
+        return;
+    };
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.backend.started = false;
+        view.change_cwd(repo.to_path_buf(), window, cx);
+        view.refresh_git(cx);
+        // No completion can be delivered until this update returns.
+        view.change_cwd(repo.join("missing"), window, cx);
+    });
+    cx.run_until_parked();
+    std::fs::remove_dir_all(repo.path()).unwrap();
+    view.read_with(cx, |view, _| assert!(view.git.snapshot().is_none()));
 }
 
 /// Changing folder starts fresh: a conversation waiting to be resumed is
@@ -6373,15 +6702,20 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     let options = [
         "1. Review this change\nEffect: Reviews only this change; later medium- or high-risk changes ask again, and delivery needs separate approval.",
         "2. Skip this time\nEffect: Skips only this change; no review record is created, and future reviews stay enabled.",
-        "3. Review and allow this session\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
+        "3. Always allow (this session and repository)\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
     ];
     let title = format!(
         "Review this candidate?\n\nReason: Shared access policy changed\nValue: Independent review before delivery\nRisk: Medium\nTarget: sha256:{}\nProjection: Current candidate only\n\nRisk evidence:\n- Changes a shared policy\n- Affects later reviews\n- Needs separate delivery approval\n\nOwnership: {}\nOff-path note: Check the projection before continuing\nCommand: git diff --stat",
         "a".repeat(64),
-        "The candidate belongs to this repository; session consent does not authorize delivery. "
+        "The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host. "
             .repeat(7)
     );
     show_select(&view, cx, title, &options);
+    cx.update(|_, cx| {
+        crate::shared::language::use_for_test("es", cx);
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
     let pane = cx.debug_bounds(super::view::DROP_TARGET).unwrap();
     let card = cx.debug_bounds("extension-dialog").unwrap();
     let cancel = cx.debug_bounds("dialog-cancel").unwrap();
@@ -6431,7 +6765,6 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     );
 }
 
-#[cfg(unix)]
 fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |view, _| {
         view.transcript
@@ -6529,6 +6862,30 @@ fn a_backend_settles_once_it_answers_or_ends(cx: &mut TestAppContext) {
         view.backend.status = super::state::BackendStatus::Failed("not found".into());
     });
     assert!(settled(cx), "failed to start");
+}
+
+#[gpui::test]
+fn local_preload_waits_for_server_history_only_above_one_mib(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!("gs-preload-{}.jsonl", std::process::id()));
+    let mut file = br#"{"type":"session","version":3,"id":"s1","cwd":"/w","timestamp":"2026-01-01T00:00:00.000Z"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"hello"}}"#
+        .to_vec();
+    file.resize(1024 * 1024 + 1, b' ');
+    view.update(cx, |view, _| {
+        view.runs_on = Some(gentle_core::backend::Backend::Local);
+    });
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        std::fs::write(&saved, &file).unwrap();
+        view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+        cx.run_until_parked();
+        shown.push(user_texts(&view, cx));
+        file.pop();
+    }
+    std::fs::remove_file(saved).unwrap();
+    assert!(shown[0].is_empty(), "oversized file bypassed paging");
+    assert_eq!(shown[1], ["hello"]);
 }
 
 /// A restored tab shows the conversation its session file holds while its
@@ -6632,6 +6989,56 @@ fn an_answer_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Tes
     let _ = std::fs::remove_file(&saved);
 }
 
+/// A server session's snapshot that brings the conversation the file already
+/// showed keeps it: the view is not started over while the agent wakes.
+#[gpui::test]
+fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!(
+        "gs-served-same-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+               "message": {"role": "user", "content": "hello"}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&saved, text).unwrap();
+
+    view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+    assert!(drawn(cx, "user-text-0"), "the file's conversation is drawn");
+    // A reset would clear this (it is keyed by item index).
+    view.update(cx, |view, _| {
+        view.expanded.insert(0);
+    });
+
+    let snapshot = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "state": {"sessionId": "s1", "isStreaming": false},
+        "questions": [],
+    });
+    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    assert!(drawn(cx, "user-text-0"), "the conversation is still drawn");
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation shown was started over"
+        );
+        // Still the file's, for the `get_messages` answer to compare with.
+        assert!(matches!(
+            view.backend.preload,
+            super::state::Preload::Shown(_)
+        ));
+    });
+    let _ = std::fs::remove_file(&saved);
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.
@@ -6676,6 +7083,93 @@ fn an_answer_other_than_the_session_file_drops_what_the_file_seeded(cx: &mut Tes
         assert!(view.todo.tasks.is_empty());
         assert_eq!(view.prompt_history.older(""), Some("from the backend"));
         assert_eq!(view.prompt_history.older("from the backend"), None);
+    });
+}
+
+/// The file holds its large images inline, and the server sends them by
+/// reference: still the same conversation, kept as shown.
+#[gpui::test]
+fn a_snapshot_sending_the_file_images_by_reference_keeps_the_conversation(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    let big = "A".repeat(pi_rpc::remote::images::INLINE_LIMIT + 1);
+    let file = vec![json!({"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image", "mimeType": "image/png", "data": big},
+    ]})];
+    let mut sent = file.clone();
+    pi_rpc::remote::images::by_reference(&mut sent[0], &mut |_, _, _| {});
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(file, cx);
+        view.expanded.insert(0);
+        let snapshot = json!({"messages": sent, "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation was started over"
+        );
+        assert!(matches!(view.backend.preload, Preload::Shown(_)));
+    });
+}
+
+/// A snapshot of more than the file showed starts over with its own prompt
+/// history, not the one the file seeded.
+#[gpui::test]
+fn a_snapshot_other_than_the_session_file_brings_its_own_prompt_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("second"));
+    });
+}
+
+/// The backend's `get_messages` answer that lands before a server session's
+/// first snapshot, with the file's conversation, leaves the file shown for
+/// that snapshot to continue.
+#[gpui::test]
+fn an_answer_before_the_first_snapshot_leaves_the_file_for_it(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.served = Some("s1".into());
+        view.backend.preload = Preload::Reading;
+        let file = vec![json!({"role": "user", "content": "first"})];
+        view.show_preloaded(file.clone(), cx);
+        view.expanded.insert(0);
+        view.messages_answered(Ok(json!({"messages": file.clone()})));
+        let snapshot = json!({"messages": file, "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation was started over"
+        );
+    });
+}
+
+/// A prompt sent while the snapshot was on its way stays in the history,
+/// though the snapshot is another conversation than the file's.
+#[gpui::test]
+fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        view.prompt_history.record("/settings");
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("/settings"));
     });
 }
 
@@ -7852,6 +8346,51 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(file);
 }
 
+/// Paging replaces the projection, not the list. Keep the same message at
+/// the same pixel through a prepend and a front eviction, including when
+/// the reader moved after the request was sent.
+#[gpui::test]
+fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let messages = (0..100)
+        .map(|n| json!({"role":"user", "content":format!("message {n}")}))
+        .collect::<Vec<_>>();
+    let state = view.update(cx, |view, cx| {
+        view.transcript.load_messages(&messages[20..]);
+        view.sync_view(cx);
+        view.list.state().scroll_to(gpui_kit::ListOffset {
+            item_ix: 12,
+            offset_in_item: px(7.),
+        });
+        cx.notify();
+        view.list.state()
+    });
+    cx.run_until_parked();
+    let position = state.viewport_bounds().center();
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-6.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let anchor = state.logical_scroll_top();
+    assert_eq!(anchor.item_ix, 12);
+    assert_eq!(anchor.offset_in_item, px(13.));
+    let y = state.bounds_for_item(12).unwrap().top();
+    for (range, delta, row) in [(0..80, 20, 32), (20..100, -20, 12)] {
+        view.update(cx, |view, cx| {
+            view.history_capture_anchor();
+            view.transcript.load_messages(&messages[range]);
+            view.history_restore_anchor(delta, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(state.logical_scroll_top().item_ix, row);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(13.));
+        assert_eq!(state.bounds_for_item(row).unwrap().top(), y);
+        assert!(!state.is_following_tail());
+    }
+}
+
 /// A snapshot onto a tab that already shows its conversation (a remote tab
 /// brought up to date after it fell behind, or after a reconnect) continues
 /// that view: the scroll, the cards and code opened, and the composer's
@@ -8239,4 +8778,79 @@ fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContex
         assert!(!drawn(cx, retried), "{retried}");
     }
     assert!(drawn(cx, "balance-hint-3"));
+}
+
+/// A screen over the tab (Profiles, Settings…) closed with Esc and handed
+/// the keyboard back to a question the agent is waiting on: the same Esc
+/// held down (its key repeats), or a quick second press, leaves the
+/// question waiting. Only a later, separate Esc cancels it (#1179).
+#[gpui::test]
+fn escape_that_closed_a_screen_never_cancels_the_agents_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let waiting =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.extension.dialogs.len());
+    assert_eq!(waiting(cx), 1);
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.keyboard_target(cx), cx);
+        view.escape_closed_over();
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(waiting(cx), 1, "the held Esc's repeats leave the question");
+    release_escape(cx);
+    press_escape(cx);
+    assert_eq!(waiting(cx), 1, "a quick second press leaves it too");
+    assert_eq!(view.read_with(cx, |view, _| view.live.stopping), None);
+
+    view.update(cx, |view, _| view.live.escape_closed = None);
+    press_escape(cx);
+    assert_eq!(waiting(cx), 0, "a later Esc of its own cancels it");
+}
+
+/// With nothing closed before it, one Esc still cancels the question.
+#[gpui::test]
+fn escape_cancels_the_agents_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.keyboard_target(cx), cx)
+    });
+    press_escape(cx);
+    assert!(view.read_with(cx, |view, _| view.extension.dialogs.is_empty()));
+}
+
+/// The model picker's keys belong to it only while this tab has the
+/// keyboard: Esc or Enter typed in a screen over the tab (or in another
+/// tab) neither closes it nor picks a model (#1179).
+#[gpui::test]
+fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.set_model_picker(true, window, cx)
+    });
+    cx.run_until_parked();
+    let elsewhere = cx.update(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        handle
+    });
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        view.read_with(cx, |view, _| view.live.model_picker),
+        "still open"
+    );
+    cx.update(|window, _| assert!(elsewhere.is_focused(window), "focus stays where it was"));
+
+    view.update_in(cx, |view, window, cx| {
+        view.model_search
+            .update(cx, |state, cx| state.focus(window, cx))
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(
+        view.read_with(cx, |view, _| !view.live.model_picker),
+        "its own Esc closes it"
+    );
 }

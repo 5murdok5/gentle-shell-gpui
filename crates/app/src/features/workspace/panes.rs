@@ -1065,8 +1065,13 @@ impl Workspace {
     /// is on the keyboard stays on its handle, so a pane's own keys (Enter,
     /// Tab, Backspace, an IME) can't act; the highlight follows the focused
     /// pane anyway, and every way out of the mode clears it before calling
-    /// this.
+    /// this. An open screen keeps the keyboard: whatever shows a pane behind
+    /// it leaves the keyboard alone, and closing it (`close_overlay`) hands
+    /// the keyboard to the pane shown then (#1179).
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut App) {
+        if self.overlay.is_some() {
+            return;
+        }
         if self.pane_mode {
             self.pane_mode_focus.focus(window, cx);
             return;

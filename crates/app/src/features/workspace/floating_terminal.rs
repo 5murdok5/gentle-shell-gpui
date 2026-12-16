@@ -117,7 +117,9 @@ impl Workspace {
                     .rounded_xl()
                     .border_1()
                     .border_color(crate::shared::panel_borders::edge(cx))
-                    .bg(ui::well())
+                    // Solid like menus and screens: the app's transparency
+                    // would let the dimmed workspace bleed through the text.
+                    .bg(ui::popover_bg())
                     .overflow_hidden()
                     .pr_8()
                     .child(float.view.clone())

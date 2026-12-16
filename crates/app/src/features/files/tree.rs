@@ -191,16 +191,21 @@ struct Editing {
     _subscription: Subscription,
 }
 
+struct GitPoll {
+    root: git::Observation,
+    followed: Option<git::Observation>,
+}
+
 /// The repository the root lives in and its working-tree state.
 #[derive(Clone, PartialEq)]
 struct GitState {
     /// `git status` paths are relative to this, not to the tree root.
     toplevel: Folder,
-    snapshot: GitSnapshot,
+    snapshot: std::sync::Arc<GitSnapshot>,
     /// The state of the other worktree a focused tab works in
     /// ([`FileTreeView::followed`]): the branch and count the footer shows.
     /// The tree's own marks stay the root's.
-    followed: Option<GitSnapshot>,
+    followed: Option<std::sync::Arc<GitSnapshot>>,
 }
 
 impl GitState {
@@ -230,6 +235,10 @@ pub struct FileTreeView {
     editing: Option<Editing>,
     /// `None` until the first poll, `Some(None)` outside a git work tree.
     git: Option<Option<GitState>>,
+    /// The latest requested inventory, shared by polling and explicit refreshes.
+    git_request: u64,
+    /// A pending poll must not prevent completed polls from making progress.
+    git_applied: u64,
     /// Status letter per absolute path, and every folder containing a change.
     changed: HashMap<PathBuf, char>,
     dirty_dirs: HashSet<PathBuf>,
@@ -309,6 +318,7 @@ struct Listed {
 type Listing = Result<(Vec<Entry>, bool), String>;
 
 impl EventEmitter<FileTreeEvent> for FileTreeView {}
+impl EventEmitter<git::Observation> for FileTreeView {}
 
 impl Focusable for FileTreeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -380,6 +390,8 @@ impl FileTreeView {
             clipboard: None,
             editing: None,
             git: None,
+            git_request: 0,
+            git_applied: 0,
             changed: HashMap::new(),
             dirty_dirs: HashSet::new(),
             visible: true,
@@ -414,25 +426,27 @@ impl FileTreeView {
         .detach();
         this._poll = cx.spawn_in(window, async move |this, cx| {
             loop {
-                // The status decorates the Files tab: only while it is shown
-                // and the window is in front. Another machine's folder has
-                // no status here: its listings are read again instead.
+                // Review also needs the scoped inventory while Changes shows
+                // its separate, repository-wide staged and unstaged lists.
                 let Ok(due) = this.update_in(cx, |this, window, cx| {
-                    let shown = this.visible && this.tab == Tab::Files && window.is_window_active();
+                    let shown = this.visible && window.is_window_active();
                     if this.there.is_some() {
-                        if shown {
+                        if shown && this.tab == Tab::Files {
                             this.reload_listings(cx);
                         }
                         return None;
                     }
-                    (shown && this.remote.is_none()).then(|| this.git_job())
+                    (shown
+                        && matches!(this.tab, Tab::Files | Tab::Changes)
+                        && this.remote.is_none())
+                    .then(|| this.git_job())
                 }) else {
                     break;
                 };
-                if let Some(job) = due {
+                if let Some((request, job)) = due {
                     let state = cx.background_executor().spawn(job).await;
                     if this
-                        .update(cx, |this, cx| this.apply_git(state, cx))
+                        .update(cx, |this, cx| this.apply_git(request, state, cx))
                         .is_err()
                     {
                         break;
@@ -650,6 +664,8 @@ impl FileTreeView {
                 let followed = other.then(|| toplevel.clone());
                 if this.followed != followed {
                     this.followed = followed;
+                    // Outstanding polls still describe the previous worktree.
+                    this.git_applied = this.git_request;
                     this.refresh_git(cx);
                 }
                 this.changes.update(cx, |changes, cx| {
@@ -788,10 +804,10 @@ impl FileTreeView {
         if self.there.is_some() {
             return;
         }
-        let job = self.git_job();
+        let (request, job) = self.git_job();
         cx.spawn(async move |this, cx| {
             let state = cx.background_executor().spawn(job).await;
-            let _ = this.update(cx, |this, cx| this.apply_git(state, cx));
+            let _ = this.update(cx, |this, cx| this.apply_git(request, state, cx));
         })
         .detach();
     }
@@ -978,30 +994,53 @@ impl FileTreeView {
         self.rows = Rc::new(rows);
     }
 
-    fn git_job(&self) -> impl Future<Output = Option<GitState>> + Send + 'static + use<> {
+    fn git_job(
+        &mut self,
+    ) -> (
+        u64,
+        impl Future<Output = Option<GitPoll>> + Send + 'static + use<>,
+    ) {
+        self.git_request += 1;
+        // A prior scan may already have collected status before an external edit.
+        // Use the request time, not when a background thread becomes available.
+        let requested = std::time::Instant::now();
         let root = self.root.clone();
-        let toplevel = self
-            .git
-            .as_ref()
-            .and_then(|g| g.as_ref())
-            .map(|g| g.toplevel.clone());
         let followed = self.followed.clone();
-        async move {
-            let toplevel = toplevel.or_else(|| show_toplevel(&root))?;
-            let snapshot = crate::features::git::snapshot(&Folder::here(&root))?;
-            let followed = followed.and_then(|tree| crate::features::git::snapshot(&tree));
+        (self.git_request, async move {
+            let root = git::observe(&Folder::here(root), Some(requested))?;
+            let followed = followed.and_then(|tree| git::observe(&tree, Some(requested)));
+            Some(GitPoll { root, followed })
+        })
+    }
+
+    fn apply_git(&mut self, request: u64, poll: Option<GitPoll>, cx: &mut Context<Self>) {
+        if request <= self.git_applied || self.there.is_some() {
+            return;
+        }
+        self.git_applied = request;
+        let state = poll.and_then(|poll| {
+            // A tab can be behind even when Files hasn't changed. Never
+            // advertise a retained dirty snapshot as a new successful read.
+            for read in std::iter::once(&poll.root).chain(poll.followed.as_ref()) {
+                if read.snapshot.is_some() {
+                    cx.emit(read.clone());
+                }
+            }
+            let toplevel = poll.root.top;
+            let snapshot = poll.root.snapshot.or_else(|| {
+                self.git
+                    .as_ref()?
+                    .as_ref()
+                    .filter(|old| old.toplevel == toplevel && !old.snapshot.files.is_empty())
+                    .map(|old| old.snapshot.clone())
+            })?;
             Some(GitState {
                 toplevel,
                 snapshot,
-                followed,
+                followed: poll.followed.and_then(|read| read.snapshot),
             })
-        }
-    }
-
-    fn apply_git(&mut self, state: Option<GitState>, cx: &mut Context<Self>) {
-        // This computer's status, read before Files moved to another
-        // machine's folder, marks none of its entries.
-        if self.git.as_ref() == Some(&state) || self.there.is_some() {
+        });
+        if self.git.as_ref() == Some(&state) {
             return;
         }
         let paths_changed = self.git.as_ref().and_then(|g| g.as_ref()).map(|g| paths(g))
@@ -2620,10 +2659,6 @@ fn paths(state: &GitState) -> Vec<&str> {
         .collect()
 }
 
-fn show_toplevel(root: &Path) -> Option<Folder> {
-    crate::features::git::toplevel(&Folder::here(root))
-}
-
 /// What a click on a tree row does, by click count.
 enum ClickOutcome {
     /// Folders toggle open and closed.
@@ -3231,6 +3266,35 @@ mod remote_tests {
             })
             .unwrap();
         (tree, VisualTestContext::from_window(window, cx).into_mut())
+    }
+
+    #[gpui::test]
+    fn files_refresh_after_an_external_edit_waits_for_fresh_status(cx: &mut TestAppContext) {
+        let Some(local) = git::tests::stat_dirty_repo("files-fresh") else {
+            return;
+        };
+        let (tree, cx) = open_tree(local.to_path_buf(), cx);
+        cx.run_until_parked();
+        let read = git::observe(&local, None).unwrap();
+        let top = read.top;
+        let old = read.snapshot.unwrap();
+        assert!(!old.files.iter().any(|file| file.path == "same.txt"));
+        let edited = top.join("same.txt");
+        let earlier = tree.read_with(cx, |tree, _| tree.git_request);
+        let pending = git::hold_inventory(top, old);
+        std::fs::write(&edited, "external edit\n").unwrap();
+        let _next = tree.update(cx, |tree, cx| {
+            tree.refresh(cx);
+            // Another refresh is queued but has not yet produced a result.
+            tree.git_job()
+        });
+        cx.run_until_parked();
+        pending.join().unwrap();
+        // A slower, older poll finishing last must not erase the new badge.
+        tree.update(cx, |tree, cx| tree.apply_git(earlier, None, cx));
+        let badge = tree.read_with(cx, |tree, _| tree.changed.get(&edited).copied());
+        std::fs::remove_dir_all(local.path()).unwrap();
+        assert_eq!(badge, Some('M'));
     }
 
     /// The folders `heard` was asked to list, in order.

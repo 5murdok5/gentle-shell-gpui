@@ -61,14 +61,24 @@ pub fn file_title(path: &Path) -> Option<String> {
 /// one that isn't a current session, and one past [`MAX_SCAN_BYTES`] (the
 /// backend's own answer shows that one).
 pub fn resumed_messages(path: &Path) -> Option<Vec<serde_json::Value>> {
+    resumed_messages_with_limit(path, MAX_SCAN_BYTES)
+}
+
+/// Local tabs can wait for the server's paged history instead of parsing
+/// an entire large conversation just to preview it during startup.
+pub fn server_preload(path: &Path) -> Option<Vec<serde_json::Value>> {
+    resumed_messages_with_limit(path, 1024 * 1024)
+}
+
+fn resumed_messages_with_limit(path: &Path, limit: u64) -> Option<Vec<serde_json::Value>> {
     let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_SCAN_BYTES {
+    if file.metadata().ok()?.len() > limit {
         return None;
     }
     let mut bytes = Vec::new();
     // Still bounded if the file grows while it is read.
-    file.take(MAX_SCAN_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_SCAN_BYTES {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
         return None;
     }
     gentle_core::sessions::branch::messages(&String::from_utf8_lossy(&bytes))
