@@ -18,8 +18,10 @@ use gentle_core::transcript::format_tokens;
 impl SessionView {
     fn filtered_models(&self, cx: &App) -> Vec<ModelInfo> {
         let query = self.model_search.read(cx).value().trim().to_lowercase();
-        let models = self
-            .ordered_models()
+        // One header per provider: the current and default models lead
+        // with their provider's whole group instead of splitting it. Grouped
+        // before the search, so the providers keep that order in any search.
+        gentle_core::profiles::group_by_provider(self.ordered_models(), |m| m.provider.clone())
             .into_iter()
             .filter(|m| {
                 query.is_empty()
@@ -27,10 +29,7 @@ impl SessionView {
                     || m.id.to_lowercase().contains(&query)
                     || m.provider.to_lowercase().contains(&query)
             })
-            .collect();
-        // One header per provider: the current and default models lead
-        // with their provider's whole group instead of splitting it.
-        gentle_core::profiles::group_by_provider(models, |m| m.provider.clone())
+            .collect()
     }
 
     pub(crate) fn set_model_picker(
