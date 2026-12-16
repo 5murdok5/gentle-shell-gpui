@@ -370,6 +370,55 @@ pub fn is_web_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// The URL an address bar opens for what the user typed: http(s) URLs as
+/// typed (the scheme lowercased), a bare host gets `https://`, or `http://`
+/// for local servers (`localhost`, `*.localhost`, IP addresses). `None` for
+/// anything else: other schemes, spaces, a word without a dot.
+pub fn typed_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    for scheme in ["https://", "http://"] {
+        if lower.starts_with(scheme) {
+            let url = format!("{scheme}{}", &text[scheme.len()..]);
+            return is_web_url(&url).then_some(url);
+        }
+    }
+    let authority = text.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (ip, port) = rest.split_once(']')?;
+            ip.parse::<std::net::Ipv6Addr>().ok()?;
+            let port = match port {
+                "" => None,
+                port => Some(port.strip_prefix(':')?),
+            };
+            (authority, port)
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    if port.is_some_and(|port| port.parse::<u16>().is_err() || port.starts_with('+')) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let local = host == "localhost"
+        || host.ends_with(".localhost")
+        || host.starts_with('[')
+        || host.parse::<std::net::Ipv4Addr>().is_ok();
+    let named = host.contains('.')
+        && !host.starts_with(['-', '.'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    if !local && !named {
+        return None;
+    }
+    let url = format!("{}{text}", if local { "http://" } else { "https://" });
+    is_web_url(&url).then_some(url)
+}
+
 /// The program and arguments that open `url` in the browser found at
 /// `found`: `open -a <App.app> <url>` on macOS (which also brings it to the
 /// front), the browser's own program with the URL elsewhere. `None` for
@@ -497,6 +546,52 @@ mod tests {
             Base::Root,
             "var/lib/flatpak/exports/bin/org.mozilla.firefox".into()
         )));
+    }
+
+    #[test]
+    fn typed_addresses_get_a_scheme() {
+        assert_eq!(
+            typed_address("  example.com/a?b=c  ").as_deref(),
+            Some("https://example.com/a?b=c")
+        );
+        assert_eq!(typed_address("docs.rs").as_deref(), Some("https://docs.rs"));
+        // Local servers rarely speak TLS.
+        for (typed, url) in [
+            ("localhost:5173", "http://localhost:5173"),
+            ("localhost", "http://localhost"),
+            ("app.localhost:3000/x", "http://app.localhost:3000/x"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("192.168.1.20:3000", "http://192.168.1.20:3000"),
+            ("[::1]:4000", "http://[::1]:4000"),
+        ] {
+            assert_eq!(typed_address(typed).as_deref(), Some(url), "{typed}");
+        }
+        // A scheme the user typed stays as typed.
+        assert_eq!(
+            typed_address("http://example.com").as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            typed_address("HTTPS://Example.com").as_deref(),
+            Some("https://Example.com")
+        );
+        for bad in [
+            "",
+            "   ",
+            "hello",
+            "see example.com",
+            "file:///tmp/a",
+            "javascript:alert(1)",
+            "https://",
+            "--flag",
+            "-x.com",
+            "[::1]x",
+            "localhost:99999",
+            "localhost:",
+            "localhost:+80",
+        ] {
+            assert_eq!(typed_address(bad), None, "{bad}");
+        }
     }
 
     #[test]
