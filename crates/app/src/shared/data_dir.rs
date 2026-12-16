@@ -6,6 +6,10 @@
 //! settings) while Gentle Shell, its homes and sign-ins stay the real ones,
 //! which is how a pull request is tried without setting providers up again
 //! (docs/development.md, Isolated testing).
+//!
+//! Unit tests have no app folder unless they set it: the user's settings
+//! (an interface size, a font) would change what the tests draw, and what
+//! a test saved would reach the user's app.
 
 use std::path::PathBuf;
 
@@ -16,10 +20,12 @@ pub fn overridden() -> bool {
     std::env::var_os(OVERRIDE).is_some_and(|dir| !dir.is_empty())
 }
 
-/// The app's folder; `None` when the system has no data directory.
+/// The app's folder; `None` when the system has no data directory, and in
+/// unit tests that set none.
 pub fn app() -> Option<PathBuf> {
     match std::env::var_os(OVERRIDE) {
         Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ if cfg!(test) => None,
         _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
     }
 }
