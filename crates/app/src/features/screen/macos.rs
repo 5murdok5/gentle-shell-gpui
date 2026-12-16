@@ -1,7 +1,8 @@
 //! `gentle-screen` on macOS: windows from the window server
-//! (`CGWindowListCopyWindowInfo`), pictures from `screencapture`, input as
-//! Quartz events posted at the window's place after bringing its app
-//! forward. Coordinates are points. Window titles and pictures need Screen
+//! (`CGWindowListCopyWindowInfo`), pictures from `screencapture`, input in
+//! the background when it can (`macos_background.rs`), else as Quartz
+//! events posted at the window's place after bringing its app forward.
+//! Coordinates are points. Window titles and pictures need Screen
 //! Recording permission, input needs Accessibility; both are granted to the
 //! app the agent runs in (Gentle Shell), which macOS asks about once.
 
@@ -23,6 +24,11 @@ use core_graphics::window::{
     kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use gentle_core::screen::{Button, Chord, Key, Window};
+
+#[path = "macos_background.rs"]
+mod background;
+
+pub use background::input as background;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
