@@ -63,7 +63,8 @@ pub(super) struct SavedImages {
 }
 
 /// The pasted pictures the pane keeps for their cards: of a longer list,
-/// the first go (their PNGs stay, for the shell that may still open them).
+/// the first go (their PNGs stay, for the shell that may still open them);
+/// over the pane's image budget, the first go as well.
 pub(super) const MAX_PASTED_IMAGES: usize = 20;
 
 /// An image pasted in this pane: the file its picture was saved as, and

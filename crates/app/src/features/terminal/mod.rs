@@ -13,7 +13,10 @@ mod paste;
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
-use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
+use images::{
+    ImageLayer, ImagePaint, ImageStore, PANE_IMAGE_BUDGET_BYTES, convert, image_paints,
+    paint_images, pasted_over_budget,
+};
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
     paste_sends_ctrl_v, pasted_paths_text, save_images,
@@ -1315,8 +1318,17 @@ impl TerminalView {
         }
         // The pictures that go keep their PNG, which the shell may still open;
         // their textures are freed at the next repaint, as the engine's
-        // dropped images are.
+        // dropped images are. Past the count, they count in the pane's image
+        // budget as the engine's images do: over it, the oldest go.
         let over = pasted.len().saturating_sub(MAX_PASTED_IMAGES);
+        let over = over
+            + pasted_over_budget(
+                &pasted[over..]
+                    .iter()
+                    .map(|image| image.image.width * image.image.height * 4)
+                    .collect::<Vec<_>>(),
+                PANE_IMAGE_BUDGET_BYTES,
+            );
         self.images
             .borrow_mut()
             .dropped

@@ -22,14 +22,27 @@ use super::Listener;
 /// it: the engine takes images of up to 10000 x 10000.
 pub(super) const MAX_IMAGE_SIDE: usize = 4096;
 
-/// The pixels of all the images a pane keeps at once, as GPUI uploads them:
-/// over it, the ones that arrived first go. The engine keeps up to 320 MB of
-/// its own; this is the pane's copy.
+/// The pixels of all the images a pane keeps at once, as GPUI uploads them
+/// (the engine's and the pasted pictures together): over it, the ones that
+/// arrived first go. The engine keeps up to 320 MB of its own; this is the
+/// pane's copy.
 pub(super) const PANE_IMAGE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// Whether the pane converts an image this big.
 pub(super) fn within_image_cap(width: usize, height: usize) -> bool {
     width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE
+}
+
+/// How many of the pasted pictures go for them to fit the pane's image
+/// budget: `sizes` are their bytes, the first the oldest, and the oldest go.
+pub(super) fn pasted_over_budget(sizes: &[usize], budget: usize) -> usize {
+    let mut total: usize = sizes.iter().sum();
+    let mut gone = 0;
+    while total > budget && gone < sizes.len() {
+        total -= sizes[gone];
+        gone += 1;
+    }
+    gone
 }
 
 /// The images the engine decoded, by the keys it addresses them with (a
@@ -647,6 +660,17 @@ mod tests {
             Some(&[20u8; 16][..]),
             "the replacement of the evicted key lands"
         );
+    }
+
+    /// The pasted pictures count in the pane's budget as the engine's images:
+    /// over it, the oldest go, the newest stay.
+    #[test]
+    fn the_pasted_pictures_over_the_budget_are_the_oldest() {
+        assert_eq!(pasted_over_budget(&[16, 32], 48), 0, "within the budget");
+        assert_eq!(pasted_over_budget(&[16, 32, 64], 96), 1, "the oldest goes");
+        assert_eq!(pasted_over_budget(&[16, 32, 64], 80), 2);
+        assert_eq!(pasted_over_budget(&[64], 16), 1, "one too big goes too");
+        assert_eq!(pasted_over_budget(&[], 16), 0);
     }
 
     #[test]
