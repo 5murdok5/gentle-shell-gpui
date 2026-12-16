@@ -148,6 +148,7 @@ pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observatio
         let Some(scope) = &read.scope else { break };
         let root = Worktree(read.top.clone(), read.backend.clone());
         let mut changed = None;
+        let mut leader = false;
         let mut validate = || {
             let fresh = discover(cwd)?;
             if !read.same_inventory(&fresh) {
@@ -156,16 +157,20 @@ pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observatio
             }
             Some(())
         };
-        let mut leader = false;
-        let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, |permit| {
-            leader = true;
-            validate()?;
-            // Scope is a sharing key, not a launch directory. Resolving a WSL
-            // path to a mounted drive can change which backend host paths select.
-            let result = scan(cwd, &read.top, scope != &read.top, permit)?;
-            validate()?;
-            Some(Arc::new(result))
-        });
+        let (started, snapshot) = INVENTORIES.read_validated(
+            root,
+            scope.clone(),
+            after,
+            || {
+                leader = true;
+                validate()
+            },
+            |permit| {
+                // Scope is a sharing key, not a launch directory. Resolving a WSL
+                // path to a mounted drive can change which backend host paths select.
+                scan(cwd, &read.top, scope != &read.top, permit).map(Arc::new)
+            },
+        );
         // The leader checked its own folder, not the folder of a caller
         // that joined the flight. Never hand that caller a stale result.
         let valid = leader || validate().is_some();
@@ -207,6 +212,10 @@ fn has_index(cwd: &Folder) -> Option<bool> {
     let path = path.trim_end_matches(['\r', '\n']);
     if path.is_empty() {
         return None;
+    }
+    #[cfg(test)]
+    if let Some(check) = tests::BEFORE_INDEX.take() {
+        check();
     }
     cwd.join(super::printed_path(cwd, path).path())
         .try_exists()
@@ -317,8 +326,60 @@ mod tests {
     use super::*;
 
     thread_local! {
+        pub(super) static BEFORE_INDEX: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
         pub(super) static AFTER_DIFF: std::cell::Cell<Option<fn(&Folder)>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn blocked_index_validation_leaves_git_slots_available() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let Some(first) = super::super::tests::stat_dirty_repo("index-first") else {
+            return;
+        };
+        let second = super::super::tests::stat_dirty_repo("index-second").unwrap();
+        let third = super::super::tests::stat_dirty_repo("index-third").unwrap();
+        let timeout = Duration::from_secs(10);
+        let progress = std::thread::scope(|threads| {
+            let (checking, blocked) = mpsc::channel();
+            let mut releases = Vec::new();
+            for top in [&first, &second] {
+                let opened = top.at(top.join("child"));
+                std::fs::create_dir(opened.path()).unwrap();
+                let (release, wait) = mpsc::channel::<()>();
+                releases.push(release);
+                let checking = checking.clone();
+                threads.spawn(move || {
+                    // Let discovery through; block only the leader's pre-scan check.
+                    BEFORE_INDEX.set(Some(Box::new(move || {
+                        BEFORE_INDEX.set(Some(Box::new(move || {
+                            checking.send(()).unwrap();
+                            let _ = wait.recv();
+                        })));
+                    })));
+                    assert!(snapshot(&opened).is_some());
+                });
+            }
+            for _ in 0..2 {
+                blocked.recv_timeout(timeout).unwrap();
+            }
+            let (done, finished) = mpsc::channel();
+            let third = &third;
+            threads.spawn(move || {
+                let _ = done.send(snapshot(third));
+            });
+            let progress = finished.recv_timeout(timeout);
+            drop(releases);
+            progress
+        });
+        for top in [first, second, third] {
+            std::fs::remove_dir_all(top.path()).unwrap();
+        }
+        let result = progress.expect("an unrelated inventory must not wait for index metadata");
+        assert_eq!(result.unwrap().files.len(), 2);
     }
 
     fn init_nested(cwd: &Folder) {

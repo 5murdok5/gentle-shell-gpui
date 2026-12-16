@@ -20,7 +20,8 @@ struct Flight {
 
 #[derive(Default)]
 struct State {
-    active: HashSet<Worktree>,
+    reserved: HashSet<Worktree>,
+    active: usize,
     latest: HashMap<Key, Arc<Flight>>,
     #[cfg(test)]
     release_on_request: HashMap<Key, std::sync::mpsc::Sender<()>>,
@@ -48,13 +49,25 @@ impl Pool {
             .insert((root, scope), release);
     }
 
-    /// A freshness barrier after a scan started needs a successor. Requests
-    /// arriving before that successor starts share it and its start time.
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         root: Worktree,
         scope: Folder,
         after: Option<Instant>,
+        scan: impl FnOnce(GitPermit<'_>) -> Answer,
+    ) -> (Instant, Answer) {
+        self.read_validated(root, scope, after, || Some(()), scan)
+    }
+
+    /// A freshness barrier after a scan started needs a successor. Requests
+    /// arriving before that successor starts share it and its start time.
+    pub(super) fn read_validated(
+        &self,
+        root: Worktree,
+        scope: Folder,
+        after: Option<Instant>,
+        mut validate: impl FnMut() -> Option<()>,
         scan: impl FnOnce(GitPermit<'_>) -> Answer,
     ) -> (Instant, Answer) {
         let key = (root, scope);
@@ -76,22 +89,49 @@ impl Pool {
         let answer = flight
             .answer
             .get_or_init(|| {
-                let mut state = self.state.lock().unwrap();
-                while state.active.len() >= 2 || state.active.contains(&key.0) {
-                    state = self.capacity.wait(state).unwrap();
-                }
-                state.active.insert(key.0.clone());
-                flight.started.get_or_init(Instant::now);
-                drop(state);
                 let _release = Release {
                     pool: self,
                     key: &key,
                     flight: &flight,
                 };
-                scan(GitPermit {
+                // Reserve only this worktree so another scope cannot overtake
+                // us while index metadata blocks or we wait for capacity again.
+                let mut state = self.state.lock().unwrap();
+                while state.reserved.contains(&key.0) {
+                    state = self.capacity.wait(state).unwrap();
+                }
+                state.reserved.insert(key.0.clone());
+                let mut reservation = Reservation {
                     pool: self,
                     root: &key.0,
-                })
+                    admitted: false,
+                };
+                loop {
+                    while state.active >= 2 {
+                        state = self.capacity.wait(state).unwrap();
+                    }
+                    drop(state);
+                    let checking = Instant::now();
+                    if validate().is_none() {
+                        flight.started.get_or_init(|| checking);
+                        return None;
+                    }
+                    state = self.state.lock().unwrap();
+                    // A competing scan may have taken the last slot. Never
+                    // carry a successful check across another capacity wait.
+                    if state.active < 2 {
+                        state.active += 1;
+                        reservation.admitted = true;
+                        flight.started.get_or_init(Instant::now);
+                        break;
+                    }
+                }
+                drop(state);
+                let result = scan(GitPermit {
+                    _reservation: reservation,
+                })?;
+                validate()?;
+                Some(result)
             })
             .clone();
         (
@@ -103,14 +143,22 @@ impl Pool {
 
 /// Drop after the last Git command, before potentially blocking file reads.
 pub(super) struct GitPermit<'a> {
-    pool: &'a Pool,
-    root: &'a Worktree,
+    _reservation: Reservation<'a>,
 }
 
-impl Drop for GitPermit<'_> {
+struct Reservation<'a> {
+    pool: &'a Pool,
+    root: &'a Worktree,
+    admitted: bool,
+}
+
+impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock().unwrap();
-        state.active.remove(self.root);
+        state.reserved.remove(self.root);
+        if self.admitted {
+            state.active -= 1;
+        }
         self.pool.capacity.notify_all();
     }
 }
