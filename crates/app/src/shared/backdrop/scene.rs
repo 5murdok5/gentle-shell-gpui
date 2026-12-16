@@ -18,7 +18,7 @@ const KIT: &str = include_str!("kit.js");
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
 /// How long one frame of the scene may compute.
-const FRAME_BUDGET: Duration = Duration::from_millis(250);
+const FRAME_BUDGET: Duration = Duration::from_millis(500);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
 /// The most shapes a frame keeps; the rest aren't drawn. The window paints
@@ -31,7 +31,7 @@ const MAX_POINTS: usize = 1 << 17;
 /// The longest a frame shows. A scene that costs more than its share of the
 /// CPU draws less often instead, down to this: even a frame at the
 /// `FRAME_BUDGET` then takes at most an eighth of a core.
-const SLOWEST: Duration = Duration::from_secs(2);
+const SLOWEST: Duration = Duration::from_secs(4);
 /// How long before a frame is due its turn starts: the display shows a
 /// frame at its next refresh, so asking a little early lands on the refresh
 /// that is due instead of the one after it. At most a sixteenth of the
@@ -254,6 +254,15 @@ pub struct Pace {
 pub(super) fn pace(cost: Duration, limit: Pace) -> Duration {
     cost.div_f64(limit.share)
         .clamp(limit.period, SLOWEST.max(limit.period))
+}
+
+/// Scene time one frame advances from a real step of `elapsed`, after a
+/// frame paced `interval` apart: capped at that interval (plus its slack) so
+/// a slow scene keeps time, and never below a 250 ms minimum cap so a stall
+/// on a fast scene can't jump the scene far.
+fn scene_step(interval: Duration, elapsed: Duration) -> Duration {
+    const MIN_CAP: Duration = Duration::from_millis(250);
+    elapsed.min(MIN_CAP.max(interval + slack(interval)))
 }
 
 /// A running scene. Dropping it ends its thread.
@@ -627,7 +636,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let started = Instant::now();
         let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
-        let elapsed = last.elapsed().min(Duration::from_millis(250));
+        let previous = Duration::from_micros(shared.interval.load(Ordering::Relaxed));
+        let elapsed = scene_step(previous, last.elapsed());
         last = Instant::now();
         let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
         if app_changed {
@@ -1083,6 +1093,37 @@ mod tests {
         assert!((heavy - 1.25).abs() < 1e-6, "{heavy}");
         // At the frame budget, never rarer than one frame every `SLOWEST`.
         assert_eq!(pace(FRAME_BUDGET * 4, calm), SLOWEST);
+    }
+
+    #[test]
+    fn scene_time_advances_with_the_previous_interval_and_caps_a_stall() {
+        // A scene paced `SLOWEST` apart advances its scene time by the whole
+        // interval, not by a fixed 250 ms cap.
+        assert_eq!(scene_step(SLOWEST, SLOWEST), SLOWEST);
+        // A stall much longer than the interval still advances only about one
+        // interval, not the whole stall.
+        let stalled = scene_step(SLOWEST, Duration::from_secs(30));
+        assert!(
+            stalled >= SLOWEST && stalled <= SLOWEST + slack(SLOWEST),
+            "{stalled:?}"
+        );
+        // A fast scene keeps the 250 ms cap against a stall.
+        assert_eq!(
+            scene_step(Duration::from_millis(17), Duration::from_secs(1)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn a_half_second_frame_keeps_the_one_eighth_cpu_limit() {
+        let limit = Pace {
+            period: Duration::from_secs_f64(1. / 12.),
+            share: 0.125,
+        };
+        assert_eq!(
+            pace(Duration::from_millis(500), limit),
+            Duration::from_secs(4)
+        );
     }
 
     #[test]

@@ -153,6 +153,9 @@ impl Tailscale {
         // listener spawns one of these on every request, and the screen would
         // flicker with them while a phone is connected.
         let mut command = pi_rpc::command(&self.program);
+        // The server's CLI may be relative to its inherited working directory.
+        #[cfg(windows)]
+        command.current_dir(std::env::current_dir().context("reading server working directory")?);
         // Its complaints go to the server's log.
         command
             .args(args)

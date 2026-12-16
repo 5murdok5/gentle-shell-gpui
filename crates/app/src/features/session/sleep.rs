@@ -131,13 +131,6 @@ impl SessionView {
                 return;
             }
             this.waking = None;
-            // RemoteSession fails pending requests when it loses the link,
-            // possibly before the view handles its Reconnecting event.
-            if result.as_ref().is_err_and(|error| {
-                error.to_string() == "the connection to the other machine was lost"
-            }) {
-                return;
-            }
             if let Some(state) = this.report(result) {
                 this.apply_state(&state);
             }

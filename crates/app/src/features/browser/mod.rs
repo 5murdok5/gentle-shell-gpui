@@ -1032,8 +1032,11 @@ impl BrowserPanel {
     }
 
     /// Load what the page opened in a new window in its place; the header
-    /// (and what Copy copies) follows it.
+    /// (and what Copy copies) follows it, unless the page can't load.
     fn follow_popup(&mut self, url: String, cx: &mut Context<Self>) {
+        if gentle_core::web::loadable_url(&url).is_none() {
+            return;
+        }
         self.surface
             .update(cx, |surface, cx| surface.load(url.clone(), cx));
         self.set_url(url, cx);
@@ -1052,8 +1055,11 @@ impl BrowserPanel {
     }
 
     /// Show `url`, or reload when it is already showing (the canvas was
-    /// refreshed).
+    /// refreshed). A URL the page can't load leaves the card as it was.
     pub fn navigate(&mut self, url: String, label: Option<String>, cx: &mut Context<Self>) {
+        if gentle_core::web::loadable_url(&url).is_none() {
+            return;
+        }
         self.surface
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
@@ -2028,6 +2034,39 @@ mod tests {
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.url(), "https://example.com/next")
+        });
+    }
+
+    /// An address the web view can't load (a dev command's
+    /// `localhost:${PORT}` placeholder) leaves the card as it was: the header
+    /// keeps showing the page that is loaded, whether a navigation or a
+    /// popup asked for it. A loadable address still takes the card.
+    #[gpui::test]
+    fn a_rejected_address_keeps_the_cards_address(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            BrowserPanel::new("http://localhost:5173/".into(), Some("Design".into()), cx)
+        });
+        panel.update(cx, |panel, cx| {
+            panel.navigate("http://localhost:${PORT}/".into(), None, cx)
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.url(), "http://localhost:5173/");
+            assert!(panel.is_design());
+            panel
+                .surface()
+                .read(cx)
+                .request_popup("http://localhost:PORT/");
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "http://localhost:5173/")
+        });
+        panel.update(cx, |panel, cx| {
+            panel.navigate("http://localhost:3000/".into(), None, cx)
+        });
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "http://localhost:3000/")
         });
     }
 

@@ -386,6 +386,65 @@ fn hibernation_wake_disconnect_adds_no_error_notice(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn reconnect_does_not_report_pending_metadata_requests(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+
+    let (view, mut played, cx) = tab(vec![listed(true)], cx);
+    view.update_in(cx, |view, _, cx| view.refresh_state(cx));
+    played.settle(&view, cx);
+    let requests = played.sent_of("request");
+    for name in ["get_commands", "get_available_models"] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request["command"]["type"] == name),
+            "missing {name}: {requests:?}"
+        );
+    }
+    played.session.lost();
+    played.settle(&view, cx);
+    let notices = view.read_with(cx, |view, _| {
+        view.transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        notices.is_empty(),
+        "reconnect produced notices: {notices:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn malformed_remote_response_is_reported_while_connected(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+
+    let (view, mut played, cx) = tab(vec![listed(true)], cx);
+    view.update_in(cx, |view, _, cx| view.refresh_models(cx));
+    played.settle(&view, cx);
+    let request = played
+        .sent_of("request")
+        .into_iter()
+        .find(|request| request["command"]["type"] == "get_available_models")
+        .expect("models request");
+    played
+        .session
+        .deliver(&json!({"type":"response", "id":request["id"], "record":{}}));
+    played.settle(&view, cx);
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.transcript.items.iter().any(|item| matches!(item,
+            Item::Notice { text, .. } if text == "the connection to the other machine was lost")),
+            "malformed response must not be suppressed as a disconnect"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn hibernation_wake_still_reports_a_relay_refusal(cx: &mut TestAppContext) {
     use gentle_core::hibernation::Sleep;
     use gentle_core::transcript::{Item, NoticeLevel};
@@ -411,6 +470,26 @@ fn hibernation_wake_still_reports_a_relay_refusal(cx: &mut TestAppContext) {
     frame(&view, true, cx);
     played.settle(&view, cx);
     assert_eq!(played.woke().len(), 1);
+}
+
+#[gpui_kit::test]
+fn hibernation_wake_reports_refusal_even_when_it_names_connection_loss(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+
+    let (view, mut played, cx) = tab(vec![listed(true)], cx);
+    frame(&view, true, cx);
+    played.settle(&view, cx);
+    let wakes = played.woke();
+    assert_eq!(wakes.len(), 1);
+    let refusal = "the connection to the other machine was lost";
+    played
+        .session
+        .deliver(&json!({"type":"error", "id":wakes[0]["id"], "message":refusal}));
+    played.settle(&view, cx);
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.transcript.items.last(),
+            Some(Item::Notice { level: NoticeLevel::Error, text }) if text == refusal));
+    });
 }
 
 #[gpui_kit::test]
