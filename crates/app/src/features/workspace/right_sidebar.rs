@@ -953,6 +953,72 @@ mod history_refresh_tests {
         (workspace, cx)
     }
 
+    #[gpui_kit::test]
+    fn files_updates_review_counts_in_every_matching_tab(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        for n in 0..4 {
+            std::fs::write(root.join(format!("{n}.txt")), "new").unwrap();
+        }
+        check_review_counts(cx, &root, 4);
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_under_an_unindexed_parent(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("selected");
+        std::fs::create_dir_all(&root).unwrap();
+        git::run(&Folder::here(&scratch.0), &["init", "-q"]).unwrap();
+        std::fs::write(scratch.0.join("outside.txt"), "outside").unwrap();
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        check_review_counts(cx, &root, 1);
+    }
+
+    fn check_review_counts(cx: &mut TestAppContext, root: &Path, initial: usize) {
+        let other = root.with_file_name("other");
+        assert!(repository(&other, "independent"));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.into()), 1280., 1.);
+        let (tree, sessions) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                for dir in [other.as_path(), root, root] {
+                    ws.open_agent_tab(dir.into(), window, cx);
+                }
+                let sessions = ws.sessions();
+                assert_eq!(sessions.len(), 3);
+                for tab in &sessions {
+                    tab.update(cx, |s, cx| s.refresh_git(cx));
+                }
+                (ws.sidebar.clone().unwrap(), sessions)
+            })
+        });
+        let check = |cx: &mut VisualTestContext, count| {
+            cx.run_until_parked();
+            for tab in &sessions {
+                tab.read_with(cx, |s, _| {
+                    let expected = if s.cwd() == &other { 0 } else { count };
+                    assert_eq!(s.review_count(), Some(expected), "{}", s.cwd().display());
+                });
+            }
+        };
+        check(&mut cx, initial);
+        let added = root.join("external.txt");
+        std::fs::write(&added, "outside editor").unwrap();
+        tree.update(&mut cx, |tree, cx| tree.refresh(cx));
+        check(&mut cx, initial + 1);
+        std::fs::remove_file(added).unwrap();
+        tree.update(&mut cx, |tree, cx| tree.refresh(cx));
+        check(&mut cx, initial);
+    }
+
     /// The subjects the docked history lists, without pressing its refresh
     /// button.
     fn docked(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {

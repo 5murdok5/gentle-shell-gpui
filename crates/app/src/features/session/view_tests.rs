@@ -5235,6 +5235,67 @@ fn has_conversation_counts_turns_and_pending_resumes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn files_updates_review_counts_without_publishing_stale_or_failed_reads(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("shared-review") else {
+        return;
+    };
+    let (view, cx) = tab_in(cx, repo.to_path_buf());
+    let old = git::observe(&repo, None).unwrap();
+    std::fs::write(repo.join("external.txt"), "new").unwrap();
+    let current = git::observe(&repo, None).unwrap();
+    git::run(&repo, &["add", "-A"]).unwrap();
+    git::run(&repo, &["commit", "-qm", "intermediate"]).unwrap();
+    let delayed_clean = git::observe(&repo, None).unwrap();
+    assert!(delayed_clean.snapshot.as_ref().unwrap().files.is_empty());
+    std::fs::write(repo.join("external.txt"), "edited again").unwrap();
+    let mut failed = git::observe(&repo, None).unwrap();
+    failed.snapshot = None;
+    view.update(cx, |view, cx| {
+        view.observe_sidebar_git(&current, cx);
+        assert_eq!(view.review_count(), Some(3));
+        view.observe_sidebar_git(&old, cx);
+        assert_eq!(view.review_count(), Some(3));
+        view.observe_sidebar_git(&failed, cx);
+        assert_eq!(view.review_count(), Some(3));
+        // Files finished its followed tree after the newer session scan failed.
+        view.observe_sidebar_git(&delayed_clean, cx);
+        assert_eq!(view.review_count(), Some(3));
+    });
+    git::run(&repo, &["add", "-A"]).unwrap();
+    git::run(&repo, &["commit", "-qm", "clean"]).unwrap();
+    let clean = git::observe(&repo, None).unwrap();
+    view.update(cx, |view, cx| {
+        view.observe_sidebar_git(&clean, cx);
+        assert_eq!(view.review_count(), Some(0));
+    });
+    std::fs::remove_dir_all(repo.path()).unwrap();
+}
+
+#[gpui::test]
+fn files_updates_review_counts_survives_unknown_scope_in_a_subfolder(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("unknown-scope") else {
+        return;
+    };
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let (view, cx) = tab_in(cx, sub.clone());
+    let cwd = git::Folder::here(sub);
+    let dirty = git::observe(&cwd, None).unwrap();
+    assert_ne!(dirty.top, cwd);
+    let failed =
+        git::Observation::unresolved_scope(&cwd, dirty.top.clone(), std::time::Instant::now());
+    view.update(cx, |view, cx| {
+        view.observe_sidebar_git(&dirty, cx);
+        assert_eq!(view.review_count(), Some(2));
+        view.observe_sidebar_git(&failed, cx);
+        assert_eq!(view.review_count(), Some(2));
+    });
+    std::fs::remove_dir_all(repo.path()).unwrap();
+}
+
+#[gpui::test]
 fn changing_folder_rejects_an_outstanding_git_inventory(cx: &mut TestAppContext) {
     use crate::features::git;
     let Some(repo) = git::tests::stat_dirty_repo("moving-tab") else {
@@ -5250,7 +5311,7 @@ fn changing_folder_rejects_an_outstanding_git_inventory(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     std::fs::remove_dir_all(repo.path()).unwrap();
-    view.read_with(cx, |view, _| assert!(view.git.snapshot.is_none()));
+    view.read_with(cx, |view, _| assert!(view.git.snapshot().is_none()));
 }
 
 /// Changing folder starts fresh: a conversation waiting to be resumed is

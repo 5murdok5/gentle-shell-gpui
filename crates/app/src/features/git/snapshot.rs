@@ -18,7 +18,7 @@ static INVENTORIES: LazyLock<Pool> = LazyLock::new(Pool::default);
 
 /// `None` outside a worktree or when the inventory couldn't be completed.
 pub fn snapshot(cwd: &Folder) -> Option<Arc<GitSnapshot>> {
-    observe(cwd, None).and_then(|(_, snapshot)| snapshot)
+    observe(cwd, None)?.snapshot
 }
 
 #[cfg(test)]
@@ -40,20 +40,65 @@ pub(crate) fn hold_inventory(top: Folder, old: Arc<GitSnapshot>) -> std::thread:
     thread
 }
 
+/// A poll and a tab refresh can finish in either order. Keep the scan's
+/// identity and start time with its result, including for callers that joined.
+#[derive(Clone)]
+pub(crate) struct Observation {
+    pub cwd: Folder,
+    pub top: Folder,
+    pub started: Instant,
+    pub snapshot: Option<Arc<GitSnapshot>>,
+    backend: Option<gentle_core::backend::Backend>,
+    // Metadata lookup can fail after Git has already resolved the root.
+    scope: Option<Folder>,
+}
+
+impl Observation {
+    pub(crate) fn unresolved_scope(cwd: &Folder, top: Folder, started: Instant) -> Self {
+        Self {
+            cwd: cwd.clone(),
+            top,
+            started,
+            snapshot: None,
+            backend: (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd)),
+            scope: None,
+        }
+    }
+
+    pub fn same_inventory(&self, other: &Self) -> bool {
+        self.scope.is_some() && self.scope == other.scope && self.same_worktree(other)
+    }
+
+    fn same_worktree(&self, other: &Self) -> bool {
+        self.top == other.top && self.backend == other.backend
+    }
+
+    /// Unknown scope permits retaining this folder's own badge, never sharing it.
+    pub fn can_retain(&self, old: &Self) -> bool {
+        self.same_inventory(old)
+            || (self.scope.is_none() && self.cwd == old.cwd && self.same_worktree(old))
+    }
+
+    pub fn matches_backend(&self, cwd: &Folder) -> bool {
+        self.backend == (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd))
+    }
+}
+
 /// A resolved root and a failed inventory are different from no repository.
-pub fn observe(cwd: &Folder, after: Option<Instant>) -> Option<(Folder, Option<Arc<GitSnapshot>>)> {
+pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
+    let requested = Instant::now();
     let top = super::toplevel(cwd)?;
-    let backend = (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd));
     // A freshly initialized parent of a folder of projects can encompass
     // the whole workspace. Keep indexed and committed monorepos whole.
     let unindexed = if !cwd.is_remote() && top != *cwd {
+        let failed = || Observation::unresolved_scope(cwd, top.clone(), requested);
         let Ok(metadata) = top.join(".git").metadata() else {
-            return Some((top, None));
+            return Some(failed());
         };
         // A linked worktree has a .git file, not a directory.
         if metadata.is_dir() {
             let Ok(indexed) = top.join(".git/index").try_exists() else {
-                return Some((top, None));
+                return Some(failed());
             };
             !indexed
         } else {
@@ -63,11 +108,19 @@ pub fn observe(cwd: &Folder, after: Option<Instant>) -> Option<(Folder, Option<A
         false
     };
     let scope = if unindexed { cwd } else { &top };
-    let root = Worktree(top.clone(), backend);
-    let answer = INVENTORIES.read(root, scope.clone(), after, || {
+    let backend = (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd));
+    let root = Worktree(top.clone(), backend.clone());
+    let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, || {
         scan(scope, &top, unindexed).map(Arc::new)
     });
-    Some((top, answer))
+    Some(Observation {
+        cwd: cwd.clone(),
+        scope: Some(scope.clone()),
+        top,
+        started,
+        snapshot,
+        backend,
+    })
 }
 
 fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
