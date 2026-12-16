@@ -544,6 +544,17 @@ impl Workspace {
                 format!("no page named \"{tab}\" is open (see `gentle-browser tabs`)"),
             )
         };
+        // Only an http(s) page the web view can load opens: the page would
+        // stay where it was while the answer said it moved.
+        let refused = |url: &str| {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                Some(error("bad_url", "only http(s) pages open here"))
+            } else if gentle_core::web::loadable_url(url).is_none() {
+                Some(error("bad_url", "the browser can't load this URL"))
+            } else {
+                None
+            }
+        };
         match op {
             Op::Tabs => {
                 let _ = reply.send(ok(json!({ "tabs": self.browser_tabs(cx) })));
@@ -554,10 +565,8 @@ impl Workspace {
                 profile,
                 show,
             } => {
-                if let Some(url) = &url
-                    && !(url.starts_with("http://") || url.starts_with("https://"))
-                {
-                    let _ = reply.send(error("bad_url", "only http(s) pages open here"));
+                if let Some(answer) = url.as_deref().and_then(refused) {
+                    let _ = reply.send(answer);
                     return;
                 }
                 let profile = profile.as_deref().map(Profile::parse);
@@ -638,6 +647,12 @@ impl Workspace {
                     let _ = reply.send(not_found(&tab));
                     return;
                 };
+                if let Op::Goto { url, .. } = &other
+                    && let Some(answer) = refused(url)
+                {
+                    let _ = reply.send(answer);
+                    return;
+                }
                 match other {
                     Op::Close { .. } => {
                         self.remove_stage(id, window, cx);
@@ -3330,6 +3345,47 @@ mod tests {
             assert!(panel.is_driven());
             assert_eq!(panel.name(), Some("gentle-design"));
             assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
+    /// `gentle-browser open` and `goto` of a URL the web view can't load (a
+    /// `localhost:${PORT}` placeholder) answer `bad_url` and leave every card
+    /// as it was, instead of answering for the page that stayed. A non-http
+    /// URL keeps its own answer.
+    #[gpui::test]
+    fn the_browser_refuses_a_url_it_cant_load(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            browser_open(workspace, window, cx);
+            let placeholder = "http://localhost:${PORT}/";
+            let mut ask = |op: serde_json::Value| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                answer.try_recv().ok()
+            };
+            let unloadable =
+                json!({"error": {"kind": "bad_url", "message": "the browser can't load this URL"}});
+            assert_eq!(
+                ask(json!({"op": "open", "url": placeholder, "name": "dev"})),
+                Some(unloadable.clone())
+            );
+            assert_eq!(
+                ask(json!({"op": "open", "url": placeholder, "name": "gentle-design"})),
+                Some(unloadable.clone())
+            );
+            assert_eq!(
+                ask(json!({"op": "goto", "tab": "gentle-design", "url": placeholder})),
+                Some(unloadable)
+            );
+            assert_eq!(
+                ask(json!({"op": "goto", "tab": "gentle-design", "url": "file:///tmp/x"})),
+                Some(
+                    json!({"error": {"kind": "bad_url", "message": "only http(s) pages open here"}})
+                )
+            );
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert_eq!(workspace.stages[0].panel.read(cx).url(), CANVAS);
         });
     }
 
