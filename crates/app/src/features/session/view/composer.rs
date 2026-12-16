@@ -10,6 +10,7 @@ const KISS_GAP: Duration = Duration::from_millis(90);
 const KISSES_MAX: usize = 10;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputToken, Textarea};
 use gpui_kit::component::tooltip::Tooltip;
@@ -1093,6 +1094,7 @@ impl SessionView {
             })
             .child("↵")
             .test_support()
+            .a11y_disabled(blocked)
             .into_any_element()
     }
 
@@ -1136,6 +1138,7 @@ impl SessionView {
                 }
             })
             .test_support()
+            .a11y_disabled(!stop && blocked)
             .into_any_element()
     }
 
@@ -1189,6 +1192,7 @@ impl SessionView {
                     .text_color(ui::screen_bg()),
             )
             .test_support()
+            .a11y_disabled(blocked)
             .into_any_element()
     }
 }

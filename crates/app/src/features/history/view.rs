@@ -320,9 +320,6 @@ impl HistoryView {
                     0,
                     false,
                 )
-                .role(Role::Tab)
-                .aria_label(language::text(cx, "files.tree.tab.changes"))
-                .aria_selected(false)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Changes)))
                 .test_support(),
             )
@@ -333,9 +330,6 @@ impl HistoryView {
                     0,
                     false,
                 )
-                .role(Role::Tab)
-                .aria_label(language::text(cx, "files.tree.tab.branches"))
-                .aria_selected(false)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Branches)))
                 .test_support(),
             )
@@ -346,9 +340,6 @@ impl HistoryView {
                     0,
                     true,
                 )
-                .role(Role::Tab)
-                .aria_label(language::text(cx, "files.tree.tab.history"))
-                .aria_selected(true)
                 .test_support(),
             )
     }

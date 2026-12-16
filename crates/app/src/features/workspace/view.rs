@@ -3479,9 +3479,24 @@ exec /bin/cat >/dev/null
             let aria = &node["aria"];
             let role = aria["role"].as_str().unwrap_or_default();
             let what = || format!("{role} {} ({})", aria["label"], node["element_id"]);
+            // The Kit's minimize, maximize and close. On Windows the system
+            // runs them as the caption's own buttons (`window_control_area`),
+            // so GPUI has no click to offer there.
+            let caption = cfg!(windows)
+                && matches!(
+                    node["element_id"].as_str(),
+                    Some(
+                        r#"Name("minimize")"#
+                            | r#"Name("maximize")"#
+                            | r#"Name("restore")"#
+                            | r#"Name("close")"#
+                    )
+                );
             match role {
                 "Button" | "Tab" | "ListBoxOption" | "TreeItem" | "CheckBox" | "Switch"
-                | "Link" => {
+                | "Link"
+                    if !caption =>
+                {
                     controls += 1;
                     let clicks = aria["on_action"]
                         .as_array()
