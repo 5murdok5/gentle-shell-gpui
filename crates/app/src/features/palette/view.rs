@@ -17,6 +17,9 @@ use super::{Activity, CATEGORIES, Category, Line, PaletteAction, PaletteEvent, P
 impl PaletteView {
     fn render_categories(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
+            .id("palette-categories")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "palette.categories"))
             .px_4()
             .py_2()
             .gap_1()
@@ -31,6 +34,9 @@ impl PaletteView {
                 let active = category == self.category;
                 div()
                     .id(SharedString::from(format!("palette-cat-{category:?}")))
+                    .role(Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
                     .debug_selector(move || format!("palette-cat-{category:?}"))
                     .flex_none()
                     .h(rems(28. / 16.))
@@ -55,6 +61,7 @@ impl PaletteView {
                         this.set_category(category, window, cx)
                     }))
                     .child(label)
+                    .test_support()
             }))
     }
 
@@ -73,6 +80,9 @@ impl PaletteView {
             .and_then(|w| activity_badge(w.activity, cx));
         h_flex()
             .id(("palette-row", i))
+            .role(Role::ListBoxOption)
+            .aria_label(row.title.clone())
+            .aria_selected(selected)
             .group("palette-row")
             .relative()
             .h(rems(44. / 16.))
@@ -225,6 +235,7 @@ impl PaletteView {
                         }),
                 )
             })
+            .test_support()
     }
 
     fn render_empty(&self, cx: &App) -> AnyElement {

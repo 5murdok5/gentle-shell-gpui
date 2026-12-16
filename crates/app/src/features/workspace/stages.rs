@@ -1582,9 +1582,12 @@ impl Selectable for TrayTrigger {
 }
 
 impl RenderOnce for TrayTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
             .id("instances-tray")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "workspace.browser.pages_opened"))
+            .aria_expanded(self.open)
             .debug_selector(|| "pages-tray".into())
             .relative()
             .size(rems(28. / 16.))
@@ -1625,6 +1628,7 @@ impl RenderOnce for TrayTrigger {
                         .child(self.count.to_string()),
                 )
             })
+            .test_support()
     }
 }
 

@@ -2466,6 +2466,8 @@ impl Render for FileTreeView {
             h_flex().flex_none().px_2().pb_1p5().child(
                 ui::field()
                     .id("file-tree-search")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "files.tree.search"))
                     .flex_1()
                     .min_w_0()
                     .h(rems(30. / 16.))
@@ -2478,7 +2480,8 @@ impl Render for FileTreeView {
                             .text_size(rems(12.5 / 16.))
                             .text_color(ui::faint())
                             .child(language::text(cx, "files.tree.search")),
-                    ),
+                    )
+                    .test_support(),
             )
         });
         // The repository at a glance, where the eye ends: the branch (a

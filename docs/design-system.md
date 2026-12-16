@@ -586,6 +586,20 @@ Every button is `shared::button::ActionButton` (`ActionButton::new(id)`), not th
 
 Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color(ui::border())`, with hints (`ui::hint_row` of `ui::hint`s) or a status line on the left.
 
+### Accessibility
+
+Everything a person clicks is also a named control for screen readers (AccessKit) and for GPUI Kit's driver, which finds elements by the same data ([Driving the app](development.md#driving-the-app)). `ActionButton` and the kit's inputs already are. A hand-drawn clickable (`div` or `h_flex` with `.on_click`) needs:
+
+- `.role(..)`: `Role::Button` for an action, `Role::Tab` for a tab or a navigation row, `Role::ListBoxOption` for a row of a pick list. The row or strip that holds tabs is a `Role::TabList` with its own `.aria_label(..)` (what the group is), so a screen reader can say "Categories, tab 2 of 5".
+- `.aria_label(..)`: the text the control shows or its tooltip, from the catalogs; an icon-only control uses its tooltip's text, without the shortcut. On an `ActionButton`, `.action_tooltip(text, &Action, context, cx)` shows "text (keys)" and names the button `text`.
+- Its state: `.aria_selected(..)` for the current tab, option or row, `.aria_toggled(..)` for a button that stays on (a rail tool, the current workspace), set while off too (`Toggled::False`), and `.aria_expanded(..)` for something that folds or opens a popover. An `ActionButton` is a toggle once `.selected(..)` is set, either way, and a popover or menu marks its trigger expanded or collapsed.
+- A click listener. A screen reader acts through a click, and GPUI offers one only on an element with `.on_click`; it then presses the mouse down and up at the element's center. A control that acts on mouse down (a menu trigger) also adds `.on_click(|_, _, cx| cx.stop_propagation())`. An `ActionButton` with no handler already listens.
+- `.test_support()` last, after the rest of the chain: it registers the element with the driver in builds that have it, and is nothing otherwise. The one call after it is the Kit's `.a11y_disabled(..)`, which wraps the observed element so the driver reports the disabled state too.
+
+A function that hands back a `Stateful<Div>` for its caller to extend sets the role and label, and the caller adds `.test_support()`. Labels name what the control shows and never hold secrets (tokens, keys, passwords): other programs on the machine can read them.
+
+Where screen readers hear it: GPUI 0.3 hands the tree to each system's own adapter (VoiceOver on macOS, UI Automation and Narrator on Windows, AT-SPI and Orca on Linux) once a screen reader asks for it. The driver and the tests read the same data without one.
+
 ### Empty, loading and error
 
 | State | Shape |
@@ -627,3 +641,4 @@ Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color
 10. Sizes in rems (`rems(px / 16.)`), and checked at 80 %, 100 % and 150 % interface size: nothing clips or overlaps.
 11. Follow the [responsive layout contract](#responsive-layout): measured bounds, flexible content, reserved actions, reachable overflow and no duplicated presentations.
 12. Test narrow and wide panes, resize in both directions, long labels and relevant panel combinations; add regression tests and screenshots for changed behavior.
+13. Every clickable has a role, a label and its state ([Accessibility](#accessibility)); check it with the driver's `find`.

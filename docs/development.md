@@ -219,6 +219,30 @@ Get the window id from `CGWindowListCopyWindowInfo` (for example, a `swift` scri
 
 If reaching a screen needs temporary code (forcing a state, an `eprintln!`, fake data), remove it before committing.
 
+### Driving the app
+
+GPUI Kit's driver lets a person or a coding agent use a sandbox app's real windows: find elements, click, type, press keys, drag, scroll, take screenshots and recordings. It doesn't move the system pointer and, on macOS, doesn't bring the app to the front. It runs only in a debug build with the `driver` feature, and only when `GPUI_KIT_DRIVER` asks for it; release builds ignore the variable.
+
+```bash
+cargo build -p gentle-shell-gpui -p gentle-shell-server --features gentle-shell-gpui/driver
+printf 'windows\nfind role:textinput\nwait 3000\nscreenshot /tmp/shot.png\n' \
+  | HOME="$(mktemp -d)" GENTLE_SHELL_GPUI_DATA_DIR="$(mktemp -d)" GPUI_KIT_DRIVER=stdin \
+    ./target/debug/gentle-shell-gpui
+```
+
+The temporary `HOME` gives a first run on macOS and Linux; on Windows the data lives in `%APPDATA%`, so only `GENTLE_SHELL_GPUI_DATA_DIR` keeps it apart there.
+
+Each command is one line and gets one line of JSON back. Commands start before the first screen paints: `wait <ms>` before a `screenshot`, or a capture can come back `ok` with only the backdrop in it. On macOS and Linux, `GPUI_KIT_DRIVER=socket:<path>` keeps the app running and listening on a Unix socket instead; Windows has only `stdin` (the socket answers with an error and isn't created). `GPUI_KIT_DRIVER_SIZE=1200x800` fixes the window size, and `GPUI_KIT_DRIVER_FOREGROUND=1` lets the app come to the front. Screenshots work on all three systems.
+
+`find`, `click` and `drag` take a selector over the accessibility data of elements the Kit observes: `id:` (the element id, as `id:open-palette`), `label:"Open agent"`, `role:button`, plus `within=` and `nth=`. Roles are lowercase: `button`, `tab`, `textinput`, `multilinetextinput`, `listboxoption`. Every `ActionButton`, the kit's inputs, the title bar, both sidebars and their rows, the right rail, tabs, the composer, the command palette and Configuration's navigation can be found. A control not covered yet is reached by window coordinates (`click 120 48`, in logical pixels: half the screenshot's on a 2× display); check the result with a screenshot. New controls follow the [accessibility rule](design-system.md#accessibility). The same isolation rules apply: drive a sandbox app (temporary `HOME` or `GENTLE_SHELL_GPUI_DATA_DIR`), never the user's.
+
+```bash
+printf '%s\n' 'click label:"Skip for now"' 'wait 9000' 'click label:"Open agent"' \
+  'click label:Configuration' 'find role:tab within=settings-navigation' 'screenshot /tmp/settings.png' \
+  | HOME="$(mktemp -d)" GENTLE_SHELL_GPUI_DATA_DIR="$(mktemp -d)" GPUI_KIT_DRIVER=stdin \
+    ./target/debug/gentle-shell-gpui "$(mktemp -d)"
+```
+
 ## Before committing
 
 ```bash

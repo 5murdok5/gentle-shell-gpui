@@ -197,6 +197,8 @@ impl Workspace {
     ) -> impl IntoElement {
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
             .flex_1()
             .min_w_0()
             .h(rems(34. / 16.))
@@ -214,6 +216,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).small())
             .child(div().min_w_0().truncate().child(label))
+            .test_support()
     }
 
     /// Pin, rename, move and close one tab of the shown workspace. Sidebar

@@ -10,6 +10,13 @@ publish.workspace = true
 name = "gentle-shell-gpui"
 path = "src/main.rs"
 
+[features]
+# GPUI Kit's driver: a person or a coding agent drives the running app's
+# windows (find, click, type, screenshots) over stdin or a socket. It starts
+# only in debug builds and only when `GPUI_KIT_DRIVER` asks for it; see
+# docs/development.md#driving-the-app.
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
