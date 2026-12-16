@@ -8395,6 +8395,40 @@ fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppCont
     }
 }
 
+/// A record the host dropped for the line limit is a warning in the
+/// transcript the snapshot before it loaded; the tab keeps its backend.
+#[gpui::test]
+fn a_dropped_record_warns_without_stopping_the_tab(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT,
+        "messages": [{"role": "user", "content": "hello"}], "state": {}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Event(snapshot),
+                Incoming::Event(json!({"type": pi_rpc::remote::RECORD_DROPPED})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.transcript.items.last(),
+            Some(Item::Notice { level: NoticeLevel::Warning, text })
+                if text == "Part of this session's output was over 32 MiB and was dropped. The session keeps running; the conversation was reloaded without it."
+        ));
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
+}
+
 /// A snapshot onto a tab that already shows its conversation (a remote tab
 /// brought up to date after it fell behind, or after a reconnect) continues
 /// that view: the scroll, the cards and code opened, and the composer's

@@ -2836,6 +2836,14 @@ fn oversized_event_reports_only_its_session() {
         json!({"type":"error","session":session,"message":"session record exceeds the relay line limit"})
     );
     assert_eq!(next(&client, "response")["id"], "event");
+    // The attachment goes on: the session's next records still arrive.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    let event = next(&client, "event");
+    assert_eq!(event["session"], session);
+    assert_eq!(event["record"]["type"], "agent_start");
+    assert_eq!(next(&client, "response")["id"], "run");
     assert_sibling_rpc(&client, &sibling);
 }
 

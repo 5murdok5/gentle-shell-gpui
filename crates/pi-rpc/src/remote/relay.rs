@@ -3077,6 +3077,9 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     Some(limit - budget.0)
 }
 
+/// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
+pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.
 pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
@@ -3086,7 +3089,7 @@ pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
     if history && retain_recent_messages(&mut message) {
         return message;
     }
-    error(&message, "session record exceeds the relay line limit")
+    error(&message, RECORD_TOO_LARGE)
 }
 
 fn retain_recent_messages(message: &mut Value) -> bool {
