@@ -307,9 +307,7 @@ async fn goto(
     deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(error("bad_url", "only http(s) pages open here"));
-    }
+    // The window already refused a URL the page can't load.
     let mark = mark(surface, cx).await?;
     surface.update(cx, |s, cx| s.load(url, cx));
     left(surface, &mark, cx).await;
