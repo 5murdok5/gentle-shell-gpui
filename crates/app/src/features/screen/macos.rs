@@ -355,8 +355,10 @@ pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     // Activation is only a request. NSRunningApplication caches isActive
     // until the main run loop turns in a common mode. This CLI runs on the
     // main thread without an event loop, so run it briefly between checks
-    // (up to a second; an app usually answers within tens of ms).
-    for _ in 0..200 {
+    // (up to a second, by the clock: each check also reads the window list
+    // and asks the app; an app usually answers within tens of ms).
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
         // SAFETY: Core Foundation supplies the default run loop mode.
         CFRunLoop::run_in_mode(
             unsafe { kCFRunLoopDefaultMode },

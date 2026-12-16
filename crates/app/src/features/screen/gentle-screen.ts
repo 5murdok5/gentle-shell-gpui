@@ -75,8 +75,17 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			// A screenshot, or an input's (`screenshot: true`) beside `done`.
 			const shot = (p.op === "screenshot" ? ok : ok.screenshot) as Json | undefined;
 			if (shot && typeof shot.path === "string") {
-				const data = (await fs.readFile(shot.path)).toString("base64");
-				await fs.rm(shot.path, { force: true });
+				let data: string;
+				try {
+					data = (await fs.readFile(shot.path)).toString("base64");
+				} catch (error) {
+					if (p.op === "screenshot") throw error;
+					// The input already happened: say so, never as a failure to retry.
+					const answer = { done: true, mode: ok.mode, screenshot_error: `the screenshot could not be read: ${(error as Error).message}` };
+					return { content: [{ type: "text", text: JSON.stringify(answer, null, 1) }], details: undefined };
+				} finally {
+					await fs.rm(shot.path, { force: true }).catch(() => {});
+				}
 				const what = shot.window ? `window ${shot.window}` : "the screen";
 				const done = p.op === "screenshot" ? "" : `${p.op} done (mode ${ok.mode}). `;
 				return {
