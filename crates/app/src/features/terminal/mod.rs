@@ -3594,12 +3594,17 @@ mod tests {
     }
 
     /// A shell that only waits, so the pane's own shell neither writes nor
-    /// exits while the test reads the bytes the pane hands its PTY.
+    /// exits while the test reads the bytes the pane hands its PTY. It waits
+    /// on its input, so it exits as soon as the PTY closes: a reader thread
+    /// that outlives its test wakes the next test's scheduler.
     #[cfg(unix)]
     fn waiting_shell() -> (String, Vec<String>) {
         (
             "/bin/sh".to_string(),
-            vec!["-c".to_string(), "exec sleep 30".to_string()],
+            vec![
+                "-c".to_string(),
+                "while read -r line; do :; done".to_string(),
+            ],
         )
     }
 
