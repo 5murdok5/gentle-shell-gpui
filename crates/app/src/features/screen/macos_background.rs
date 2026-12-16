@@ -18,8 +18,9 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::geometry::CGPoint;
 use gentle_core::screen::{
-    AxElement, Button, CLICK_DEPTH, Chord, ClickRoute, Op, Window, caret_at, click_route,
-    is_control, is_text_input, keys_in_background, may_click_in_background, parse_keys,
+    AxElement, Button, CLICK_DEPTH, Chord, ClickRoute, Op, Window, ax_action_sent, caret_at,
+    click_route, is_control, is_text_input, keys_in_background, may_click_in_background,
+    parse_keys,
 };
 
 type EventRef = *mut c_void;
@@ -277,16 +278,13 @@ enum Outcome {
     Sent,
 }
 
-/// The outcome of sending an action or value that answered `code`: only
-/// errors that say it never reached the element leave it unsent.
+/// The outcome of sending an action or value that answered `code`
+/// ([`ax_action_sent`]).
 fn sent(code: i32) -> Outcome {
-    // kAXErrorIllegalArgument, InvalidUIElement, AttributeUnsupported,
-    // ActionUnsupported, NotImplemented, APIDisabled.
-    const REFUSED: [i32; 6] = [-25201, -25202, -25205, -25206, -25208, -25211];
-    if REFUSED.contains(&code) {
-        Outcome::Foreground
-    } else {
+    if ax_action_sent(code) {
         Outcome::Sent
+    } else {
+        Outcome::Foreground
     }
 }
 
@@ -353,11 +351,16 @@ fn element_at(app: &Element, w: &Window, at: CGPoint) -> Option<Element> {
         .elements("AXWindows")
         .into_iter()
         .find(|e| e.is_window(w))?;
+    walk(window, at)
+}
+
+/// Depth first from `from` through the children under `at`.
+fn walk(from: Element, at: CGPoint) -> Option<Element> {
     // Depth first through the children under the point, the last drawn
     // (topmost) first: the first control or text input, else the deepest
     // element of the first branch. A full-window overlay (web content's
     // notification layer) contains every point, so one branch isn't enough.
-    let mut stack = vec![(window, 0)];
+    let mut stack = vec![(from, 0)];
     let (mut deepest, mut deepest_depth) = (None, -1);
     let mut visited = 0;
     while let Some((el, depth)) = stack.pop() {

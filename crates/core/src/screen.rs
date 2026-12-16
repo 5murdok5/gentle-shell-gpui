@@ -318,6 +318,16 @@ pub enum ClickRoute {
 /// a click looks at for a control to press.
 pub const CLICK_DEPTH: usize = 5;
 
+/// Whether an Accessibility action or value that answered `code` may have
+/// run. An error doesn't prove it didn't (a press that opens a menu, or a
+/// slow handler, times out after acting: `kAXErrorCannotComplete`), so only
+/// the errors that say it never reached the element leave it unsent:
+/// IllegalArgument, InvalidUIElement, AttributeUnsupported,
+/// ActionUnsupported, NotImplemented and APIDisabled.
+pub fn ax_action_sent(code: i32) -> bool {
+    !matches!(code, -25201 | -25202 | -25205 | -25206 | -25208 | -25211)
+}
+
 /// Controls a press actuates. Web content gives `AXPress` to any clickable
 /// `AXGroup` too (VS Code's editor lines): pressing one reports success and
 /// does nothing a click would (no focus, no caret), so those aren't here.
@@ -571,6 +581,53 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
 
 #[cfg(test)]
 mod tests {
+    /// An Accessibility error doesn't prove the action didn't run: only the
+    /// errors that say it never reached the element leave it unsent.
+    #[test]
+    fn only_refusals_leave_an_accessibility_action_unsent() {
+        assert!(ax_action_sent(0));
+        // kAXErrorCannotComplete: a press that opened a menu timed out.
+        assert!(ax_action_sent(-25204));
+        assert!(ax_action_sent(-25200));
+        for refused in [-25201, -25202, -25205, -25206, -25208, -25211] {
+            assert!(!ax_action_sent(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn foreground_must_be_a_boolean() {
+        let bad = r#"{"op":"click","window":1,"x":1,"y":1,"foreground":"yes"}"#;
+        assert!(serde_json::from_str::<Op>(bad).is_err());
+        let scroll = r#"{"op":"scroll","window":1,"dy":3,"foreground":true}"#;
+        assert!(
+            serde_json::from_str::<Op>(scroll)
+                .unwrap()
+                .foreground_only()
+        );
+    }
+
+    #[test]
+    fn mode_answers_in_snake_case() {
+        assert_eq!(
+            serde_json::to_value(Mode::Background).unwrap(),
+            "background"
+        );
+        assert_eq!(
+            serde_json::to_value(Mode::Foreground).unwrap(),
+            "foreground"
+        );
+    }
+
+    #[test]
+    fn nested_title_bar_buttons_stay_in_the_foreground() {
+        let chain = [
+            el("AXStaticText", "", false, false),
+            el("AXButton", "AXFullScreenButton", true, false),
+            el("AXWindow", "", false, false),
+        ];
+        assert_eq!(click_route(Button::Left, 1, &chain), ClickRoute::Foreground);
+    }
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
