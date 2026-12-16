@@ -256,6 +256,15 @@ pub(super) fn pace(cost: Duration, limit: Pace) -> Duration {
         .clamp(limit.period, SLOWEST.max(limit.period))
 }
 
+/// Scene time one frame advances from a real step of `elapsed`, after a
+/// frame paced `interval` apart: at most that interval (plus its slack) so a
+/// slow scene keeps time, with 250 ms as the floor for fast scenes so a
+/// stall can't jump the scene far.
+fn scene_step(interval: Duration, elapsed: Duration) -> Duration {
+    const FLOOR: Duration = Duration::from_millis(250);
+    elapsed.min(FLOOR.max(interval + slack(interval)))
+}
+
 /// A running scene. Dropping it ends its thread.
 pub struct Scene {
     shared: Arc<Shared>,
@@ -627,7 +636,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let started = Instant::now();
         let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
-        let elapsed = last.elapsed().min(Duration::from_millis(250));
+        let previous = Duration::from_micros(shared.interval.load(Ordering::Relaxed));
+        let elapsed = scene_step(previous, last.elapsed());
         last = Instant::now();
         let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
         if app_changed {
@@ -1083,6 +1093,28 @@ mod tests {
         assert!((heavy - 1.25).abs() < 1e-6, "{heavy}");
         // At the frame budget, never rarer than one frame every `SLOWEST`.
         assert_eq!(pace(FRAME_BUDGET * 4, calm), SLOWEST);
+    }
+
+    #[test]
+    fn scene_time_advances_with_the_previous_interval_and_caps_a_stall() {
+        // A scene paced 4 s apart (`SLOWEST`) advances its scene time by the
+        // whole interval, not by a fixed 250 ms cap.
+        assert_eq!(
+            scene_step(Duration::from_secs(4), Duration::from_secs(4)),
+            Duration::from_secs(4)
+        );
+        // A stall much longer than the interval still advances only about one
+        // interval, not the whole stall.
+        let stalled = scene_step(Duration::from_secs(4), Duration::from_secs(30));
+        assert!(
+            stalled >= Duration::from_secs(4) && stalled <= Duration::from_secs(4) + SLACK,
+            "{stalled:?}"
+        );
+        // A fast scene keeps the 250 ms cap against a stall.
+        assert_eq!(
+            scene_step(Duration::from_millis(17), Duration::from_secs(1)),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]
