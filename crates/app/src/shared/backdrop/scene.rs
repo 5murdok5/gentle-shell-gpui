@@ -257,12 +257,12 @@ pub(super) fn pace(cost: Duration, limit: Pace) -> Duration {
 }
 
 /// Scene time one frame advances from a real step of `elapsed`, after a
-/// frame paced `interval` apart: at most that interval (plus its slack) so a
-/// slow scene keeps time, with 250 ms as the floor for fast scenes so a
-/// stall can't jump the scene far.
+/// frame paced `interval` apart: capped at that interval (plus its slack) so
+/// a slow scene keeps time, and never below a 250 ms minimum cap so a stall
+/// on a fast scene can't jump the scene far.
 fn scene_step(interval: Duration, elapsed: Duration) -> Duration {
-    const FLOOR: Duration = Duration::from_millis(250);
-    elapsed.min(FLOOR.max(interval + slack(interval)))
+    const MIN_CAP: Duration = Duration::from_millis(250);
+    elapsed.min(MIN_CAP.max(interval + slack(interval)))
 }
 
 /// A running scene. Dropping it ends its thread.
@@ -1097,17 +1097,14 @@ mod tests {
 
     #[test]
     fn scene_time_advances_with_the_previous_interval_and_caps_a_stall() {
-        // A scene paced 4 s apart (`SLOWEST`) advances its scene time by the
-        // whole interval, not by a fixed 250 ms cap.
-        assert_eq!(
-            scene_step(Duration::from_secs(4), Duration::from_secs(4)),
-            Duration::from_secs(4)
-        );
+        // A scene paced `SLOWEST` apart advances its scene time by the whole
+        // interval, not by a fixed 250 ms cap.
+        assert_eq!(scene_step(SLOWEST, SLOWEST), SLOWEST);
         // A stall much longer than the interval still advances only about one
         // interval, not the whole stall.
-        let stalled = scene_step(Duration::from_secs(4), Duration::from_secs(30));
+        let stalled = scene_step(SLOWEST, Duration::from_secs(30));
         assert!(
-            stalled >= Duration::from_secs(4) && stalled <= Duration::from_secs(4) + SLACK,
+            stalled >= SLOWEST && stalled <= SLOWEST + slack(SLOWEST),
             "{stalled:?}"
         );
         // A fast scene keeps the 250 ms cap against a stall.
