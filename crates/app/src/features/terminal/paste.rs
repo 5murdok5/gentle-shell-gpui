@@ -536,7 +536,7 @@ mod tests {
         ];
         assert_eq!(
             pasted_paths_text(&paths, ShellKind::Posix),
-            r"$'/tmp/a\x85b\nc\td\x1be\x7f.png' /tmp/plain.png"
+            r"$'/tmp/a\xc2\x85b\nc\td\x1be\x7f.png' /tmp/plain.png"
         );
     }
 
