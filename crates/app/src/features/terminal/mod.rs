@@ -377,7 +377,9 @@ fn spawn_pty(
         ),
         None => {
             let (program, args) = local_shell();
-            let working_directory = if cwd.is_dir() {
+            // The PTY takes the folder as text: one that isn't UTF-8 (Linux)
+            // would reach it mangled, and the shell wouldn't start.
+            let working_directory = if cwd.is_dir() && cwd.to_str().is_some() {
                 cwd.to_path_buf()
             } else {
                 dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf())
@@ -3148,9 +3150,6 @@ mod tests {
         );
     }
 
-    /// An image the engine decoded is converted off the UI thread: the
-    /// store takes it only once the background task ran, never while the
-    /// pane handled the engine's update.
     /// A pane over cat, which writes each key back and shows no prompt,
     /// so a line is where the test put it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3178,7 +3177,9 @@ mod tests {
     }
 
     /// Runs frames until ready says so, for up to five seconds; whether it
-    /// got there.
+    /// got there. The test clock moves a stream frame each time: output
+    /// that came within one of the last repaint waits for a timer, which
+    /// only the test clock fires.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn wait_until(
         cx: &mut gpui::VisualTestContext,
@@ -3186,6 +3187,8 @@ mod tests {
     ) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !ready(cx) && std::time::Instant::now() < deadline {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(33));
             cx.run_until_parked();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -3341,6 +3344,26 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Moves the screen `rows` lines down, the cursor to the line's start,
+    /// as output would, without the shell: `cat` writes each typed line
+    /// back at its own pace, which would scroll the screen after the test
+    /// measured it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn feed_rows(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+        rows: usize,
+    ) {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                Processor::default()
+                    .advance(&mut *view.term.lock(), "\r\n".repeat(rows).as_bytes());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
     /// The pointer's place follows a selection drag: dragged from a path to
     /// an empty place, a path that appears later is looked for where the
     /// drag ended, not where it began.
@@ -3360,7 +3383,7 @@ mod tests {
         });
         // The first path on the last row, with room to its right.
         let lines = view.read_with(&cx, |view, _| view.term.lock().screen_lines());
-        type_in(&view, &mut cx, &vec![10u8; lines + 2]);
+        feed_rows(&view, &mut cx, lines + 2);
         type_in(&view, &mut cx, first.as_bytes());
         let first_path = wait_for_path(&view, &mut cx, 0);
         let (columns, cell) = view.read_with(&cx, |view, _| {
@@ -3431,7 +3454,7 @@ mod tests {
         // row, where nothing is.
         let first = wait_for_path(&view, &mut cx, 0);
         let lines = view.read_with(&cx, |view, _| view.term.lock().screen_lines());
-        type_in(&view, &mut cx, &vec![10u8; lines + 2]);
+        feed_rows(&view, &mut cx, lines + 2);
         assert!(wait_until(&mut cx, |cx| path_of(&view, cx, 0).is_none()));
         let last_row = gpui_kit::point(
             first.origin.x + px(1.),
@@ -3456,6 +3479,9 @@ mod tests {
         );
     }
 
+    /// An image the engine decoded is converted off the UI thread: the
+    /// store takes it only once the background task ran, never while the
+    /// pane handled the engine's update.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn an_image_the_engine_decoded_is_converted_off_the_ui_thread(cx: &mut gpui::TestAppContext) {
