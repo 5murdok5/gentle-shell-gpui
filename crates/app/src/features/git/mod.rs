@@ -41,6 +41,8 @@ pub use refs::{
     StashAction, add_worktree, checkout_remote, folder_contents, other_worktree_at, refs_snapshot,
     remove_worktree, stash, unlock_worktree,
 };
+#[cfg(test)]
+pub(crate) use snapshot::hold_inventory;
 pub use snapshot::{observe, snapshot};
 
 /// A read: git's output when it succeeded. On another machine, not when

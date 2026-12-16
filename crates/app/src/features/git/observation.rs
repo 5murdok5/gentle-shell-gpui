@@ -22,6 +22,8 @@ struct Flight {
 struct State {
     active: HashSet<Worktree>,
     latest: HashMap<Key, Arc<Flight>>,
+    #[cfg(test)]
+    release_on_request: HashMap<Key, std::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -31,6 +33,21 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    /// Keep the earlier read open until the next consumer has picked a flight.
+    #[cfg(test)]
+    pub(super) fn release_on_request(
+        &self,
+        root: Worktree,
+        scope: Folder,
+        release: std::sync::mpsc::Sender<()>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .release_on_request
+            .insert((root, scope), release);
+    }
+
     /// A write during a scan needs a successor. All writes before that
     /// successor actually starts share it. Readers never queue a successor.
     pub(super) fn read(
@@ -49,7 +66,12 @@ impl Pool {
             {
                 *current = Arc::default();
             }
-            current.clone()
+            let joined = current.clone();
+            #[cfg(test)]
+            if let Some(release) = state.release_on_request.remove(&key) {
+                let _ = release.send(());
+            }
+            joined
         };
         flight
             .answer

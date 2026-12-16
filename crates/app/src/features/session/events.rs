@@ -764,9 +764,7 @@ impl SessionView {
                 None => return,
             },
         };
-        self.git.seq += 1;
-        let seq = self.git.seq;
-        self.git.at = Some(Instant::now());
+        let (seq, after) = self.git.begin_refresh(after);
         cx.spawn(async move |this, cx| {
             let observed = cx
                 .background_executor()
@@ -1235,8 +1233,41 @@ fn git_refresh_wait(since_last: Option<Duration>) -> Duration {
     })
 }
 
+impl super::state::GitStatus {
+    fn begin_refresh(&mut self, after: Option<Instant>) -> (u64, Option<Instant>) {
+        self.seq += 1;
+        self.at = Some(Instant::now());
+        self.required_after = self.required_after.max(after);
+        (self.seq, self.required_after)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_refresh_overtaking_a_write_still_reads_the_edit() {
+        use crate::features::git;
+        let Some(repo) = git::tests::stat_dirty_repo("overtaking-write") else {
+            return;
+        };
+        let old = git::snapshot(&repo).unwrap();
+        assert!(!old.files.iter().any(|file| file.path == "same.txt"));
+        let pending = git::hold_inventory(git::toplevel(&repo).unwrap(), old);
+        std::fs::write(repo.join("same.txt"), "new content\n").unwrap();
+        let mut state = super::super::state::GitStatus::default();
+        let (write_seq, write) = state.begin_refresh(Some(std::time::Instant::now()));
+        let (latest, ordinary) = state.begin_refresh(None);
+        // The last request reaches the pool first, while the old scan is held.
+        let first = git::observe(&repo, ordinary).unwrap().1.unwrap();
+        pending.join().unwrap();
+        let second = git::observe(&repo, write).unwrap().1.unwrap();
+        std::fs::remove_dir_all(repo.path()).unwrap();
+        assert_eq!(state.seq, latest);
+        assert!(write_seq < latest);
+        assert!(second.files.iter().any(|file| file.path == "same.txt"));
+        assert_eq!(first, second);
+    }
+
     use std::time::Duration;
 
     use pi_rpc::desktop_rpc::{DesktopMethod, SCHEMA, WIDGET_KEY, decode_widget};

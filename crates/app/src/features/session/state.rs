@@ -495,6 +495,8 @@ pub(super) struct GitStatus {
     pub(super) at: Option<Instant>,
     /// Bumped per refresh; a deferred refresh runs only if none ran since.
     pub(super) seq: u64,
+    /// Even a later ordinary refresh must see the last requested edit.
+    pub(super) required_after: Option<Instant>,
     /// A deferred refresh is waiting.
     pub(super) scheduled: bool,
 }

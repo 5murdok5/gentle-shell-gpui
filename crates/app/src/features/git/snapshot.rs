@@ -21,6 +21,25 @@ pub fn snapshot(cwd: &Folder) -> Option<Arc<GitSnapshot>> {
     observe(cwd, None).and_then(|(_, snapshot)| snapshot)
 }
 
+#[cfg(test)]
+pub(crate) fn hold_inventory(top: Folder, old: Arc<GitSnapshot>) -> std::thread::JoinHandle<()> {
+    let key = Worktree(top.clone(), Some(crate::features::backend::for_tab(&top)));
+    let (started, ready) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        INVENTORIES.read(key.clone(), top.clone(), None, || {
+            let (release, requested) = std::sync::mpsc::channel();
+            INVENTORIES.release_on_request(key, top, release);
+            started.send(()).unwrap();
+            requested
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            Some(old)
+        });
+    });
+    ready.recv().unwrap();
+    thread
+}
+
 /// A resolved root and a failed inventory are different from no repository.
 pub fn observe(cwd: &Folder, after: Option<Instant>) -> Option<(Folder, Option<Arc<GitSnapshot>>)> {
     let top = super::toplevel(cwd)?;
