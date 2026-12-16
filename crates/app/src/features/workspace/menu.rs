@@ -109,8 +109,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The plus in a workspace row opens a two-entry menu independent of
-    /// the row's selection and drag handlers.
+    /// The plus in a workspace row opens a menu of ways to start a tab there
+    /// (agent, terminal, or continuing its last session), independent of the
+    /// row's selection and drag handlers.
     pub(super) fn open_workspace_add_menu(
         &mut self,
         index: usize,
@@ -121,6 +122,7 @@ impl Workspace {
         let Some(space) = self.spaces.get(index) else {
             return;
         };
+        let id = space.id;
         let name = space.name.clone();
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
@@ -159,6 +161,26 @@ impl Workspace {
                             }),
                     );
                 }
+                let continue_weak = weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(language::text(cx, "workspace.menu.continue_last_session"))
+                        .icon(Icon::new(IconName::RotateCcwClock))
+                        .on_click(move |_, window, cx| {
+                            let _ = continue_weak.update(cx, |this, cx| {
+                                this.close_menu(window, cx);
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        if let Some(index) =
+                                            this.spaces.iter().position(|space| space.id == id)
+                                        {
+                                            this.continue_last_session_in(index, window, cx);
+                                        }
+                                    });
+                                })
+                                .detach();
+                            });
+                        }),
+                );
                 menu
             },
             window,

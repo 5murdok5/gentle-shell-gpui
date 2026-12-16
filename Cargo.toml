@@ -7,6 +7,8 @@ exclude = ["vendor"]
 [workspace.package]
 version = "0.1.36"
 edition = "2024"
+# GPUI's macros use `str::trim_prefix`, stable since 1.100.
+rust-version = "1.100"
 license = "MIT"
 # An app, not libraries: never published to crates.io.
 publish = false

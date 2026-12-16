@@ -1648,11 +1648,10 @@ mod tests {
         test: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App),
     ) {
         cx.update(gpui_kit::init);
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
                 let root = std::env::temp_dir();

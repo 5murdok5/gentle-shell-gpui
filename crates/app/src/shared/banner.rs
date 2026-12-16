@@ -322,7 +322,7 @@ pub fn pixel_rose(height: f32, color: Hsla) -> impl IntoElement {
             let side = px((dot * 0.55).max(1.0));
             // One layer: hundreds of dots don't each take a place in the
             // window's draw order.
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 for &(x, y) in dots {
                     let origin = point(
                         bounds.origin.x + px(x as f32 * dot),
@@ -429,7 +429,7 @@ pub fn banner(config: BannerConfig, scale: f32, reveal: f32) -> impl IntoElement
             // One layer: the rose's dots and the wordmark's pixels are
             // thousands of quads, which each took a place in the window's
             // draw order on every frame the conversation drew.
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 for (i, &(x, y)) in ART.rose.iter().enumerate() {
                     let open = smoothstep((bloom - ART.rose_at[i] * 0.75) / 0.25);
                     if open <= 0.0 {
@@ -473,7 +473,7 @@ pub fn banner(config: BannerConfig, scale: f32, reveal: f32) -> impl IntoElement
             let pen = ((reveal - PEN_FROM) / (1.0 - PEN_FROM)).clamp(0.0, 1.0);
             let pen = (0.5 - 0.5 * (pen * std::f32::consts::PI).cos()) * (1.0 + PEN_TAIL);
             let side = size(px(scale), px(scale));
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 for p in &ART.logo {
                     let since = pen - p.at;
                     let color = if p.shadow {
