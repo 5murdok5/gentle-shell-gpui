@@ -55,7 +55,7 @@ impl Pool {
         root: Worktree,
         scope: Folder,
         after: Option<Instant>,
-        scan: impl FnOnce() -> Answer,
+        scan: impl FnOnce(GitPermit<'_>) -> Answer,
     ) -> (Instant, Answer) {
         let key = (root, scope);
         let flight = {
@@ -88,7 +88,10 @@ impl Pool {
                     key: &key,
                     flight: &flight,
                 };
-                scan()
+                scan(GitPermit {
+                    pool: self,
+                    root: &key.0,
+                })
             })
             .clone();
         (
@@ -98,8 +101,22 @@ impl Pool {
     }
 }
 
-// Release the slot even on an interrupted read. Never remove a newer
-// request that arrived after this scan started.
+/// Drop after the last Git command, before potentially blocking file reads.
+pub(super) struct GitPermit<'a> {
+    pool: &'a Pool,
+    root: &'a Worktree,
+}
+
+impl Drop for GitPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap();
+        state.active.remove(self.root);
+        self.pool.capacity.notify_all();
+    }
+}
+
+// Keep sharing the flight through file reads. Never remove a newer request
+// that arrived after this scan started.
 struct Release<'a> {
     pool: &'a Pool,
     key: &'a Key,
@@ -109,7 +126,6 @@ struct Release<'a> {
 impl Drop for Release<'_> {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock().unwrap();
-        state.active.remove(&self.key.0);
         if state
             .latest
             .get(self.key)
@@ -117,7 +133,6 @@ impl Drop for Release<'_> {
         {
             state.latest.remove(self.key);
         }
-        self.pool.capacity.notify_all();
     }
 }
 
@@ -147,7 +162,7 @@ mod tests {
                 let started = started.clone();
                 threads.spawn(move || {
                     let snapshot = pool
-                        .read(key, path.clone(), None, || {
+                        .read(key, path.clone(), None, |_permit| {
                             runs.fetch_add(1, Ordering::SeqCst);
                             peak.fetch_max(
                                 active.fetch_add(1, Ordering::SeqCst) + 1,
@@ -178,6 +193,63 @@ mod tests {
     }
 
     #[test]
+    fn blocked_line_counts_release_git_slots_but_keep_the_shared_answer() {
+        let pool = Pool::default();
+        let (counting, blocked) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|threads| {
+            let mut leaders = Vec::new();
+            let mut releases = Vec::new();
+            for name in ["first", "second"] {
+                let (release, wait) = mpsc::channel();
+                releases.push(release);
+                let counting = counting.clone();
+                let pool = &pool;
+                leaders.push(threads.spawn(move || {
+                    let path = Folder::here(name);
+                    let root = Worktree(path.clone(), Some(Backend::Local));
+                    pool.read(root, path, None, |permit| {
+                        drop(permit);
+                        counting.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Some(Arc::default())
+                    })
+                }));
+            }
+            for _ in 0..2 {
+                blocked.recv_timeout(timeout).unwrap();
+            }
+
+            let path = Folder::here("first");
+            let root = Worktree(path.clone(), Some(Backend::Local));
+            let (selected, joined) = mpsc::channel();
+            pool.release_on_request(root.clone(), path.clone(), selected);
+            let follower = threads.spawn(|| pool.read(root, path, None, |_permit| None));
+            joined.recv_timeout(timeout).unwrap();
+
+            let (started, running) = mpsc::channel();
+            let pool = &pool;
+            threads.spawn(move || {
+                let path = Folder::here("third");
+                let root = Worktree(path.clone(), Some(Backend::Local));
+                pool.read(root, path, None, |_permit| {
+                    started.send(()).unwrap();
+                    None
+                });
+            });
+            let progress = running.recv_timeout(timeout);
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            progress.expect("an unrelated Git inventory must not wait for line counts");
+            let (start, answer) = leaders.remove(0).join().unwrap();
+            let (joined_start, shared) = follower.join().unwrap();
+            assert_eq!(start, joined_start);
+            assert!(Arc::ptr_eq(&answer.unwrap(), &shared.unwrap()));
+        });
+    }
+
+    #[test]
     fn writes_during_a_scan_share_one_successor_instead_of_the_stale_read() {
         let pool = Pool::default();
         let path = Folder::here("repo");
@@ -188,7 +260,7 @@ mod tests {
         std::thread::scope(|threads| {
             let hold = gate.lock().unwrap();
             threads.spawn(|| {
-                let first = pool.read(key.clone(), path.clone(), None, || {
+                let first = pool.read(key.clone(), path.clone(), None, |_permit| {
                     started.send(()).unwrap();
                     drop(gate.lock().unwrap());
                     None
@@ -202,7 +274,7 @@ mod tests {
                 pool.release_on_request(key.clone(), path.clone(), selected);
                 let (pool, key, path, scans) = (&pool, key.clone(), path.clone(), &scans);
                 threads.spawn(move || {
-                    let next = pool.read(key, path, Some(after), || {
+                    let next = pool.read(key, path, Some(after), |_permit| {
                         scans.fetch_add(1, Ordering::SeqCst);
                         Some(Arc::default())
                     });
@@ -221,12 +293,12 @@ mod tests {
         let path = Folder::here("repo");
         let key = Worktree(path.clone(), Some(Backend::Local));
         assert!(
-            pool.read(key.clone(), path.clone(), None, || None)
+            pool.read(key.clone(), path.clone(), None, |_permit| None)
                 .1
                 .is_none()
         );
         assert_eq!(
-            pool.read(key, path, None, || Some(Arc::default())).1,
+            pool.read(key, path, None, |_permit| Some(Arc::default())).1,
             Some(Arc::default())
         );
     }

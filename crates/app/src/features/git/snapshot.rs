@@ -12,7 +12,7 @@ use pi_rpc::file_cache::{FileCache, Stamp};
 
 use super::{
     Folder,
-    observation::{Pool, Worktree},
+    observation::{GitPermit, Pool, Worktree},
     passive::passive_git,
 };
 
@@ -28,7 +28,7 @@ pub(crate) fn hold_inventory(top: Folder, old: Arc<GitSnapshot>) -> std::thread:
     let key = Worktree(top.clone(), inventory_backend(&top));
     let (started, ready) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
-        INVENTORIES.read(key.clone(), top.clone(), None, || {
+        INVENTORIES.read(key.clone(), top.clone(), None, |_permit| {
             let (release, requested) = std::sync::mpsc::channel();
             INVENTORIES.release_on_request(key, top, release);
             started.send(()).unwrap();
@@ -113,13 +113,13 @@ pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observatio
     };
     let unindexed = scope != &top;
     let root = Worktree(top.clone(), backend.clone());
-    let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, || {
+    let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, |permit| {
         // Scope is a sharing key, not a launch directory. Resolving a WSL
         // path to a mounted drive can change which backend host paths select.
         if inventory_backend(cwd) != backend {
             return None;
         }
-        let result = scan(cwd, &top, unindexed)?;
+        let result = scan(cwd, &top, unindexed, permit)?;
         (inventory_backend(cwd) == backend).then(|| Arc::new(result))
     });
     Some(Observation {
@@ -163,7 +163,7 @@ fn has_index(cwd: &Folder) -> Option<bool> {
         .ok()
 }
 
-fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
+fn scan(cwd: &Folder, top: &Folder, unindexed: bool, permit: GitPermit<'_>) -> Option<GitSnapshot> {
     // Query HEAD itself, not an ambiguous revision (e.g. a tag named HEAD).
     // Exit 1 means detached for symbolic-ref, missing for show-ref --verify.
     let (code, reference) = passive_git(cwd, &["symbolic-ref", "-q", "HEAD"])?;
@@ -209,6 +209,7 @@ fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
     }
     diff.push("--");
     let numstat = git(cwd, &diff)?;
+    drop(permit);
     let mut files = parse_status(&status);
     let stats = parse_numstat(&numstat);
     for file in &mut files {
