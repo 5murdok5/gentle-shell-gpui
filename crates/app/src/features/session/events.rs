@@ -794,24 +794,36 @@ impl SessionView {
         .detach();
     }
 
-    /// Files has already paid for this read. Other folders can only share it
-    /// after Git confirmed the same backend, worktree and inventory scope.
+    /// A prior match nominates a folder for verification, never for publication.
+    /// Recheck after the lookup: the tab or its latest inventory may have moved.
+    pub(crate) fn sidebar_git_candidate(
+        &self,
+        read: &git::Observation,
+        cx: &App,
+    ) -> Option<git::Folder> {
+        let old = self.git.observed.as_ref()?;
+        if old.cwd == read.cwd
+            || !old.same_inventory(read)
+            || self
+                .git
+                .latest_scan
+                .is_some_and(|last| last >= read.started)
+            || old.snapshot == read.snapshot
+        {
+            return None;
+        }
+        let cwd = self.git_folder(cx)?;
+        (old.cwd == cwd && read.matches_backend(&cwd)).then_some(cwd)
+    }
+
+    /// Accept only a read made for this folder or freshly verified for it.
     pub(crate) fn observe_sidebar_git(&mut self, read: &git::Observation, cx: &mut Context<Self>) {
         let Some(cwd) = self.git_folder(cx) else {
             return;
         };
-        if cwd != read.cwd
-            && !self
-                .git
-                .observed
-                .as_ref()
-                .is_some_and(|old| old.cwd == cwd && old.same_inventory(read))
-        {
-            return;
+        if cwd == read.cwd {
+            self.apply_observation(read.clone(), cx);
         }
-        let mut shared = read.clone();
-        shared.cwd = cwd;
-        self.apply_observation(shared, cx);
     }
 
     fn apply_observation(&mut self, read: git::Observation, cx: &mut Context<Self>) {
@@ -843,23 +855,24 @@ impl SessionView {
     /// [`Self::refresh_git`] at most once per [`GIT_REFRESH_INTERVAL`]: a
     /// call inside it defers one refresh to its end.
     fn refresh_git_soon(&mut self, cx: &mut Context<Self>) {
-        if self.git.scheduled {
+        // Even an ordinary refresh before the timer fires must see this edit.
+        self.git.required_after = Some(Instant::now());
+        if self.git.scheduled.is_some() {
+            self.git.scheduled = Some(self.git.seq);
             return;
         }
         let wait = git_refresh_wait(self.git.at.map(|at| at.elapsed()));
         if wait.is_zero() {
-            self.refresh_git_after(Some(Instant::now()), cx);
+            self.refresh_git(cx);
             return;
         }
-        self.git.scheduled = true;
-        let seq = self.git.seq;
+        self.git.scheduled = Some(self.git.seq);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
-                this.git.scheduled = false;
-                // A refresh since (the turn ended) already covered it.
-                if this.git.seq == seq {
-                    this.refresh_git_after(Some(Instant::now()), cx);
+                // Skip only if a refresh was requested after the latest edit.
+                if this.git.scheduled.take() == Some(this.git.seq) {
+                    this.refresh_git(cx);
                 }
             });
         })

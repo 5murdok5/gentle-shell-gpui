@@ -5235,6 +5235,43 @@ fn has_conversation_counts_turns_and_pending_resumes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn deferred_writes_survive_an_intervening_ordinary_refresh(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("deferred-writes") else {
+        return;
+    };
+    let (view, cx) = tab_in(cx, repo.to_path_buf());
+    cx.run_until_parked();
+    let old = git::snapshot(&repo).unwrap();
+    let pending = git::hold_inventory(git::toplevel(&repo).unwrap(), old);
+    let write = |cx: &mut VisualTestContext, path: &str| {
+        std::fs::write(repo.join(path), "new").unwrap();
+        view.update_in(cx, |view, window, cx| {
+            let events = [
+                json!({"type":"tool_execution_start", "toolCallId":path, "toolName":"write", "args":{"path":path}}),
+                json!({"type":"tool_execution_end", "toolCallId":path, "toolName":"write", "result":{}}),
+            ];
+            view.handle_batch(events.into_iter().map(pi_rpc::Incoming::Event), window, cx);
+        });
+    };
+    view.update(cx, |view, _| view.git.at = Some(std::time::Instant::now()));
+    write(cx, "first.txt");
+    view.update(cx, |view, cx| view.refresh_git(cx));
+    cx.run_until_parked();
+    pending.join().unwrap();
+    let first = view.read_with(cx, |view, _| view.review_count());
+
+    // The first timer is still waiting, but this edit wasn't in the intervening scan.
+    write(cx, "second.txt");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    std::fs::remove_dir_all(repo.path()).unwrap();
+    assert_eq!(first, Some(3));
+    view.read_with(cx, |view, _| assert_eq!(view.review_count(), Some(4)));
+}
+
+#[gpui::test]
 fn files_updates_review_counts_without_publishing_stale_or_failed_reads(cx: &mut TestAppContext) {
     use crate::features::git;
     let Some(repo) = git::tests::stat_dirty_repo("shared-review") else {

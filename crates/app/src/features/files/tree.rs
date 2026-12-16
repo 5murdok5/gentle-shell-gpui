@@ -426,18 +426,20 @@ impl FileTreeView {
         .detach();
         this._poll = cx.spawn_in(window, async move |this, cx| {
             loop {
-                // The status decorates the Files tab: only while it is shown
-                // and the window is in front. Another machine's folder has
-                // no status here: its listings are read again instead.
+                // Review also needs the scoped inventory while Changes shows
+                // its separate, repository-wide staged and unstaged lists.
                 let Ok(due) = this.update_in(cx, |this, window, cx| {
-                    let shown = this.visible && this.tab == Tab::Files && window.is_window_active();
+                    let shown = this.visible && window.is_window_active();
                     if this.there.is_some() {
-                        if shown {
+                        if shown && this.tab == Tab::Files {
                             this.reload_listings(cx);
                         }
                         return None;
                     }
-                    (shown && this.remote.is_none()).then(|| this.git_job())
+                    (shown
+                        && matches!(this.tab, Tab::Files | Tab::Changes)
+                        && this.remote.is_none())
+                    .then(|| this.git_job())
                 }) else {
                     break;
                 };

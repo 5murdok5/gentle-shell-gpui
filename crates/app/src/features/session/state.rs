@@ -493,14 +493,14 @@ pub(super) struct GitStatus {
     pub(super) latest_scan: Option<Instant>,
     /// When the working tree was last refreshed.
     pub(super) at: Option<Instant>,
-    /// Bumped per refresh; a deferred refresh runs only if none ran since.
+    /// Bumped per refresh request.
     pub(super) seq: u64,
     /// Even a later ordinary refresh must see the last requested edit.
     pub(super) required_after: Option<Instant>,
     /// Only a published result supersedes earlier reads, not a pending request.
     pub(super) applied_seq: u64,
-    /// A deferred refresh is waiting.
-    pub(super) scheduled: bool,
+    /// While a timer is pending, the refresh sequence at the latest edit.
+    pub(super) scheduled: Option<u64>,
 }
 
 /// Gentle Desktop's RPC channel (`gentle-shell.desktop-rpc/v1`) in one tab.

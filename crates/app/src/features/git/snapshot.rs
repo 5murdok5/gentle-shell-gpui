@@ -84,6 +84,23 @@ impl Observation {
     pub fn matches_backend(&self, cwd: &Folder) -> bool {
         self.backend == inventory_backend(cwd)
     }
+
+    /// Revalidate another folder off the UI thread without another status scan.
+    pub(crate) fn still_covers(&self, cwd: &Folder) -> bool {
+        self.matches_backend(cwd)
+            && super::toplevel_with(cwd, git).as_ref() == Some(&self.top)
+            && inventory_scope(cwd, &self.top)
+                .is_some_and(|scope| self.scope.as_ref() == Some(scope))
+    }
+}
+
+fn inventory_scope<'a>(cwd: &'a Folder, top: &'a Folder) -> Option<&'a Folder> {
+    // Only a local Git index can be checked for absence. A remote exec
+    // failure is not evidence that the other machine has no index.
+    if !cwd.is_remote() && top != cwd && !has_index(cwd)? {
+        return Some(cwd);
+    }
+    Some(top)
 }
 
 /// A resolved root and a failed inventory are different from no repository.
@@ -91,19 +108,10 @@ pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observatio
     let requested = Instant::now();
     let backend = inventory_backend(cwd);
     let top = super::toplevel_with(cwd, git)?;
-    // A freshly initialized parent of a folder of projects can encompass
-    // the whole workspace. Keep indexed and committed monorepos whole.
-    // Remote repositories retain their whole-tree scope: the index is not
-    // on this computer and the exec transport only needs Git commands.
-    let unindexed = if !cwd.is_remote() && top != *cwd {
-        let Some(indexed) = has_index(cwd) else {
-            return Some(Observation::unresolved_scope(cwd, top, requested));
-        };
-        !indexed
-    } else {
-        false
+    let Some(scope) = inventory_scope(cwd, &top) else {
+        return Some(Observation::unresolved_scope(cwd, top, requested));
     };
-    let scope = if unindexed { cwd } else { &top };
+    let unindexed = scope != &top;
     let root = Worktree(top.clone(), backend.clone());
     let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, || {
         // Scope is a sharing key, not a launch directory. Resolving a WSL

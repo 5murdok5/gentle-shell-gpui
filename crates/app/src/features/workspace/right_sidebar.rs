@@ -954,6 +954,37 @@ mod history_refresh_tests {
     }
 
     #[gpui_kit::test]
+    fn changes_poll_updates_the_matching_review_count(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace(cx, &root, &root, GitSection::Changes);
+        let (changes, session) = cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(root.clone(), window, cx);
+                let session = ws.sessions().pop().unwrap();
+                session.update(cx, |s, cx| s.refresh_git(cx));
+                let tree = ws.sidebar.as_ref().unwrap();
+                (tree.read(cx).git_views().0, session)
+            })
+        });
+        cx.run_until_parked();
+        session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+        std::fs::write(root.join("external.txt"), "outside editor").unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        changes.read_with(&cx, |changes, _| assert_eq!(changes.change_count(), 1));
+        session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
     fn files_updates_review_counts_in_every_matching_tab(cx: &mut TestAppContext) {
         let scratch = crate::TestDir::new();
         let root = scratch.0.join("app");
@@ -963,7 +994,18 @@ mod history_refresh_tests {
         for n in 0..4 {
             std::fs::write(root.join(format!("{n}.txt")), "new").unwrap();
         }
-        check_review_counts(cx, &root, 4);
+        check_review_counts(cx, &root, 4, Subfolder::Shared);
+    }
+
+    #[gpui_kit::test]
+    fn files_does_not_publish_parent_changes_to_a_new_nested_repo(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        std::fs::write(root.join("dirty.txt"), "new").unwrap();
+        check_review_counts(cx, &root, 1, Subfolder::BecomesRepository);
     }
 
     #[gpui_kit::test]
@@ -974,10 +1016,26 @@ mod history_refresh_tests {
         git::run(&Folder::here(&scratch.0), &["init", "-q"]).unwrap();
         std::fs::write(scratch.0.join("outside.txt"), "outside").unwrap();
         std::fs::write(root.join("inside.txt"), "inside").unwrap();
-        check_review_counts(cx, &root, 1);
+        check_review_counts(cx, &root, 1, Subfolder::Scoped);
     }
 
-    fn check_review_counts(cx: &mut TestAppContext, root: &Path, initial: usize) {
+    enum Subfolder {
+        Shared,
+        Scoped,
+        BecomesRepository,
+    }
+
+    fn check_review_counts(
+        cx: &mut TestAppContext,
+        root: &Path,
+        initial: usize,
+        subfolder: Subfolder,
+    ) {
+        let sub = root.join("package");
+        std::fs::create_dir(&sub).unwrap();
+        if !matches!(subfolder, Subfolder::Scoped) {
+            commit(root, "package/lib.txt", "package");
+        }
         let other = root.with_file_name("other");
         assert!(repository(&other, "independent"));
         let (workspace, mut cx) =
@@ -989,11 +1047,11 @@ mod history_refresh_tests {
             crate::features::files::init(cx);
             crate::app::integration::attach_sidebar(&workspace, window, cx);
             workspace.update(cx, |ws, cx| {
-                for dir in [other.as_path(), root, root] {
+                for dir in [other.as_path(), &sub, &sub, root, root] {
                     ws.open_agent_tab(dir.into(), window, cx);
                 }
                 let sessions = ws.sessions();
-                assert_eq!(sessions.len(), 3);
+                assert_eq!(sessions.len(), 5);
                 for tab in &sessions {
                     tab.update(cx, |s, cx| s.refresh_git(cx));
                 }
@@ -1004,12 +1062,26 @@ mod history_refresh_tests {
             cx.run_until_parked();
             for tab in &sessions {
                 tab.read_with(cx, |s, _| {
-                    let expected = if s.cwd() == &other { 0 } else { count };
+                    let expected = if s.cwd() == &other {
+                        0
+                    } else if s.cwd() == &sub {
+                        match subfolder {
+                            Subfolder::Shared => count,
+                            Subfolder::Scoped => 0,
+                            Subfolder::BecomesRepository => initial,
+                        }
+                    } else {
+                        count
+                    };
                     assert_eq!(s.review_count(), Some(expected), "{}", s.cwd().display());
                 });
             }
         };
         check(&mut cx, initial);
+        if matches!(subfolder, Subfolder::BecomesRepository) {
+            // The tab's last successful inventory still belongs to the parent.
+            git::run(&Folder::here(&sub), &["init", "-q"]).unwrap();
+        }
         let added = root.join("external.txt");
         std::fs::write(&added, "outside editor").unwrap();
         tree.update(&mut cx, |tree, cx| tree.refresh(cx));
