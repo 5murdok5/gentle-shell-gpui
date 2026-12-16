@@ -132,7 +132,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     }
     native::input_ready().map_err(|e| error("permission", e))?;
     // The window as it is once in front: bringing it there can move it.
-    let w = &native::focus(w).map_err(|e| error("failed", e))?;
+    let w = &native::focus(w, op.point(w.width, w.height)).map_err(|e| error("failed", e))?;
     let done = match op {
         Op::Click {
             x,
