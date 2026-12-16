@@ -8450,3 +8450,78 @@ fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContex
     }
     assert!(drawn(cx, "balance-hint-3"));
 }
+
+/// A screen over the tab (Profiles, Settings…) closed with Esc and handed
+/// the keyboard back to a question the agent is waiting on: the same Esc
+/// held down (its key repeats), or a quick second press, leaves the
+/// question waiting. Only a later, separate Esc cancels it (#1179).
+#[gpui::test]
+fn escape_that_closed_a_screen_never_cancels_the_agents_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let waiting =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.extension.dialogs.len());
+    assert_eq!(waiting(cx), 1);
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.keyboard_target(cx), cx);
+        view.escape_closed_over();
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(waiting(cx), 1, "the held Esc's repeats leave the question");
+    release_escape(cx);
+    press_escape(cx);
+    assert_eq!(waiting(cx), 1, "a quick second press leaves it too");
+    assert_eq!(view.read_with(cx, |view, _| view.live.stopping), None);
+
+    view.update(cx, |view, _| view.live.escape_closed = None);
+    press_escape(cx);
+    assert_eq!(waiting(cx), 0, "a later Esc of its own cancels it");
+}
+
+/// With nothing closed before it, one Esc still cancels the question.
+#[gpui::test]
+fn escape_cancels_the_agents_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.keyboard_target(cx), cx)
+    });
+    press_escape(cx);
+    assert!(view.read_with(cx, |view, _| view.extension.dialogs.is_empty()));
+}
+
+/// The model picker's keys belong to it only while this tab has the
+/// keyboard: Esc or Enter typed in a screen over the tab (or in another
+/// tab) neither closes it nor picks a model (#1179).
+#[gpui::test]
+fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.set_model_picker(true, window, cx)
+    });
+    cx.run_until_parked();
+    let elsewhere = cx.update(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        handle
+    });
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        view.read_with(cx, |view, _| view.live.model_picker),
+        "still open"
+    );
+    cx.update(|window, _| assert!(elsewhere.is_focused(window), "focus stays where it was"));
+
+    view.update_in(cx, |view, window, cx| {
+        view.model_search
+            .update(cx, |state, cx| state.focus(window, cx))
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(
+        view.read_with(cx, |view, _| !view.live.model_picker),
+        "its own Esc closes it"
+    );
+}
