@@ -13,6 +13,7 @@ Your phone talks to one machine, the **host**, which reaches every other machine
    gentle-shell-server install --tailnet --web   # starts with the machine, reachable on the tailnet, phone access on
    ```
    On Linux, keep it running while you're logged out: `sudo loginctl enable-linger $USER`.
+   On Windows, skip this step: Gentle Shell Desktop runs the server on that PC (see step 4).
 3. **Every other machine reachable**: in Gentle Shell Desktop, Configuration → Remote access → **Reachable from the tailnet**, or `gentle-shell-server install --tailnet` on a machine without the app.
 4. **Make it the host**:
    - **macOS or Linux host**: Configuration → Remote access → Machines → **Add a machine** (`tailscale://<host>`), then **Make host** on its row, and switch **Phone access** on.
@@ -65,7 +66,8 @@ https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/main/docs/remote
 5. On the host run `tailscale serve --bg http://127.0.0.1:47472/<prefix>`, the
    prefix read from the server's state folder (`web-prefix`; on Linux
    ~/.local/state/gentle-shell-server, on macOS ~/Library/Application
-   Support/gentle-shell-server). Never print the prefix. If it says
+   Support/gentle-shell-server, on Windows
+   %LOCALAPPDATA%\gentle-shell-server). Never print the prefix. If it says
    "Access denied", ask me to run `sudo tailscale set --operator=$USER`.
 6. Check from this computer that https://<host>.<tailnet>.ts.net/ answers 200,
    then tell me to open it on my phone, add it to the home screen and turn on
