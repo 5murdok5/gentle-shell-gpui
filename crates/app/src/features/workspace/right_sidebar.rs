@@ -1036,6 +1036,10 @@ mod history_refresh_tests {
         if !matches!(subfolder, Subfolder::Scoped) {
             commit(root, "package/lib.txt", "package");
         }
+        let second = root.join("second");
+        if matches!(subfolder, Subfolder::Shared) {
+            std::fs::create_dir(&second).unwrap();
+        }
         let other = root.with_file_name("other");
         assert!(repository(&other, "independent"));
         let (workspace, mut cx) =
@@ -1050,8 +1054,12 @@ mod history_refresh_tests {
                 for dir in [other.as_path(), &sub, &sub, root, root] {
                     ws.open_agent_tab(dir.into(), window, cx);
                 }
+                let shared = matches!(subfolder, Subfolder::Shared);
+                if shared {
+                    ws.open_agent_tab(second.clone(), window, cx);
+                }
                 let sessions = ws.sessions();
-                assert_eq!(sessions.len(), 5);
+                assert_eq!(sessions.len(), 5 + usize::from(shared));
                 for tab in &sessions {
                     tab.update(cx, |s, cx| s.refresh_git(cx));
                 }
@@ -1084,6 +1092,24 @@ mod history_refresh_tests {
         }
         let added = root.join("external.txt");
         std::fs::write(&added, "outside editor").unwrap();
+        if matches!(subfolder, Subfolder::Shared) {
+            // Only package needs the first update. Both folders need the
+            // second, emitted before the first verification can run.
+            let first = git::observe(&Folder::here(&second), None).unwrap();
+            for tab in &sessions {
+                tab.update(&mut cx, |s, cx| s.observe_sidebar_git(&first, cx));
+            }
+            let first = git::observe(&Folder::here(root), None).unwrap();
+            let extra = root.join("another.txt");
+            std::fs::write(&extra, "second poll").unwrap();
+            let latest = git::observe(&Folder::here(root), None).unwrap();
+            tree.update(&mut cx, |_, cx| {
+                cx.emit(first);
+                cx.emit(latest);
+            });
+            check(&mut cx, initial + 2);
+            std::fs::remove_file(extra).unwrap();
+        }
         tree.update(&mut cx, |tree, cx| tree.refresh(cx));
         check(&mut cx, initial + 1);
         std::fs::remove_file(added).unwrap();

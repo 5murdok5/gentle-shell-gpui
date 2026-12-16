@@ -489,6 +489,14 @@ struct SidebarDrag {
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
 }
 
+struct SidebarGitCheck {
+    source: crate::features::git::Folder,
+    next: Option<(
+        crate::features::git::Observation,
+        Vec<crate::features::git::Folder>,
+    )>,
+}
+
 impl SidebarDrag {
     fn new(side: Side, owner: gpui::EntityId, revision: u64) -> Self {
         Self {
@@ -1082,11 +1090,8 @@ impl Workspace {
             tree.select_sidebar_tool(git, window, cx);
             tree.set_visible(visible, cx);
         });
-        // A slower check must still finish while Files keeps polling. Keep
-        // the latest observation per source until that source's check ends.
-        let checks = Rc::new(std::cell::RefCell::new(Vec::<
-            crate::features::git::Observation,
-        >::new()));
+        // One running verification and at most one successor per source.
+        let checks = Rc::new(std::cell::RefCell::new(Vec::<SidebarGitCheck>::new()));
         cx.subscribe(
             &view,
             move |this, tree, read: &crate::features::git::Observation, cx| {
@@ -1105,10 +1110,13 @@ impl Workspace {
                     });
                 }
                 let mut pending = checks.borrow_mut();
-                if let Some(latest) = pending.iter_mut().find(|old| old.cwd == read.cwd) {
-                    *latest = read.clone();
+                if let Some(active) = pending.iter_mut().find(|check| check.source == read.cwd) {
+                    active.next = Some((read.clone(), folders));
                 } else if !folders.is_empty() {
-                    pending.push(read.clone());
+                    pending.push(SidebarGitCheck {
+                        source: read.cwd.clone(),
+                        next: None,
+                    });
                     drop(pending);
                     this.verify_sidebar_git(
                         tree.entity_id(),
@@ -1142,37 +1150,58 @@ impl Workspace {
         tree: EntityId,
         read: crate::features::git::Observation,
         mut folders: Vec<crate::features::git::Folder>,
-        checks: Rc<std::cell::RefCell<Vec<crate::features::git::Observation>>>,
+        checks: Rc<std::cell::RefCell<Vec<SidebarGitCheck>>>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            let (checked, folders) = cx
+            let (read, folders) = cx
                 .background_executor()
                 .spawn(async move {
                     folders.retain(|cwd| read.still_covers(cwd));
                     (read, folders)
                 })
                 .await;
-            let read = {
+            let next = {
                 let mut pending = checks.borrow_mut();
-                let Some(index) = pending.iter().position(|old| old.cwd == checked.cwd) else {
+                let Some(index) = pending.iter().position(|check| check.source == read.cwd) else {
                     return;
                 };
-                pending.swap_remove(index)
+                let next = pending[index].next.take();
+                if next
+                    .as_ref()
+                    .is_none_or(|(_, candidates)| candidates.is_empty())
+                {
+                    pending.swap_remove(index);
+                }
+                next
             };
             let _ = this.update(cx, |this, cx| {
-                if folders.is_empty()
-                    || !checked.same_inventory(&read)
-                    || this.sidebar.as_ref().is_none_or(|s| s.entity_id() != tree)
-                    || !read.matches_backend(&read.cwd)
-                {
+                if this.sidebar.as_ref().is_none_or(|s| s.entity_id() != tree) {
+                    return;
+                }
+                // Never reuse a folder check for a newer observation. The
+                // folder can become a nested repo between the two polls.
+                if let Some((newer, candidates)) = &next {
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    this.verify_sidebar_git(tree, newer.clone(), candidates.clone(), checks, cx);
+                    if !read.same_inventory(newer) {
+                        return;
+                    }
+                }
+                if folders.is_empty() || !read.matches_backend(&read.cwd) {
                     return;
                 }
                 for session in this.sessions() {
                     let Some(cwd) = session.read(cx).sidebar_git_candidate(&read, cx) else {
                         continue;
                     };
-                    if folders.contains(&cwd) {
+                    if folders.contains(&cwd)
+                        && next
+                            .as_ref()
+                            .is_none_or(|(_, candidates)| candidates.contains(&cwd))
+                    {
                         let mut verified = read.clone();
                         verified.cwd = cwd;
                         session.update(cx, |tab, cx| tab.observe_sidebar_git(&verified, cx));
