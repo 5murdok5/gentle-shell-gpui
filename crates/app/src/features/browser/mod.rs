@@ -430,6 +430,16 @@ pub fn canvas_notice(text: &str) -> Option<CanvasNotice> {
     None
 }
 
+/// The page an address field opens for what was typed (see
+/// [`gentle_core::web_browsers::typed_address`]), once it parses with a host.
+fn address_url(text: &str) -> Option<String> {
+    gentle_core::web_browsers::typed_address(text).filter(|url| {
+        url.parse::<wry::http::Uri>()
+            .ok()
+            .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+    })
+}
+
 fn is_loopback(url: &str) -> bool {
     ["http://127.0.0.1:", "http://localhost:"]
         .iter()
@@ -580,6 +590,8 @@ struct AddressField {
 pub struct BrowserPanel {
     url: String,
     address_field: Option<AddressField>,
+    /// The header's address, while the user types another one over it.
+    editing: Option<AddressField>,
     /// What the header calls this page. `None` derives it from the URL (the
     /// host), so any web app can use the card, not only Gentle Design.
     label: Option<String>,
@@ -696,6 +708,7 @@ impl BrowserPanel {
             repository: None,
             choosing: None,
             address_field: None,
+            editing: None,
             geometry: Rc::default(),
             screen_covered: false,
             mode: if card_layout(cx).docked {
@@ -731,14 +744,8 @@ impl BrowserPanel {
             if this.driven || !matches!(event, InputEvent::PressEnter { .. }) {
                 return;
             }
-            let url = input.read(cx).value();
-            if gentle_core::web_browsers::is_web_url(&url)
-                && url
-                    .parse::<wry::http::Uri>()
-                    .ok()
-                    .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
-            {
-                cx.emit(BrowserEvent::OpenAddress(url.to_string()));
+            if let Some(url) = address_url(&input.read(cx).value()) {
+                cx.emit(BrowserEvent::OpenAddress(url));
             } else if let Some(field) = &mut this.address_field {
                 field.invalid = true;
                 cx.notify();
@@ -930,6 +937,65 @@ impl BrowserPanel {
         self.surface
             .update(cx, |surface, cx| surface.set_profile(profile, cx));
         cx.notify();
+    }
+
+    /// Turn the header's address into a field holding the whole URL,
+    /// selected, to copy it or type another page over it.
+    fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.driven || self.address_field.is_some() || self.editing.is_some() {
+            return;
+        }
+        let url = self.url.clone();
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder(language::text(cx, "browser.address_placeholder"));
+            state.set_value(url, window, cx);
+            state
+        });
+        // After the click that asked for it, which focuses the card; the
+        // page's native view holds the keyboard until it is taken back.
+        let field = input.clone();
+        window.defer(cx, move |window, cx| {
+            reclaim_keyboard(window);
+            field.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        });
+        let enter = cx.subscribe(&input, |this, input, event, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                match address_url(&input.read(cx).value()) {
+                    Some(url) => {
+                        this.editing = None;
+                        if url == this.url {
+                            this.reload(cx);
+                        } else {
+                            this.navigate(url, None, cx);
+                        }
+                    }
+                    None => {
+                        if let Some(field) = &mut this.editing {
+                            field.invalid = true;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => this.stop_editing_address(cx),
+            _ => {}
+        });
+        self.editing = Some(AddressField {
+            input,
+            invalid: false,
+            _enter: enter,
+        });
+        cx.notify();
+    }
+
+    fn stop_editing_address(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Follow the page's own navigation (an agent's link), for the header.
@@ -1174,6 +1240,8 @@ impl BrowserPanel {
             .trim_start_matches("https://")
             .to_string();
         let url = self.url.clone();
+        let copied_url = self.url.clone();
+        let editable = !self.driven && self.address_field.is_none();
         let maximized = self.card.maximized();
         let zoomed = maximized || self.pane_zoomed;
         let id = cx.entity_id().as_u64();
@@ -1242,24 +1310,62 @@ impl BrowserPanel {
                     .gap_1()
                     .overflow_hidden()
                     .child(
+                        // At most half, so a long title leaves the address
+                        // room to be read and clicked.
                         div()
                             .min_w_0()
+                            .max_w(relative(0.5))
                             .text_size(rems(12.5 / 16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui::fg())
                             .truncate()
                             .child(title),
                     )
-                    .child(
-                        div()
+                    .child(match &self.editing {
+                        Some(field) => div()
+                            .debug_selector(|| "browser-address-edit".into())
+                            .min_w_0()
+                            .flex_1()
+                            // Before the field's own Escape (which only clears it).
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "escape" {
+                                    cx.stop_propagation();
+                                    this.stop_editing_address(cx);
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                ui::field()
+                                    .h(rems(24. / 16.))
+                                    .px_2()
+                                    .when(field.invalid, |f| f.border_color(ui::danger()))
+                                    .child(Input::new(&field.input).appearance(false).xsmall()),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .id("browser-address")
+                            .debug_selector(|| "browser-address".into())
                             .min_w_0()
                             .flex_1()
                             .truncate()
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(10.5))
                             .text_color(ui::faint())
-                            .child(address),
-                    ),
+                            .when(editable, |address| {
+                                address
+                                    .cursor(CursorStyle::IBeam)
+                                    .hover(|s| s.text_color(ui::muted()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.edit_address(window, cx);
+                                        }),
+                                    )
+                            })
+                            .child(address)
+                            .into_any_element(),
+                    }),
             )
             .child(
                 // Buttons keep their mouse-down from starting a drag.
@@ -1310,6 +1416,32 @@ impl BrowserPanel {
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                             .map(|button| {
                                 self.tipped(button, language::text(cx, "browser.reload"))
+                            }),
+                    )
+                    .child(
+                        ActionButton::new("browser-copy-url")
+                            .disabled(self.address_field.is_some())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Copy))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied_url.clone()))
+                            })
+                            .map(|button| {
+                                self.tipped(button, language::text(cx, "browser.copy_url"))
+                            }),
+                    )
+                    .child(
+                        ActionButton::new("browser-clear-data")
+                            .disabled(self.address_field.is_some())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose(Some(Choosing::Clearing), cx)
+                            }))
+                            .map(|button| {
+                                self.tipped(button, language::text(cx, "browser.profiles.clear"))
                             }),
                     )
                     .child(

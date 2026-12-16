@@ -1807,6 +1807,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn address_field_adds_the_scheme_the_user_left_out(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        open_blank(&mut cx);
+        cx.simulate_input("localhost:5173/app");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("address-error").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(
+                w.stages[0].panel.read(cx).url(),
+                "http://localhost:5173/app"
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn header_address_edits_into_another_page(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), None, true, window, cx)
+        });
+        click(&mut cx, "browser-address");
+        assert!(cx.debug_bounds("browser-address-edit").is_some());
+        // Escape gives the address back unchanged.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS)
+        });
+        // The whole URL comes selected: typing replaces it.
+        click(&mut cx, "browser-address");
+        cx.simulate_input("example.com/docs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages[0].panel.read(cx).url(), "https://example.com/docs")
+        });
+    }
+
+    #[gpui::test]
     fn matching_address_shows_existing_page_and_closes_only_its_blank(cx: &mut TestAppContext) {
         let (ws, mut cx) = workspace_window(cx);
         ws.update_in(&mut cx, |w, window, cx| {
