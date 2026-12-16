@@ -232,6 +232,8 @@ pub struct FileTreeView {
     git: Option<Option<GitState>>,
     /// The latest requested inventory, shared by polling and explicit refreshes.
     git_request: u64,
+    /// A pending poll must not prevent completed polls from making progress.
+    git_applied: u64,
     /// Status letter per absolute path, and every folder containing a change.
     changed: HashMap<PathBuf, char>,
     dirty_dirs: HashSet<PathBuf>,
@@ -383,6 +385,7 @@ impl FileTreeView {
             editing: None,
             git: None,
             git_request: 0,
+            git_applied: 0,
             changed: HashMap::new(),
             dirty_dirs: HashSet::new(),
             visible: true,
@@ -653,6 +656,8 @@ impl FileTreeView {
                 let followed = other.then(|| toplevel.clone());
                 if this.followed != followed {
                     this.followed = followed;
+                    // Outstanding polls still describe the previous worktree.
+                    this.git_applied = this.git_request;
                     this.refresh_git(cx);
                 }
                 this.changes.update(cx, |changes, cx| {
@@ -1011,9 +1016,10 @@ impl FileTreeView {
     }
 
     fn apply_git(&mut self, request: u64, state: Option<GitState>, cx: &mut Context<Self>) {
-        if request != self.git_request {
+        if request <= self.git_applied {
             return;
         }
+        self.git_applied = request;
         // This computer's status, read before Files moved to another
         // machine's folder, marks none of its entries.
         if self.git.as_ref() == Some(&state) || self.there.is_some() {
@@ -3258,7 +3264,11 @@ mod remote_tests {
         let earlier = tree.read_with(cx, |tree, _| tree.git_request);
         let pending = git::hold_inventory(top, old);
         std::fs::write(&edited, "external edit\n").unwrap();
-        tree.update(cx, |tree, cx| tree.refresh(cx));
+        let _next = tree.update(cx, |tree, cx| {
+            tree.refresh(cx);
+            // Another refresh is queued but has not yet produced a result.
+            tree.git_job()
+        });
         cx.run_until_parked();
         pending.join().unwrap();
         // A slower, older poll finishing last must not erase the new badge.
