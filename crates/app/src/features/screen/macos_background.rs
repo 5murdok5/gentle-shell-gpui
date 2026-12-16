@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn AXUIElementCopyActionNames(el: CFTypeRef, out: *mut CFArrayRef) -> i32;
     fn AXUIElementPerformAction(el: CFTypeRef, action: CFStringRef) -> i32;
     fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> i32;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCopyParameterizedAttributeValue(
         el: CFTypeRef,
         attr: CFStringRef,
@@ -94,8 +95,13 @@ impl Element {
         // SAFETY: a Create call; the CFType owns the reference.
         let app =
             unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid as i32)) };
-        // SAFETY: a live element. A hung app must not hang the tool.
-        unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 1.0) };
+        // SAFETY: a Create call and a live element. A hung app must not hang
+        // the tool: on the system-wide element the timeout covers every
+        // element this process asks, not only the application's.
+        unsafe {
+            let all = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide());
+            AXUIElementSetMessagingTimeout(all.as_CFTypeRef(), 1.0);
+        }
         Self(app)
     }
 
@@ -258,6 +264,32 @@ impl Element {
     }
 }
 
+/// What an Accessibility attempt did.
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    /// Nothing under the point: worth asking a web app for its tree.
+    Nothing,
+    /// Found, but this path can't do it; nothing was sent.
+    Foreground,
+    /// An action or value was sent. An error doesn't prove it didn't run (a
+    /// press that opens a menu or a slow handler times out after acting), so
+    /// it is never sent again, here or in the foreground.
+    Sent,
+}
+
+/// The outcome of sending an action or value that answered `code`: only
+/// errors that say it never reached the element leave it unsent.
+fn sent(code: i32) -> Outcome {
+    // kAXErrorIllegalArgument, InvalidUIElement, AttributeUnsupported,
+    // ActionUnsupported, NotImplemented, APIDisabled.
+    const REFUSED: [i32; 6] = [-25201, -25202, -25205, -25206, -25208, -25211];
+    if REFUSED.contains(&code) {
+        Outcome::Foreground
+    } else {
+        Outcome::Sent
+    }
+}
+
 /// Runs input `op` in window `w` without the foreground: `Ok(false)` when
 /// this path can't (the caller takes the foreground one; nothing was sent).
 pub fn input(w: &Window, op: &Op) -> Result<bool, String> {
@@ -288,18 +320,23 @@ pub fn input(w: &Window, op: &Op) -> Result<bool, String> {
     }
 }
 
-/// `attempt`, and when it finds nothing, once more after asking the app to
-/// build its Accessibility tree: Chromium and Electron build it only for
-/// assistive apps (`AXManualAccessibility`, which other apps refuse). VS
-/// Code then switches to its screen-reader mode.
-fn with_web_tree<T>(app: &Element, attempt: impl Fn() -> Option<T>) -> Option<T> {
-    attempt().or_else(|| {
+/// `attempt`, and when it finds nothing under the point, once more after
+/// asking the app to build its Accessibility tree: Chromium and Electron
+/// build it only for assistive apps (`AXManualAccessibility`, which other
+/// apps refuse). VS Code then switches to its screen-reader mode. Whether
+/// something was sent.
+fn with_web_tree(app: &Element, attempt: impl Fn() -> Outcome) -> bool {
+    let mut outcome = attempt();
+    if outcome == Outcome::Nothing {
         let asked = app.set(
             "AXManualAccessibility",
             &CFBoolean::true_value().as_CFType(),
         );
-        if asked == 0 { attempt() } else { None }
-    })
+        if asked == 0 {
+            outcome = attempt();
+        }
+    }
+    outcome == Outcome::Sent
 }
 
 /// The element of window `w` at `at`: the app's own hit-test when it lands
@@ -352,7 +389,10 @@ fn click(w: &Window, x: f64, y: f64) -> bool {
     let at = CGPoint::new(w.x + x, w.y + y);
     let app = Element::app(w.pid);
     with_web_tree(&app, || {
-        let mut chain = vec![element_at(&app, w, at)?];
+        let Some(hit) = element_at(&app, w, at) else {
+            return Outcome::Nothing;
+        };
+        let mut chain = vec![hit];
         while chain.len() < CLICK_DEPTH {
             let Some(parent) = chain.last().and_then(Element::parent) else {
                 break;
@@ -369,19 +409,19 @@ fn click(w: &Window, x: f64, y: f64) -> bool {
             })
             .collect();
         match click_route(Button::Left, 1, &seen) {
-            ClickRoute::Press(n) => (chain[n].perform("AXPress") == 0).then_some(()),
-            ClickRoute::Focus => focus_at(&chain[0], at).then_some(()),
-            ClickRoute::Foreground => None,
+            ClickRoute::Press(n) => sent(chain[n].perform("AXPress")),
+            ClickRoute::Focus => focus_at(&chain[0], at),
+            ClickRoute::Foreground => Outcome::Foreground,
         }
     })
-    .is_some()
 }
 
 /// Focus text input `el` and put the caret where a click at `at` would
 /// (`caret_at`).
-fn focus_at(el: &Element, at: CGPoint) -> bool {
-    if el.set("AXFocused", &CFBoolean::true_value().as_CFType()) != 0 {
-        return false;
+fn focus_at(el: &Element, at: CGPoint) -> Outcome {
+    let focused = sent(el.set("AXFocused", &CFBoolean::true_value().as_CFType()));
+    if focused != Outcome::Sent {
+        return focused;
     }
     // SAFETY: a CGPoint for an AXValue of the point type.
     let point =
@@ -403,7 +443,7 @@ fn focus_at(el: &Element, at: CGPoint) -> bool {
         };
         el.set("AXSelectedTextRange", &collapsed);
     }
-    true
+    Outcome::Sent
 }
 
 fn type_text(w: &Window, text: &str) -> Result<(), String> {
@@ -471,29 +511,44 @@ fn scroll(w: &Window, x: f64, y: f64, dy: f64) -> bool {
     let at = CGPoint::new(w.x + x, w.y + y);
     let app = Element::app(w.pid);
     with_web_tree(&app, || {
-        let mut el = element_at(&app, w, at);
-        let area = loop {
-            let e = el?;
+        let Some(hit) = element_at(&app, w, at) else {
+            return Outcome::Nothing;
+        };
+        // The scroll area holding it, within the click chain's depth.
+        let mut el = Some(hit);
+        let mut area = None;
+        for _ in 0..CLICK_DEPTH {
+            let Some(e) = el else { break };
             if e.role() == "AXScrollArea" {
-                break e;
+                area = Some(e);
+                break;
             }
             el = e.parent();
+        }
+        let step = || {
+            let area = area.as_ref()?;
+            let bar = area.get("AXVerticalScrollBar").map(Element)?;
+            let before = bar
+                .get("AXValue")?
+                .downcast::<core_foundation::number::CFNumber>()?
+                .to_f64()?;
+            let (.., visible) = area.frame()?;
+            // The content: the area's child that isn't a scroll bar.
+            let (.., content) = area
+                .elements("AXChildren")
+                .into_iter()
+                .find(|c| c.role() != "AXScrollBar")?
+                .frame()?;
+            // A child no taller than the area isn't the document.
+            (content > visible).then_some(())?;
+            Some((bar, (before + dy / (content - visible)).clamp(0., 1.)))
         };
-        let bar = area.get("AXVerticalScrollBar").map(Element)?;
-        let before = bar
-            .get("AXValue")?
-            .downcast::<core_foundation::number::CFNumber>()?
-            .to_f64()?;
-        let (.., visible) = area.frame()?;
-        // The content: the area's child that isn't a scroll bar.
-        let (.., content) = area
-            .elements("AXChildren")
-            .into_iter()
-            .find(|c| c.role() != "AXScrollBar")?
-            .frame()?;
-        let after = (before + dy / (content - visible).max(1.)).clamp(0., 1.);
-        let value = core_foundation::number::CFNumber::from(after);
-        (bar.set("AXValue", &value.as_CFType()) == 0).then_some(())
+        match step() {
+            Some((bar, after)) => {
+                let value = core_foundation::number::CFNumber::from(after);
+                sent(bar.set("AXValue", &value.as_CFType()))
+            }
+            None => Outcome::Foreground,
+        }
     })
-    .is_some()
 }
