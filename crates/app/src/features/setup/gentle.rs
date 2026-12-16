@@ -216,17 +216,24 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
-/// Whether `npm install -g` can write npm's global prefix without sudo.
-fn global_prefix_writable(npm: &Path) -> bool {
-    let Some(prefix) = output_of(npm, &["prefix", "-g"]).map(PathBuf::from) else {
-        return false;
-    };
+/// npm's own global prefix, when npm reports it.
+fn global_prefix(npm: &Path) -> Option<PathBuf> {
+    output_of(npm, &["prefix", "-g"]).map(PathBuf::from)
+}
+
+/// Whether the folders `prefix` installs into can be written without sudo.
+fn prefix_writable(prefix: &Path) -> bool {
     let dirs = if cfg!(windows) {
-        vec![prefix.join("node_modules"), prefix]
+        vec![prefix.join("node_modules"), prefix.to_path_buf()]
     } else {
         vec![prefix.join("lib").join("node_modules"), prefix.join("bin")]
     };
     dirs.iter().all(|d| writable(d))
+}
+
+/// Whether `npm install -g` can write npm's global prefix without sudo.
+fn global_prefix_writable(npm: &Path) -> bool {
+    global_prefix(npm).is_some_and(|prefix| prefix_writable(&prefix))
 }
 
 /// The prefix a global npm install should use (see `choose_prefix`).
@@ -240,6 +247,40 @@ pub fn install_prefix(npm: &Path) -> Option<PathBuf> {
     )
 }
 
+/// The prefix Setup's `npm install -g` writes to: the app's user prefix when
+/// npm's global one needs root, else npm's own global prefix.
+fn npm_install_destination(npm: &Path) -> Option<PathBuf> {
+    match install_prefix(npm) {
+        Some(prefix) => Some(prefix),
+        None => global_prefix(npm),
+    }
+}
+
+/// Whether Setup's `npm install -g` would replace `launcher`: it lies in the
+/// bin folder of the prefix that install writes to. `false` when npm reports
+/// no prefix, so Setup refuses instead of risking a second copy.
+fn npm_install_replaces(launcher: &Path, npm: &Path) -> bool {
+    npm_install_destination(npm)
+        .is_some_and(|prefix| same_folder(launcher.parent(), &prefix_bin(&prefix, cfg!(windows))))
+}
+
+fn same_folder(left: Option<&Path>, right: &Path) -> bool {
+    let Some(left) = left else {
+        return false;
+    };
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || (cfg!(windows)
+                && a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy()))
+    };
+    same(left, right)
+        || dunce::canonicalize(left)
+            .ok()
+            .zip(dunce::canonicalize(right).ok())
+            .is_some_and(|(left, right)| same(&left, &right))
+}
+
 /// Install with npm or upgrade the chosen launcher, but never put a second
 /// copy behind a broken self-contained or managed launcher.
 pub fn install_gentle_shell(log: &Log, words: &Words) -> Result<(), String> {
@@ -250,6 +291,14 @@ fn installation_action(
     found: Option<&Launcher>,
     words: &Words,
 ) -> Result<gentle_core::setup::InstallAction, String> {
+    installation_action_with(found, words, || pi_rpc::find_program("npm"))
+}
+
+fn installation_action_with(
+    found: Option<&Launcher>,
+    words: &Words,
+    find_npm: impl FnOnce() -> Option<PathBuf>,
+) -> Result<gentle_core::setup::InstallAction, String> {
     let protected = found.is_some_and(|launcher| {
         launcher.version.is_none() && launcher.spec.requires_installer_repair()
     });
@@ -259,8 +308,12 @@ fn installation_action(
             .as_ref()
             .is_some_and(|version| parse_version(&version.gentle_shell).is_none())
     });
+    let broken = found.filter(|launcher| !protected && launcher.version.is_none());
+    let npm_global = broken.is_some_and(move |launcher| {
+        find_npm().is_some_and(|npm| npm_install_replaces(&launcher.spec.launcher, &npm))
+    });
     let stderr = found
-        .filter(|_| protected)
+        .filter(|launcher| launcher.version.is_none() && (protected || !npm_global))
         .and_then(|launcher| pi_rpc::version_stderr(&launcher.spec));
     gentle_core::setup::install_action(
         found.map(|launcher| gentle_core::setup::Launcher {
@@ -270,6 +323,7 @@ fn installation_action(
             }),
             protected,
             source_checkout,
+            npm_global,
             stderr: stderr.as_deref(),
         }),
         &|key| words.text(key),
@@ -676,6 +730,45 @@ mod tests {
     }
 
     #[test]
+    fn retry_of_a_broken_pnpm_launcher_refuses_npm_and_preserves_profiles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = TempDir::new("gs-pnpm-retry");
+        let launcher_path = dir.path.join("pnpm").join("bin").join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&launcher_path);
+        let launcher = Launcher {
+            spec: pi_rpc::LaunchSpec {
+                program: launcher_path.clone(),
+                args: Vec::new(),
+                cwd: dir.path.clone(),
+                env: Vec::new(),
+                launcher: launcher_path.clone(),
+                bundled: None,
+            },
+            version: None,
+        };
+        let profiles = dir.path.join("profiles.json");
+        std::fs::write(&profiles, "existing profiles").unwrap();
+        let log_count = AtomicUsize::new(0);
+        let log = |_: String| {
+            log_count.fetch_add(1, Ordering::Relaxed);
+        };
+        assert_eq!(
+            install_found(Some(launcher), &log, &Words::english()),
+            Err(format!(
+                "gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. ({})\nNo second gentle-pi copy was installed.",
+                launcher_path.display()
+            ))
+        );
+        assert_eq!(log_count.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read(&profiles).unwrap(), b"existing profiles");
+    }
+
+    #[test]
     fn working_launcher_keeps_its_existing_status() {
         let spec = pi_rpc::LaunchSpec {
             program: PathBuf::from("nonexistent-gentle-shell"),
@@ -707,24 +800,59 @@ mod tests {
         let words = Words::english();
 
         assert_eq!(installation_action(None, &words), Ok(InstallAction::Npm));
-        let broken = BrokenLauncher::new();
-        let path = broken.dir.join("npm.cmd");
-        std::fs::write(&path, "@node gentle-shell.mjs %*\r\n").unwrap();
+        let dir = TempDir::new("gs-install-action");
+        let prefix = dir.path.join("npm-prefix");
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        std::fs::create_dir_all(&bin).unwrap();
+        let npm = fake_npm(&prefix, &prefix);
+        let npm_launcher = bin.join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&npm_launcher);
         let mut launcher = Launcher {
             spec: pi_rpc::LaunchSpec {
-                program: path.clone(),
+                program: npm_launcher.clone(),
                 args: Vec::new(),
-                cwd: std::env::temp_dir(),
+                cwd: dir.path.clone(),
                 env: Vec::new(),
-                launcher: path,
+                launcher: npm_launcher,
                 bundled: None,
             },
             version: None,
         };
         assert_eq!(
-            installation_action(Some(&launcher), &words),
+            installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
             Ok(InstallAction::Npm)
         );
+
+        // An unprotected launcher outside npm's prefix refuses instead of
+        // installing a second copy.
+        let pnpm_bin = dir.path.join("pnpm").join("bin");
+        let pnpm_launcher = pnpm_bin.join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&pnpm_launcher);
+        launcher.spec.program = pnpm_launcher.clone();
+        launcher.spec.launcher = pnpm_launcher.clone();
+        let refused = format!(
+            "gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. ({})\nNo second gentle-pi copy was installed.",
+            pnpm_launcher.display()
+        );
+        assert_eq!(
+            installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
+            Err(refused.clone())
+        );
+        // Without npm the fact can't be known; refusing is the safe side.
+        assert_eq!(
+            installation_action_with(Some(&launcher), &words, || None),
+            Err(refused)
+        );
+
+        // Working launchers keep their upgrade threshold without asking npm.
         for (version, expected) in [
             ("4.0.9", InstallAction::Npm),
             ("4.1.0", InstallAction::Upgrade),
@@ -733,7 +861,9 @@ mod tests {
         ] {
             launcher.version = parse_launcher_version(&format!("gentle-shell {version}\n"));
             assert_eq!(
-                installation_action(Some(&launcher), &words),
+                installation_action_with(Some(&launcher), &words, || {
+                    panic!("npm is not asked for a working launcher")
+                }),
                 Ok(expected),
                 "{version}"
             );
@@ -916,6 +1046,42 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// A fake npm executable whose `prefix -g` prints `prefix`.
+    fn fake_npm(dir: &Path, prefix: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let script = if cfg!(windows) {
+            format!("@echo off\r\necho {}\r\n", prefix.display())
+        } else {
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", prefix.display())
+        };
+        let path = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// A broken launcher script outside any managed install.
+    fn write_broken_launcher(path: &Path) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let script = if cfg!(windows) {
+            "@echo off\r\necho gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. 1>&2\r\nexit /b 1\r\n"
+        } else {
+            "#!/bin/sh\necho 'gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again.' >&2\nexit 1\n"
+        };
+        std::fs::write(path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 

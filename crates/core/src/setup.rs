@@ -16,10 +16,15 @@ pub struct Launcher<'a> {
     pub can_upgrade: Option<bool>,
     pub protected: bool,
     pub source_checkout: bool,
+    /// `true` when the launcher is the copy Setup's `npm install -g` would
+    /// replace (its bin folder is in the prefix that install writes to).
+    /// `false` when it is not, or when that cannot be told.
+    pub npm_global: bool,
     pub stderr: Option<&'a str>,
 }
 
-/// Repair a broken managed install with its installer, not a second npm copy.
+/// Repair a broken managed install with its installer, and never install a
+/// second copy behind a broken launcher that is not npm's own global copy.
 /// The refusal is in the interface language, read through `text`.
 pub fn install_action(
     launcher: Option<Launcher<'_>>,
@@ -35,6 +40,11 @@ pub fn install_action(
             "{} {}\n{}",
             launcher.path.display(),
             text("setup.shell.source_checkout"),
+            text("setup.install.no_second_copy")
+        )),
+        Some(launcher) if launcher.can_upgrade.is_none() && !launcher.npm_global => Err(format!(
+            "{}\n{}",
+            failed_version(launcher.path, launcher.stderr, text),
             text("setup.install.no_second_copy")
         )),
         Some(launcher) if launcher.can_upgrade == Some(true) => Ok(InstallAction::Upgrade),
@@ -161,6 +171,7 @@ mod tests {
             can_upgrade: None,
             protected: true,
             source_checkout: false,
+            npm_global: false,
             stderr,
         };
         assert_eq!(
@@ -260,6 +271,7 @@ mod tests {
                     can_upgrade: Some(false),
                     protected: false,
                     source_checkout: true,
+                    npm_global: false,
                     stderr: None,
                 }),
                 &english()
@@ -284,6 +296,7 @@ mod tests {
                         can_upgrade,
                         protected: false,
                         source_checkout: false,
+                        npm_global: true,
                         stderr: Some("node missing"),
                     }),
                     &english()
@@ -299,6 +312,7 @@ mod tests {
                         can_upgrade: Some(true),
                         protected,
                         source_checkout: false,
+                        npm_global: false,
                         stderr: None,
                     }),
                     &english()
@@ -306,5 +320,38 @@ mod tests {
                 Ok(InstallAction::Upgrade)
             );
         }
+    }
+
+    #[test]
+    fn broken_launcher_outside_npm_refuses_and_npm_own_reinstalls() {
+        let pnpm = Path::new(r"C:\Users\ana\AppData\Local\pnpm\bin\gentle-shell.cmd");
+        let stderr = "node:internal/modules/cjs/loader:1503\n\nError: Cannot find module 'C:\\pnpm\\gentle-shell.mjs'";
+        let found = |path, npm_global, stderr| Launcher {
+            path,
+            can_upgrade: None,
+            protected: false,
+            source_checkout: false,
+            npm_global,
+            stderr,
+        };
+        assert_eq!(
+            install_action(Some(found(pnpm, false, Some(stderr))), &english()).unwrap_err(),
+            format!(
+                "Error: Cannot find module 'C:\\pnpm\\gentle-shell.mjs' ({})\nNo second gentle-pi copy was installed.",
+                pnpm.display()
+            )
+        );
+        assert_eq!(
+            install_action(Some(found(pnpm, false, None)), &english()).unwrap_err(),
+            format!(
+                "{} didn't report its version (Node.js or Pi may be missing)\nNo second gentle-pi copy was installed.",
+                pnpm.display()
+            )
+        );
+        let npm = Path::new(r"C:\Users\ana\AppData\Roaming\npm\gentle-shell.cmd");
+        assert_eq!(
+            install_action(Some(found(npm, true, Some(stderr))), &english()),
+            Ok(InstallAction::Npm)
+        );
     }
 }
