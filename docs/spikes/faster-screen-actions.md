@@ -84,3 +84,19 @@ A later live run on the same machine still lost clicks: with TextEdit in front, 
 - So any app that comes forward between the check and the press (a window manager focusing a window that just opened, a person clicking or typing, the app launched last finishing its launch) makes the click vanish while the command answers `done`. Reproduced by bringing TextEdit forward 300 ms into a click (the press delayed to 800 ms): 3 of 3 answered `done`, and Calculator showed 0 and wasn't in front.
 
 **Fix.** The app's own `AXFrontmost` (answered by its main thread once it has handled the activation; `isActive` can read true earlier) is now part of the wait for every op, and a click checks it again right before the press and after the release, answering `failed` instead of `done` when the app lost the front. The same scenario: 3 of 3 `failed` ("stopped being the front app before the click; nothing was clicked"). The live repro (TextEdit or a Tk window in front, AC 7 + 1 = as separate calls, fresh launches each run): 4 runs of 3 rounds of each, 24 of 24 rounds at 8, every click `done`; typing into TextEdit right after another app was in front saved in every run but one before the `AXFrontmost` wait covered typing, and in every run after.
+
+## The background path (macOS, after #1273)
+
+Input that reaches the app in the background (`macos_background.rs`) posted every key event to the app's process with 12 ms after it, and typed one character per event: 24 ms a character. It now uses the foreground path's `GAP` (4 ms) and the same chunks (`text_chunks`, 20 UTF-16 units; `--per-key` one character each, 12 ms apart). Accessibility clicks and scrolls had no fixed waits.
+
+Measured with a debug build, TextEdit launched by the tool (`open -n -F -a TextEdit <temp file>`, isolated data dir), every answer `mode: background`, wall time of the command:
+
+| `type` (background) | Before | After |
+| --- | --- | --- |
+| 82 characters (with `ñ`, `é`, an emoji) | 2310 ms | — |
+| 128 characters (the same, plus both alphabets), three runs | — | 130–180 ms |
+| 600 characters (`[000]`…`[119]`) | — | 360 ms |
+| `key enter` | — | 70–90 ms |
+
+Delivery: the screenshot afterwards showed every run's text whole and in order (all 120 numbered markers), the newlines from `key enter`, and a `key` sequence (`enter shift+left shift+left left right x y z enter`) applied as typed; `--per-key` typed its text whole too.
+
