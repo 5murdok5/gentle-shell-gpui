@@ -230,6 +230,8 @@ pub struct FileTreeView {
     editing: Option<Editing>,
     /// `None` until the first poll, `Some(None)` outside a git work tree.
     git: Option<Option<GitState>>,
+    /// The latest requested inventory, shared by polling and explicit refreshes.
+    git_request: u64,
     /// Status letter per absolute path, and every folder containing a change.
     changed: HashMap<PathBuf, char>,
     dirty_dirs: HashSet<PathBuf>,
@@ -380,6 +382,7 @@ impl FileTreeView {
             clipboard: None,
             editing: None,
             git: None,
+            git_request: 0,
             changed: HashMap::new(),
             dirty_dirs: HashSet::new(),
             visible: true,
@@ -429,10 +432,10 @@ impl FileTreeView {
                 }) else {
                     break;
                 };
-                if let Some(job) = due {
+                if let Some((request, job)) = due {
                     let state = cx.background_executor().spawn(job).await;
                     if this
-                        .update(cx, |this, cx| this.apply_git(state, cx))
+                        .update(cx, |this, cx| this.apply_git(request, state, cx))
                         .is_err()
                     {
                         break;
@@ -788,10 +791,10 @@ impl FileTreeView {
         if self.there.is_some() {
             return;
         }
-        let job = self.git_job();
+        let (request, job) = self.git_job();
         cx.spawn(async move |this, cx| {
             let state = cx.background_executor().spawn(job).await;
-            let _ = this.update(cx, |this, cx| this.apply_git(state, cx));
+            let _ = this.update(cx, |this, cx| this.apply_git(request, state, cx));
         })
         .detach();
     }
@@ -978,27 +981,39 @@ impl FileTreeView {
         self.rows = Rc::new(rows);
     }
 
-    fn git_job(&self) -> impl Future<Output = Option<GitState>> + Send + 'static + use<> {
+    fn git_job(
+        &mut self,
+    ) -> (
+        u64,
+        impl Future<Output = Option<GitState>> + Send + 'static + use<>,
+    ) {
+        self.git_request += 1;
+        // A prior scan may already have collected status before an external edit.
+        // Use the request time, not when a background thread becomes available.
+        let requested = std::time::Instant::now();
         let root = self.root.clone();
         let previous = self.git.as_ref().and_then(|g| g.as_ref()).cloned();
         let followed = self.followed.clone();
-        async move {
-            let (toplevel, snapshot) = git::observe(&Folder::here(root), None)?;
+        (self.git_request, async move {
+            let (toplevel, snapshot) = git::observe(&Folder::here(root), Some(requested))?;
             let snapshot = snapshot.or_else(|| {
                 previous
                     .filter(|old| old.toplevel == toplevel && !old.snapshot.files.is_empty())
                     .map(|old| old.snapshot)
             })?;
-            let followed = followed.and_then(|tree| crate::features::git::snapshot(&tree));
+            let followed = followed.and_then(|tree| git::observe(&tree, Some(requested))?.1);
             Some(GitState {
                 toplevel,
                 snapshot,
                 followed,
             })
-        }
+        })
     }
 
-    fn apply_git(&mut self, state: Option<GitState>, cx: &mut Context<Self>) {
+    fn apply_git(&mut self, request: u64, state: Option<GitState>, cx: &mut Context<Self>) {
+        if request != self.git_request {
+            return;
+        }
         // This computer's status, read before Files moved to another
         // machine's folder, marks none of its entries.
         if self.git.as_ref() == Some(&state) || self.there.is_some() {
@@ -3227,6 +3242,30 @@ mod remote_tests {
             })
             .unwrap();
         (tree, VisualTestContext::from_window(window, cx).into_mut())
+    }
+
+    #[gpui::test]
+    fn files_refresh_after_an_external_edit_waits_for_fresh_status(cx: &mut TestAppContext) {
+        let Some(local) = git::tests::stat_dirty_repo("files-fresh") else {
+            return;
+        };
+        let (tree, cx) = open_tree(local.to_path_buf(), cx);
+        cx.run_until_parked();
+        let (top, old) = git::observe(&local, None).unwrap();
+        let old = old.unwrap();
+        assert!(!old.files.iter().any(|file| file.path == "same.txt"));
+        let edited = top.join("same.txt");
+        let earlier = tree.read_with(cx, |tree, _| tree.git_request);
+        let pending = git::hold_inventory(top, old);
+        std::fs::write(&edited, "external edit\n").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        cx.run_until_parked();
+        pending.join().unwrap();
+        // A slower, older poll finishing last must not erase the new badge.
+        tree.update(cx, |tree, cx| tree.apply_git(earlier, None, cx));
+        let badge = tree.read_with(cx, |tree, _| tree.changed.get(&edited).copied());
+        std::fs::remove_dir_all(local.path()).unwrap();
+        assert_eq!(badge, Some('M'));
     }
 
     /// The folders `heard` was asked to list, in order.

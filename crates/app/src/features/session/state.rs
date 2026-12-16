@@ -497,6 +497,8 @@ pub(super) struct GitStatus {
     pub(super) seq: u64,
     /// Even a later ordinary refresh must see the last requested edit.
     pub(super) required_after: Option<Instant>,
+    /// Only a published result supersedes earlier reads, not a pending request.
+    pub(super) applied_seq: u64,
     /// A deferred refresh is waiting.
     pub(super) scheduled: bool,
 }

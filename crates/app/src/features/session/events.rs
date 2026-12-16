@@ -754,27 +754,31 @@ impl SessionView {
         self.refresh_git_after(None, cx);
     }
 
-    fn refresh_git_after(&mut self, after: Option<Instant>, cx: &mut Context<Self>) {
+    fn git_folder(&self, cx: &App) -> Option<git::Folder> {
         // This computer's folder isn't the remote agent's: its own folder
         // there, when its machine runs git, else nothing.
-        let cwd = match &self.remote {
-            None => git::Folder::here(&self.cwd),
-            Some(at) => match crate::features::remote::session_folder(at, cx) {
-                Some(folder) => folder,
-                None => return,
-            },
+        match &self.remote {
+            None => Some(git::Folder::here(&self.cwd)),
+            Some(at) => crate::features::remote::session_folder(at, cx),
+        }
+    }
+
+    fn refresh_git_after(&mut self, after: Option<Instant>, cx: &mut Context<Self>) {
+        let Some(cwd) = self.git_folder(cx) else {
+            return;
         };
         let (seq, after) = self.git.begin_refresh(after);
         cx.spawn(async move |this, cx| {
-            let observed = cx
+            let (cwd, observed) = cx
                 .background_executor()
                 .spawn(async move {
-                    git::observe(&cwd, after)
-                        .map(|(top, snapshot)| (snapshot, git::repository_path(&cwd, &top)))
+                    let observed = git::observe(&cwd, after)
+                        .map(|(top, snapshot)| (snapshot, git::repository_path(&cwd, &top)));
+                    (cwd, observed)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.git.seq != seq {
+                if this.git_folder(cx).as_ref() != Some(&cwd) || !this.git.accept_completion(seq) {
                     return;
                 }
                 // Don't clear a known dirty badge on a failed refresh of this repository.
@@ -1240,6 +1244,14 @@ impl super::state::GitStatus {
         self.required_after = self.required_after.max(after);
         (self.seq, self.required_after)
     }
+
+    fn accept_completion(&mut self, seq: u64) -> bool {
+        if seq <= self.applied_seq {
+            return false;
+        }
+        self.applied_seq = seq;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1282,6 +1294,23 @@ mod tests {
     use crate::features::browser::CanvasNotice;
     use crate::features::session::state::TurnActivity;
     use gentle_core::transcript::NoticeLevel;
+
+    #[test]
+    fn git_completions_progress_during_edits_without_regressing() {
+        let mut git = super::super::state::GitStatus {
+            seq: 2,
+            ..Default::default()
+        };
+        // Each completion arrives with another request already pending.
+        assert!(git.accept_completion(1));
+        git.seq = 3;
+        assert!(git.accept_completion(2));
+        git.seq = 5;
+        assert!(git.accept_completion(4));
+        // Request 3 finishes after 4 has been displayed.
+        assert!(!git.accept_completion(3));
+        assert!(git.accept_completion(5));
+    }
 
     #[test]
     fn git_refreshes_are_spaced_out() {

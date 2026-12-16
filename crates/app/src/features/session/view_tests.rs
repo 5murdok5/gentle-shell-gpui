@@ -5234,6 +5234,25 @@ fn has_conversation_counts_turns_and_pending_resumes(cx: &mut TestAppContext) {
     assert!(has(cx), "a conversation waiting to be resumed counts");
 }
 
+#[gpui::test]
+fn changing_folder_rejects_an_outstanding_git_inventory(cx: &mut TestAppContext) {
+    use crate::features::git;
+    let Some(repo) = git::tests::stat_dirty_repo("moving-tab") else {
+        return;
+    };
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.backend.started = false;
+        view.change_cwd(repo.to_path_buf(), window, cx);
+        view.refresh_git(cx);
+        // No completion can be delivered until this update returns.
+        view.change_cwd(repo.join("missing"), window, cx);
+    });
+    cx.run_until_parked();
+    std::fs::remove_dir_all(repo.path()).unwrap();
+    view.read_with(cx, |view, _| assert!(view.git.snapshot.is_none()));
+}
+
 /// Changing folder starts fresh: a conversation waiting to be resumed is
 /// dropped instead of resuming in the new folder.
 #[gpui::test]
