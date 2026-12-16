@@ -86,6 +86,16 @@ pub struct WebSurface {
 /// The size a page out of sight is laid out at (an agent's parked page).
 const PARKED: (f32, f32) = (1280., 800.);
 
+/// `url` as the native view may load it (see
+/// [`gentle_core::web::loadable_url`]); says why when it may not.
+fn loadable(url: &str) -> Option<String> {
+    let page = gentle_core::web::loadable_url(url);
+    if page.is_none() {
+        eprintln!("gentle-shell-gpui: the browser won't load {url:?}: it isn't a valid URL");
+    }
+    page
+}
+
 impl WebSurface {
     pub fn new(url: String, script: Option<String>) -> Self {
         Self {
@@ -246,13 +256,15 @@ impl WebSurface {
         }
     }
 
-    /// Show `url`, or reload when it is already showing.
+    /// Show `url`, or reload when it is already showing. A URL no web view
+    /// can parse keeps the current page.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(page) = loadable(&url) else { return };
         if let Some(view) = &self.view {
             if url == self.url {
                 view.reload();
             } else {
-                view.load_url(&url);
+                view.load_url(&page);
             }
         }
         self.url = url;
@@ -261,10 +273,12 @@ impl WebSurface {
 
     /// Load `url` even when it is the address showing (an agent's `goto`
     /// after a form posted there, a link opening in a new window): a
-    /// fresh GET, not a reload.
+    /// fresh GET, not a reload. A URL no web view can parse keeps the
+    /// current page.
     pub fn load(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(page) = loadable(&url) else { return };
         if let Some(view) = &self.view {
-            view.load_url(&url);
+            view.load_url(&page);
         }
         self.url = url;
         cx.notify();
@@ -357,6 +371,8 @@ impl WebSurface {
         };
         self.creating = true;
         let url = self.url.clone();
+        // A page no web view can parse opens blank; its address stays.
+        let page = loadable(&url).unwrap_or_else(|| "about:blank".into());
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
@@ -369,7 +385,7 @@ impl WebSurface {
         cx.spawn(async move |this, cx| {
             let view = native::NativeView::new(
                 host,
-                &url,
+                &page,
                 background,
                 script.as_deref(),
                 sandbox.as_ref(),
@@ -391,8 +407,10 @@ impl WebSurface {
                                 view.watch_pane_leader(surface.pane_leader.clone());
                             }
                             // The page moved on while the view was starting.
-                            if surface.url != url {
-                                view.load_url(&surface.url);
+                            if surface.url != url
+                                && let Some(page) = loadable(&surface.url)
+                            {
+                                view.load_url(&page);
                             }
                             // A parked page gets its size right away; a shown
                             // one is placed by the next frame.
