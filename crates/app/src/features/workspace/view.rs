@@ -2883,6 +2883,58 @@ exec /bin/cat >/dev/null
     }
 
     #[gpui::test]
+    fn resume_enter_opens_sessions_from_local_and_remote_tabs(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::resume_enter_opens_sessions_from_local_and_remote_tabs",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = with_remote_tab(cx);
+        for remote in [true, false] {
+            let composer = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if !remote {
+                        ws.close_overlay(window, cx);
+                        cx.set_global(crate::features::session::InertTestBackend(
+                            Default::default(),
+                        ));
+                        ws.open_tab(PaneKind::Agent, ws.root(), None, None, window, cx);
+                    }
+                    let session = ws.active_session().unwrap();
+                    assert_eq!(session.read(cx).remote_session().is_some(), remote);
+                    session.read(cx).composer()
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                composer.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    state.set_value("/resume", window, cx);
+                    state.set_cursor_position(
+                        gpui_kit::component::input::Position::new(0, 7),
+                        window,
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(composer.focus_handle(cx).is_focused(window));
+                assert_eq!(composer.read(cx).value().to_string(), "/resume");
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            workspace.read_with(&cx, |ws, cx| {
+                assert!(composer.read(cx).value().is_empty());
+                assert!(
+                    matches!(ws.overlay, Some((super::super::Overlay::Sessions(_), _))),
+                    "Sessions stays open (remote: {remote})"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn a_remote_tab_is_shown_but_never_saved(cx: &mut TestAppContext) {
         let (workspace, cx) = with_remote_tab(cx);
         workspace.read_with(&cx, |ws, cx| {
