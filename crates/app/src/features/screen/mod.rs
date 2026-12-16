@@ -11,7 +11,9 @@
 //! - `parent(pid)`: a process's parent, for `may_drive`; `alive(pid)`.
 //! - `input_ready()`: Ok, or why input can't be sent (a permission).
 //! - `focus(&Window)`, then `click`, `type_text`, `key`, `scroll` with
-//!   window-relative coordinates.
+//!   window-relative coordinates: the foreground path.
+//! - `background(&Window, &Op)` (macOS only): the input op without bringing
+//!   its app forward or moving the pointer, or `false` when it can't.
 
 pub mod cli;
 

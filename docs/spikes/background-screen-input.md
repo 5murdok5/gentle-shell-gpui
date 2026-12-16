@@ -1,5 +1,7 @@
 # Spike: `gentle-screen` input without the pointer or the front (macOS)
 
+> **Status.** Evidence record. The recommended design below shipped as the default on macOS (the "hybrid" path, `docs/integrations.md` › Agents using desktop apps); the spike's `GENTLE_SCREEN_BACKGROUND` variable, its `post` mode, the posted mouse clicks and wheels, and the stderr report lines were removed. The commands below describe the spike's build.
+
 **Question.** Today every `gentle-screen` input op on macOS brings the launched app to the front (`focus()` → `NSRunningApplication.activate`) and posts Quartz events to the HID tap, so the user's real pointer jumps and the user's frontmost app changes. Can an agent drive an app it launched while that app stays in the background and the pointer stays where the user left it, the way each process could have "its own pointer"?
 
 **Short answer.** Partly. Accessibility (AX) presses controls, focuses text fields, places the caret and scrolls scroll views of a background app with no pointer move and no activation; key events posted to the app's process (`CGEventPostToPid`) type text and send plain keys (Return, Escape, arrows, Shift+arrow) to it. Three things did **not** work in the background in any of the three apps: posted mouse clicks (with or without the window stamps), posted scroll wheels, and ⌘ shortcuts that go through the menu bar (⌘A, ⌘S in TextEdit). Those need the current foreground path, so the final design is "AX / post-to-pid first, foreground fallback", not "never foreground".

@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick,
+    Mode, Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick,
 };
 use serde_json::{Value, json};
 
@@ -99,7 +99,9 @@ fn describe(w: &Window, launched: &Launched) -> Value {
     })
 }
 
-/// Click, type, key or scroll in a window of an app `launch` started.
+/// Click, type, key or scroll in a window of an app `launch` started: in
+/// the background when the OS can (macOS), else through the front. The
+/// answer's `mode` says which.
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let id = op.input_window().unwrap_or_default();
     let list = windows()?;
@@ -117,33 +119,77 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         ));
     }
     native::input_ready().map_err(|e| error("permission", e))?;
-    native::focus(w).map_err(|e| error("failed", e))?;
-    let done = match op {
+    let op = match op {
+        Op::Click { x, y, .. } => {
+            inside(w, x, y)?;
+            op
+        }
+        Op::Scroll {
+            window,
+            x,
+            y,
+            dy,
+            foreground,
+        } => {
+            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
+            inside(w, x, y)?;
+            Op::Scroll {
+                window,
+                x: Some(x),
+                y: Some(y),
+                dy,
+                foreground,
+            }
+        }
+        op => op,
+    };
+    let mode = if !op.foreground_only() && background(w, &op).map_err(|e| error("failed", e))? {
+        Mode::Background
+    } else {
+        native::focus(w).map_err(|e| error("failed", e))?;
+        foreground(w, op).map_err(|e| error("failed", e))?;
+        Mode::Foreground
+    };
+    // Let the app react before the agent looks again.
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(ok(json!({ "done": true, "mode": mode })))
+}
+
+/// The op without bringing the app forward: whether it was done.
+#[cfg(target_os = "macos")]
+fn background(w: &Window, op: &Op) -> Result<bool, String> {
+    native::background(w, op)
+}
+
+/// Windows and Linux have no background path.
+#[cfg(not(target_os = "macos"))]
+fn background(_: &Window, _: &Op) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// The op through the front (its app brought forward first): events at the
+/// window's place, the pointer moving to it.
+fn foreground(w: &Window, op: Op) -> Result<(), String> {
+    match op {
         Op::Click {
             x,
             y,
             button,
             count,
             ..
-        } => {
-            inside(w, x, y)?;
-            native::click(w, x, y, button, count)
-        }
+        } => native::click(w, x, y, button, count),
         Op::Type { text, .. } => native::type_text(w, &text),
-        Op::Key { keys, .. } => parse_keys(&keys)
-            .map_err(|e| e.to_string())
-            .and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c))),
-        Op::Scroll { x, y, dy, .. } => {
-            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
-            inside(w, x, y)?;
-            native::scroll(w, x, y, dy)
+        Op::Key { keys, .. } => {
+            parse_keys(&keys).and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c)))
         }
+        Op::Scroll {
+            x: Some(x),
+            y: Some(y),
+            dy,
+            ..
+        } => native::scroll(w, x, y, dy),
         _ => Ok(()),
-    };
-    done.map_err(|e| error("failed", e))?;
-    // Let the app react before the agent looks again.
-    std::thread::sleep(Duration::from_millis(200));
-    Ok(ok(json!({ "done": true })))
+    }
 }
 
 fn inside(w: &Window, x: f64, y: f64) -> Result<(), Value> {

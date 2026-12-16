@@ -40,7 +40,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"launch {command: [program, ...args], app?, cwd?, wait?} starts it and answers its first window (app names the app when the command hands off, e.g. ['open', '-a', 'Calculator'] with app 'Calculator'). " +
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
 			"click {window, x, y, button?, count?}, type {window, text}, key {window, keys: 'enter', 'cmd+s', 'ctrl+shift+tab'}, scroll {window, dy, x?, y?}: x and y are pixels of that window's screenshot. " +
-			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. If the launched app can't be brought to the front, input fails without sending anything. Take a screenshot after each step to check it.",
+			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. " +
+			"On macOS input reaches the app in the background when it can (a control pressed or a text field focused through Accessibility, keys without cmd sent to the app, a scroll bar moved): the user's pointer and front app stay. Otherwise (cmd shortcuts, right or double clicks, a canvas or editor, no scroll bar) it brings the app to the front and moves the pointer. " +
+			"Each input answer says which: mode 'background' or 'foreground'. foreground: true always takes the front path. If the launched app can't be brought to the front, input fails without sending anything. Take a screenshot after each step to check it.",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			command: Type.Optional(Type.Array(Type.String(), { description: "launch: the program and its arguments" })),
@@ -56,6 +58,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			text: Type.Optional(Type.String()),
 			keys: Type.Optional(Type.String()),
 			dy: Type.Optional(Type.Number({ description: "scroll: pixels, positive is down" })),
+			foreground: Type.Optional(
+				Type.Boolean({ description: "click, type, key, scroll: bring the app to the front (moves the pointer) instead of trying the background first" }),
+			),
 		}),
 		async execute(_id, p, signal) {
 			const answer = await run({ ...p }, signal);

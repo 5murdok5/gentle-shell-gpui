@@ -1,9 +1,10 @@
 //! Agents using desktop apps, as they use pages with `gentle-browser`: the
 //! operations a `gentle-screen` command (or the `screen` tool) asks for —
 //! launch an app, list windows, capture one, click, type and press keys in
-//! it — how its command line reads, and how a key chord is named. The app
-//! runs them through the OS (`features/screen`); this module only reads and
-//! words them.
+//! it — how its command line reads, how a key chord is named, and which
+//! path input takes on macOS (in the background or through the front). The
+//! app runs them through the OS (`features/screen`); this module only reads,
+//! decides and words them.
 //!
 //! Input only reaches apps `gentle-screen launch` started (and their child
 //! processes), never an app the user is using: see [`may_drive`].
@@ -45,6 +46,7 @@ pub enum Op {
         pid: Option<u32>,
     },
     /// Click at `x`, `y` in the window (its screenshot's pixels).
+    /// `foreground` (on every input op) skips the background path.
     Click {
         window: u64,
         x: f64,
@@ -53,11 +55,23 @@ pub enum Op {
         button: Button,
         #[serde(default = "one")]
         count: u8,
+        #[serde(default)]
+        foreground: bool,
     },
     /// Type `text` into the window's focused field.
-    Type { window: u64, text: String },
+    Type {
+        window: u64,
+        text: String,
+        #[serde(default)]
+        foreground: bool,
+    },
     /// Press keys: `enter`, `cmd+s`, `ctrl+shift+tab`; several, spaced.
-    Key { window: u64, keys: String },
+    Key {
+        window: u64,
+        keys: String,
+        #[serde(default)]
+        foreground: bool,
+    },
     /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
     Scroll {
         window: u64,
@@ -66,6 +80,8 @@ pub enum Op {
         #[serde(default)]
         y: Option<f64>,
         dy: f64,
+        #[serde(default)]
+        foreground: bool,
     },
     /// Stop an app `launch` started.
     Quit { pid: u32 },
@@ -93,6 +109,18 @@ impl Op {
             | Op::Key { window, .. }
             | Op::Scroll { window, .. } => Some(*window),
             _ => None,
+        }
+    }
+
+    /// Whether an input op asked for the foreground path only
+    /// (`--foreground`, `"foreground": true`).
+    pub fn foreground_only(&self) -> bool {
+        match self {
+            Op::Click { foreground, .. }
+            | Op::Type { foreground, .. }
+            | Op::Key { foreground, .. }
+            | Op::Scroll { foreground, .. } => *foreground,
+            _ => false,
         }
     }
 }
@@ -251,6 +279,139 @@ pub fn parse_keys(keys: &str) -> Result<Vec<Chord>, String> {
     }
 }
 
+// ── Which path input takes (macOS) ──────────────────────────────────────────
+
+/// The path an input op took, in its answer. `background`: Accessibility or
+/// events posted to the app's process, with the app left behind and the
+/// user's pointer where it was. `foreground`: the app brought to the front
+/// and events at the window's place (the pointer moves), as on Windows and
+/// Linux always.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Background,
+    Foreground,
+}
+
+/// An Accessibility element, as a background click sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AxElement {
+    pub role: String,
+    pub subrole: String,
+    /// It offers `AXPress`.
+    pub pressable: bool,
+    /// Its `AXFocused` is settable.
+    pub focusable: bool,
+}
+
+/// What a click does without the foreground: press element `n` of the
+/// chain, focus the first (a text input, caret at the point), or nothing
+/// (the foreground path clicks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickRoute {
+    Press(usize),
+    Focus,
+    Foreground,
+}
+
+/// How many elements, from the one at the point up through its parents,
+/// a click looks at for a control to press.
+pub const CLICK_DEPTH: usize = 5;
+
+/// Controls a press actuates. Web content gives `AXPress` to any clickable
+/// `AXGroup` too (VS Code's editor lines): pressing one reports success and
+/// does nothing a click would (no focus, no caret), so those aren't here.
+const CONTROLS: [&str; 8] = [
+    "AXButton",
+    "AXRadioButton",
+    "AXCheckBox",
+    "AXLink",
+    "AXMenuItem",
+    "AXMenuButton",
+    "AXPopUpButton",
+    "AXDisclosureTriangle",
+];
+const TEXT_INPUTS: [&str; 4] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
+/// Roles whose press would act on a whole region, not a control: the walk
+/// up from the element at the point stops there.
+const CONTAINERS: [&str; 5] = [
+    "AXWindow",
+    "AXWebArea",
+    "AXApplication",
+    "AXScrollArea",
+    "AXSplitGroup",
+];
+/// A window's title-bar buttons. Pressing one through Accessibility
+/// actuates it for real: the green one entered full screen, which switched
+/// Spaces and brought the app forward.
+const TITLE_BAR: [&str; 4] = [
+    "AXCloseButton",
+    "AXMinimizeButton",
+    "AXZoomButton",
+    "AXFullScreenButton",
+];
+
+/// Whether `role` is a control a press actuates.
+pub fn is_control(role: &str) -> bool {
+    CONTROLS.contains(&role)
+}
+
+/// Whether `role` takes text (focus and caret through Accessibility).
+pub fn is_text_input(role: &str) -> bool {
+    TEXT_INPUTS.contains(&role)
+}
+
+/// Whether a click may have a background route: a single left click.
+/// Accessibility has no right, middle or double click, and posted mouse
+/// clicks don't act in an app that isn't active.
+pub fn may_click_in_background(button: Button, count: u8) -> bool {
+    button == Button::Left && count <= 1
+}
+
+/// The background route of a click, from the element at the point and its
+/// parents (`chain`, at most [`CLICK_DEPTH`] are read): the first pressable
+/// control up to a region (never a title-bar button), else the text input
+/// at the point, else none (the foreground clicks).
+pub fn click_route(button: Button, count: u8, chain: &[AxElement]) -> ClickRoute {
+    if !may_click_in_background(button, count) {
+        return ClickRoute::Foreground;
+    }
+    for (n, el) in chain.iter().take(CLICK_DEPTH).enumerate() {
+        if CONTAINERS.contains(&el.role.as_str()) {
+            break;
+        }
+        if TITLE_BAR.contains(&el.subrole.as_str()) {
+            return ClickRoute::Foreground;
+        }
+        if is_control(&el.role) && el.pressable {
+            return ClickRoute::Press(n);
+        }
+    }
+    match chain.first() {
+        Some(el) if is_text_input(&el.role) && el.focusable => ClickRoute::Focus,
+        _ => ClickRoute::Foreground,
+    }
+}
+
+/// Where a click in a text input puts the caret: `character` is
+/// Accessibility's answer for the point (`AXRangeForPosition`: location and
+/// length), `text_len` the input's length in UTF-16 units. Before that
+/// character; past the text (below its last line) the answer has no
+/// character, `(0, 0)`, and a click there puts the caret at the end.
+pub fn caret_at(character: (i64, i64), text_len: i64) -> i64 {
+    match character {
+        (location, length) if length > 0 => location,
+        _ => text_len,
+    }
+}
+
+/// Whether `chords` can go to the app's process in the background: none
+/// holds ⌘. Menu key equivalents (⌘A, ⌘S) only run in the active app, so
+/// one ⌘ chord sends the whole op through the front.
+pub fn keys_in_background(chords: &[Chord]) -> bool {
+    chords.iter().all(|c| !c.modifiers.cmd)
+}
+
 // ── The command line ────────────────────────────────────────────────────────
 
 pub const USAGE: &str = "\
@@ -259,15 +420,19 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen launch [--app NAME] [--wait S] [--cwd DIR] -- <command…>
   gentle-screen windows [--app NAME] [--pid N]
   gentle-screen screenshot [--window ID | --app NAME | --pid N]   (the whole screen without one)
-  gentle-screen click <window> <x> <y> [--right] [--double]
-  gentle-screen type <window> <text>
-  gentle-screen key <window> <keys>        enter, cmd+s, ctrl+shift+tab (several, spaced)
-  gentle-screen scroll <window> <dy> [--at X,Y]
+  gentle-screen click <window> <x> <y> [--right] [--double] [--foreground]
+  gentle-screen type <window> <text> [--foreground]
+  gentle-screen key <window> <keys> [--foreground]   enter, cmd+s, ctrl+shift+tab (several, spaced)
+  gentle-screen scroll <window> <dy> [--at X,Y] [--foreground]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
 
 x and y are pixels of that window's screenshot. Input only reaches apps
-`launch` started. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+`launch` started. On macOS input reaches the app in the background when it
+can (your pointer and front app stay), else brings it to the front and
+moves the pointer; each answer says which: \"mode\": \"background\" or
+\"foreground\". --foreground always brings it to the front. Answers
+{\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -356,6 +521,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 Button::Left
             },
             count: if has("--double") { 2 } else { 1 },
+            foreground: has("--foreground"),
         }),
         "type" => Ok(Op::Type {
             window: window()?,
@@ -364,6 +530,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 .filter(|w| !w.is_empty())
                 .ok_or_else(usage)?
                 .join(" "),
+            foreground: has("--foreground"),
         }),
         "key" => {
             let keys = words
@@ -375,6 +542,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             Ok(Op::Key {
                 window: window()?,
                 keys,
+                foreground: has("--foreground"),
             })
         }
         "scroll" => {
@@ -389,6 +557,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 dy: number(word(2)?, "dy")?,
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
+                foreground: has("--foreground"),
             })
         }
         "quit" => Ok(Op::Quit {
@@ -430,14 +599,16 @@ mod tests {
                 x: 10.,
                 y: 20.5,
                 button: Button::Left,
-                count: 2
+                count: 2,
+                foreground: false,
             }
         );
         assert_eq!(
             parse_args(&args("type 42 hello world")).unwrap(),
             Op::Type {
                 window: 42,
-                text: "hello world".into()
+                text: "hello world".into(),
+                foreground: false,
             }
         );
         assert!(parse_args(&args("key 42 cmd+nope+s")).is_err());
@@ -447,7 +618,8 @@ mod tests {
                 window: 42,
                 x: Some(5.),
                 y: Some(6.),
-                dy: 300.
+                dy: 300.,
+                foreground: false,
             }
         );
         assert_eq!(
@@ -467,9 +639,237 @@ mod tests {
                 x: 1.,
                 y: 2.,
                 button: Button::Left,
-                count: 1
+                count: 1,
+                foreground: false,
             }
         );
+    }
+
+    #[test]
+    fn foreground_forces_the_foreground_path_on_every_input_op() {
+        assert_eq!(
+            parse_args(&args("click 42 10 20 --foreground")).unwrap(),
+            Op::Click {
+                window: 42,
+                x: 10.,
+                y: 20.,
+                button: Button::Left,
+                count: 1,
+                foreground: true,
+            }
+        );
+        for line in [
+            "type 42 hi --foreground",
+            "key 42 enter --foreground",
+            "scroll 42 300 --foreground",
+        ] {
+            assert!(parse_args(&args(line)).unwrap().foreground_only(), "{line}");
+        }
+        // The flag is not part of the text.
+        assert_eq!(
+            parse_args(&args("type 42 hi --foreground")).unwrap(),
+            Op::Type {
+                window: 42,
+                text: "hi".into(),
+                foreground: true,
+            }
+        );
+        // Without it, the background path is tried first.
+        for line in ["click 42 1 2", "type 42 hi", "key 42 enter", "scroll 42 3"] {
+            assert!(
+                !parse_args(&args(line)).unwrap().foreground_only(),
+                "{line}"
+            );
+        }
+        // The `screen` tool's option.
+        let json = r#"{"op":"key","window":7,"keys":"enter","foreground":true}"#;
+        assert!(serde_json::from_str::<Op>(json).unwrap().foreground_only());
+        let json = r#"{"op":"type","window":7,"text":"x"}"#;
+        assert!(!serde_json::from_str::<Op>(json).unwrap().foreground_only());
+        // Ops that send no input ignore it.
+        let json = r#"{"op":"windows","foreground":true}"#;
+        assert!(!serde_json::from_str::<Op>(json).unwrap().foreground_only());
+        assert!(USAGE.contains("--foreground"));
+    }
+
+    fn el(role: &str, subrole: &str, pressable: bool, focusable: bool) -> AxElement {
+        AxElement {
+            role: role.into(),
+            subrole: subrole.into(),
+            pressable,
+            focusable,
+        }
+    }
+
+    #[test]
+    fn a_left_click_presses_the_control_at_the_point_or_a_parent() {
+        assert_eq!(
+            click_route(Button::Left, 1, &[el("AXButton", "", true, false)]),
+            ClickRoute::Press(0)
+        );
+        // VS Code's activity bar: the text inside a radio button.
+        let chain = [
+            el("AXStaticText", "", false, false),
+            el("AXGroup", "", false, false),
+            el("AXRadioButton", "", true, false),
+        ];
+        assert_eq!(click_route(Button::Left, 1, &chain), ClickRoute::Press(2));
+        for role in [
+            "AXButton",
+            "AXRadioButton",
+            "AXCheckBox",
+            "AXLink",
+            "AXMenuItem",
+            "AXMenuButton",
+            "AXPopUpButton",
+            "AXDisclosureTriangle",
+        ] {
+            assert!(is_control(role), "{role}");
+            assert_eq!(
+                click_route(Button::Left, 1, &[el(role, "", true, false)]),
+                ClickRoute::Press(0),
+                "{role}"
+            );
+        }
+        // A control without AXPress: its parent may have one.
+        let chain = [
+            el("AXButton", "", false, false),
+            el("AXCheckBox", "", true, false),
+        ];
+        assert_eq!(click_route(Button::Left, 1, &chain), ClickRoute::Press(1));
+    }
+
+    #[test]
+    fn title_bar_buttons_are_never_pressed_in_the_background() {
+        // The green button entered full screen and switched Spaces.
+        for subrole in [
+            "AXCloseButton",
+            "AXMinimizeButton",
+            "AXZoomButton",
+            "AXFullScreenButton",
+        ] {
+            assert_eq!(
+                click_route(Button::Left, 1, &[el("AXButton", subrole, true, false)]),
+                ClickRoute::Foreground,
+                "{subrole}"
+            );
+            // Nor a control around one.
+            let chain = [
+                el("AXButton", subrole, true, false),
+                el("AXButton", "", true, false),
+            ];
+            assert_eq!(
+                click_route(Button::Left, 1, &chain),
+                ClickRoute::Foreground,
+                "{subrole}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_in_a_text_input_focuses_it() {
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+            assert!(is_text_input(role), "{role}");
+            assert_eq!(
+                click_route(Button::Left, 1, &[el(role, "", false, true)]),
+                ClickRoute::Focus,
+                "{role}"
+            );
+            // Not focusable: the foreground clicks.
+            assert_eq!(
+                click_route(Button::Left, 1, &[el(role, "", false, false)]),
+                ClickRoute::Foreground,
+                "{role}"
+            );
+        }
+        // Only the element at the point is focused, not a parent.
+        let chain = [
+            el("AXStaticText", "", false, false),
+            el("AXTextArea", "", false, true),
+        ];
+        assert_eq!(click_route(Button::Left, 1, &chain), ClickRoute::Foreground);
+        assert!(!is_text_input("AXGroup") && !is_control("AXGroup"));
+    }
+
+    #[test]
+    fn other_clicks_fall_back_to_the_foreground() {
+        let button = [el("AXButton", "", true, false)];
+        // Right, middle and double clicks: AX has no press for them.
+        assert_eq!(
+            click_route(Button::Right, 1, &button),
+            ClickRoute::Foreground
+        );
+        assert_eq!(
+            click_route(Button::Middle, 1, &button),
+            ClickRoute::Foreground
+        );
+        assert_eq!(
+            click_route(Button::Left, 2, &button),
+            ClickRoute::Foreground
+        );
+        // Nothing found at the point.
+        assert_eq!(click_route(Button::Left, 1, &[]), ClickRoute::Foreground);
+        // Web content's pressable groups do nothing a click would.
+        assert_eq!(
+            click_route(Button::Left, 1, &[el("AXGroup", "", true, false)]),
+            ClickRoute::Foreground
+        );
+        // The walk up stops at a region: a press there acts on all of it.
+        for container in [
+            "AXWindow",
+            "AXWebArea",
+            "AXApplication",
+            "AXScrollArea",
+            "AXSplitGroup",
+        ] {
+            let chain = [
+                el("AXGroup", "", true, false),
+                el(container, "", true, false),
+                el("AXButton", "", true, false),
+            ];
+            assert_eq!(
+                click_route(Button::Left, 1, &chain),
+                ClickRoute::Foreground,
+                "{container}"
+            );
+        }
+        // At most CLICK_DEPTH elements are looked at.
+        let mut chain = vec![el("AXGroup", "", false, false); CLICK_DEPTH];
+        chain.push(el("AXButton", "", true, false));
+        assert_eq!(click_route(Button::Left, 1, &chain), ClickRoute::Foreground);
+        chain.remove(0);
+        assert_eq!(
+            click_route(Button::Left, 1, &chain),
+            ClickRoute::Press(CLICK_DEPTH - 1)
+        );
+    }
+
+    #[test]
+    fn the_caret_goes_before_the_character_at_the_point_or_after_the_text() {
+        // TextEdit: "line two" is 20..28, its newline 28; the click's
+        // character comes back with length 1.
+        assert_eq!(caret_at((25, 1), 44), 25);
+        // Right of a line's text: its newline, so the line's end.
+        assert_eq!(caret_at((28, 1), 44), 28);
+        assert_eq!(caret_at((0, 1), 44), 0);
+        // Below the text no character answers (0, 0): a click there puts
+        // the caret at the end, not the start.
+        assert_eq!(caret_at((0, 0), 44), 44);
+        // An empty field.
+        assert_eq!(caret_at((0, 0), 0), 0);
+    }
+
+    #[test]
+    fn keys_without_cmd_go_to_the_process_and_cmd_needs_the_front() {
+        let keys = |k: &str| keys_in_background(&parse_keys(k).unwrap());
+        assert!(keys("enter"));
+        assert!(keys("escape right shift+left"));
+        assert!(keys("ctrl+a alt+x ctrl+shift+tab f5"));
+        // Menu key equivalents run only in the active app.
+        assert!(!keys("cmd+a"));
+        assert!(!keys("cmd+shift+s"));
+        // One ⌘ chord sends the whole op through the front.
+        assert!(!keys("enter cmd+s"));
     }
 
     #[test]
