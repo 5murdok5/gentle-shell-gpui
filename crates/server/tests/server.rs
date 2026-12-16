@@ -2847,6 +2847,82 @@ fn oversized_event_reports_only_its_session() {
     assert_sibling_rpc(&client, &sibling);
 }
 
+/// The user's case end to end: a huge tool result is dropped live, and the
+/// snapshot its tab resyncs to, with that result as the newest message,
+/// still fits a line (its page holds a placeholder), so the tab warns and
+/// keeps following instead of waiting for a snapshot that never comes.
+#[test]
+fn a_tab_resyncs_past_a_dropped_giant_record_that_is_now_the_newest_message() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RECORD_DROPPED, RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-resync");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    // What the app's follow loop does: hand the tab its session's messages.
+    let follow = |until: &dyn Fn(&Incoming) -> bool| -> Vec<Incoming> {
+        let mut seen = Vec::new();
+        loop {
+            while let Ok(item) = rx.try_recv() {
+                let done = until(&item);
+                seen.push(item);
+                if done {
+                    return seen;
+                }
+            }
+            let message = plain::first_message(&client, Duration::from_secs(20))
+                .expect("the tab is waiting for its session");
+            if message["session"] == session {
+                tab.deliver(&message);
+            }
+        }
+    };
+    let event = |kind: &'static str| move |item: &Incoming| matches!(item, Incoming::Event(v) if v["type"] == kind);
+    tab.attach(client.clone());
+    follow(&event(SNAPSHOT));
+
+    oversized_payload(&scratch);
+    let giant = json!({"role":"toolResult","toolCallId":"t1","toolName":"bash",
+        "content":[{"type":"text","text":"x".repeat(33 * 1024 * 1024)}]});
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&json!([{"role":"user","content":"hello"}, giant])).unwrap(),
+    )
+    .unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "big",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    let seen = follow(&event(RECORD_DROPPED));
+    assert!(
+        !seen
+            .iter()
+            .any(|item| matches!(item, Incoming::Stderr(_) | Incoming::Exited(_)))
+    );
+    let snapshot = seen
+        .iter()
+        .find_map(|item| match item {
+            Incoming::Event(v) if v["type"] == SNAPSHOT => Some(v),
+            _ => None,
+        })
+        .expect("the resync's snapshot");
+    let newest = snapshot["messages"].as_array().unwrap().last().unwrap();
+    assert!(newest["historyRef"].is_string(), "{newest}");
+    assert_eq!(newest["toolCallId"], "t1");
+    assert!(tab.following());
+
+    // The session goes on through the same tab.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == "agent_start"));
+    assert!(tab.following());
+}
+
 #[test]
 fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
     let scratch = Scratch::new("life");

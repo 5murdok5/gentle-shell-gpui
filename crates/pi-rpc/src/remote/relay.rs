@@ -3247,6 +3247,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_snapshot_whose_newest_message_is_over_the_line_limit_still_goes_out() {
+        let giant = json!({"role":"toolResult","content":"x".repeat(crate::remote::LINE_LIMIT)});
+        let messages = json!([{"role":"user","content":"hello"}, giant]);
+        let bounded = bounded_session_message(snapshot("s", messages, json!({}), vec![]), true);
+        assert_eq!(bounded["type"], "snapshot");
+        assert_eq!(bounded["messages"], json!([]));
+        assert_eq!(bounded["omittedMessages"], 2);
+    }
+
+    #[test]
     fn hosting_carries_the_device_asking_and_the_tailnet_address() {
         let status = Hosting {
             setting: HostSetting {
