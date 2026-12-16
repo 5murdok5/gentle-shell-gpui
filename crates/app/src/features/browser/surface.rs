@@ -74,9 +74,9 @@ pub struct WebSurface {
     /// Re-places the view when the window moves (Windows hosts it in a popup
     /// positioned in screen coordinates).
     _window_moves: Option<Subscription>,
-    /// New-window requests (`target="_blank"`) load here; see
+    /// Where new-window requests (`target="_blank"`) go; see
     /// [`Self::follow_popups`].
-    popups: Option<(super::Popups, Task<()>)>,
+    popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
     #[cfg(target_os = "macos")]
@@ -110,20 +110,21 @@ impl WebSurface {
         }
     }
 
-    /// Load what the page asks to open in a new window (`target="_blank"`,
-    /// `window.open`) here instead: a browser card has no other window, and
-    /// an agent following a link must land somewhere it can see. Takes
-    /// effect on the next native view.
-    pub fn follow_popups(&mut self, cx: &mut Context<Self>) {
-        let (tx, rx) = async_channel::bounded::<String>(8);
-        let task = cx.spawn(async move |this, cx| {
-            while let Ok(url) = rx.recv().await {
-                if this.update(cx, |s, cx| s.load(url, cx)).is_err() {
-                    return;
-                }
-            }
-        });
-        self.popups = Some((tx, task));
+    /// Send what the page asks to open in a new window (`target="_blank"`,
+    /// `window.open`) to `popups`: the browser card loads it in place, as it
+    /// has no other window and an agent following a link must land somewhere
+    /// it can see. Takes effect on the next native view.
+    pub fn follow_popups(&mut self, popups: super::Popups) {
+        self.popups = Some(popups);
+    }
+
+    /// What the native view does when the page asks for a new window, for
+    /// tests (a headless window has no native view).
+    #[cfg(test)]
+    pub(crate) fn request_popup(&self, url: &str) {
+        if let Some(popups) = &self.popups {
+            let _ = popups.try_send(url.to_string());
+        }
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -360,7 +361,7 @@ impl WebSurface {
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let relays = super::Relays {
-            popups: self.popups.as_ref().map(|(tx, _)| tx.clone()),
+            popups: self.popups.clone(),
             escapes: self.escapes.clone(),
         };
         let background = page_background();

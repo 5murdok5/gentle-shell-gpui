@@ -509,7 +509,9 @@ pub const CONTEXT: &str = "BrowserCard";
 actions!(browser, [RestoreCard]);
 
 pub enum BrowserEvent {
-    /// A blank card submitted a web address; the workspace resolves duplicates.
+    /// A web address typed in a blank card's field or over a page's header
+    /// address; the workspace resolves duplicates (a card already showing
+    /// it is shown instead).
     OpenAddress(String),
     /// The card's − button: send it to the instance tray.
     Hide,
@@ -627,6 +629,8 @@ pub struct BrowserPanel {
     focus: FocusHandle,
     /// Esc the page didn't use: restores the card.
     _escapes: Task<()>,
+    /// Pages the page opens in a new window: they load here.
+    _popups: Task<()>,
 }
 
 #[derive(Default)]
@@ -687,15 +691,26 @@ impl Focusable for BrowserPanel {
 impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
         let (escapes, escaped) = async_channel::bounded(1);
-        let surface = cx.new(|cx| {
+        let (popups, popped) = async_channel::bounded::<String>(8);
+        let surface = cx.new(|_| {
             let mut surface = WebSurface::new(url.clone(), None);
-            surface.follow_popups(cx);
+            surface.follow_popups(popups);
             surface.relay_escape(escapes);
             surface
         });
         let escaped = cx.spawn(async move |this, cx| {
             while escaped.recv().await.is_ok() {
                 if this.update(cx, |this, cx| this.restore(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let popped = cx.spawn(async move |this, cx| {
+            while let Ok(url) = popped.recv().await {
+                if this
+                    .update(cx, |this, cx| this.follow_popup(url, cx))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -726,6 +741,7 @@ impl BrowserPanel {
             surface,
             focus: cx.focus_handle(),
             _escapes: escaped,
+            _popups: popped,
         }
     }
 
@@ -974,7 +990,7 @@ impl BrowserPanel {
                         if url == this.url {
                             this.reload(cx);
                         } else {
-                            this.navigate(url, None, cx);
+                            cx.emit(BrowserEvent::OpenAddress(url));
                         }
                     }
                     None => {
@@ -1008,6 +1024,14 @@ impl BrowserPanel {
             self.url = url;
             cx.notify();
         }
+    }
+
+    /// Load what the page opened in a new window in its place; the header
+    /// (and what Copy copies) follows it.
+    fn follow_popup(&mut self, url: String, cx: &mut Context<Self>) {
+        self.surface
+            .update(cx, |surface, cx| surface.load(url.clone(), cx));
+        self.set_url(url, cx);
     }
 
     /// Put the card in a stage slot; see [`crate::shared::floating::CardState`].
@@ -1980,6 +2004,26 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    /// A link the page opens in a new window loads in the card, and the
+    /// header's address (what Copy copies and the editor starts from)
+    /// follows it.
+    #[gpui::test]
+    fn a_page_opened_in_a_new_window_becomes_the_cards_address(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .surface()
+                .read(cx)
+                .request_popup("https://example.com/next")
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "https://example.com/next")
+        });
     }
 
     #[test]

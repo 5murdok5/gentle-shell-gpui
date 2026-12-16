@@ -259,14 +259,19 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => {
-                            if let Some((existing, _)) = this.stage_for(url, cx) {
-                                this.remove_stage(id, window, cx);
+                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
+                            // Another card shows it: a blank card gives way,
+                            // a page keeps its own.
+                            Some((existing, _)) if existing != id => {
+                                if panel.read(cx).url().is_empty() {
+                                    this.remove_stage(id, window, cx);
+                                }
                                 this.set_stage_shown(existing, true, window, cx);
-                            } else {
-                                panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx));
                             }
-                        }
+                            _ => {
+                                panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx))
+                            }
+                        },
                         BrowserEvent::ZoomPane => {
                             if let Some(pane) = panel.read(cx).pane() {
                                 this.focus_pane(pane, window, cx);
@@ -1837,6 +1842,17 @@ mod tests {
         ws.read_with(&cx, |w, cx| {
             assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS)
         });
+        // Enter on the same address reloads the page in its card. (The
+        // test platform types Enter's newline over a selection, so the
+        // cursor goes to the end first.)
+        click(&mut cx, "browser-address");
+        cx.simulate_keystrokes("right enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS)
+        });
         // The whole URL comes selected: typing replaces it.
         click(&mut cx, "browser-address");
         cx.simulate_input("example.com/docs");
@@ -1845,6 +1861,29 @@ mod tests {
         assert!(cx.debug_bounds("browser-address-edit").is_none());
         ws.read_with(&cx, |w, cx| {
             assert_eq!(w.stages[0].panel.read(cx).url(), "https://example.com/docs")
+        });
+    }
+
+    /// The header's address of a page already open in another card shows
+    /// that card: this one keeps its own page, and no page gets two cards.
+    #[gpui::test]
+    fn header_address_of_an_open_page_shows_its_card(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, false, window, cx);
+            w.open_web(CANVAS.into(), None, true, window, cx);
+        });
+        click(&mut cx, "browser-address");
+        cx.simulate_input("example.com/docs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            assert_eq!(w.stages[0].panel.read(cx).url(), "https://example.com/docs");
+            assert!(w.stages[0].shown);
+            assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
+            assert!(w.stages[1].shown);
         });
     }
 
