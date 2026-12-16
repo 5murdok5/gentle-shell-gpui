@@ -488,7 +488,7 @@ impl TodoIsland {
 /// The working tree's state and the pacing of its refreshes.
 #[derive(Default)]
 pub(super) struct GitStatus {
-    pub(super) snapshot: Option<GitSnapshot>,
+    pub(super) snapshot: Option<std::sync::Arc<GitSnapshot>>,
     /// Shortened path of the repository when the session folder sits inside a larger one.
     pub(super) repository: Option<String>,
     /// When the working tree was last refreshed.

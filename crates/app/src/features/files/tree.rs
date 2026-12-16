@@ -196,11 +196,11 @@ struct Editing {
 struct GitState {
     /// `git status` paths are relative to this, not to the tree root.
     toplevel: Folder,
-    snapshot: GitSnapshot,
+    snapshot: std::sync::Arc<GitSnapshot>,
     /// The state of the other worktree a focused tab works in
     /// ([`FileTreeView::followed`]): the branch and count the footer shows.
     /// The tree's own marks stay the root's.
-    followed: Option<GitSnapshot>,
+    followed: Option<std::sync::Arc<GitSnapshot>>,
 }
 
 impl GitState {
@@ -980,15 +980,15 @@ impl FileTreeView {
 
     fn git_job(&self) -> impl Future<Output = Option<GitState>> + Send + 'static + use<> {
         let root = self.root.clone();
-        let toplevel = self
-            .git
-            .as_ref()
-            .and_then(|g| g.as_ref())
-            .map(|g| g.toplevel.clone());
+        let previous = self.git.as_ref().and_then(|g| g.as_ref()).cloned();
         let followed = self.followed.clone();
         async move {
-            let toplevel = toplevel.or_else(|| show_toplevel(&root))?;
-            let snapshot = crate::features::git::snapshot(&Folder::here(&root))?;
+            let (toplevel, snapshot) = git::observe(&Folder::here(root), None)?;
+            let snapshot = snapshot.or_else(|| {
+                previous
+                    .filter(|old| old.toplevel == toplevel && !old.snapshot.files.is_empty())
+                    .map(|old| old.snapshot)
+            })?;
             let followed = followed.and_then(|tree| crate::features::git::snapshot(&tree));
             Some(GitState {
                 toplevel,
@@ -2618,10 +2618,6 @@ fn paths(state: &GitState) -> Vec<&str> {
         .iter()
         .map(|f| f.path.as_str())
         .collect()
-}
-
-fn show_toplevel(root: &Path) -> Option<Folder> {
-    crate::features::git::toplevel(&Folder::here(root))
 }
 
 /// What a click on a tree row does, by click count.

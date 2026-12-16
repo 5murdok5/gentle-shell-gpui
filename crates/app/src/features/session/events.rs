@@ -251,8 +251,8 @@ impl SessionView {
             }
         }
         if effects.settled {
-            // Always once at turn end, whatever the tool calls scheduled.
-            self.refresh_git(cx);
+            // A read started before this turn ended may not include its last edits.
+            self.refresh_git_after(Some(Instant::now()), cx);
         } else if effects.files_touched {
             self.refresh_git_soon(cx);
         }
@@ -751,6 +751,10 @@ impl SessionView {
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_after(None, cx);
+    }
+
+    fn refresh_git_after(&mut self, after: Option<Instant>, cx: &mut Context<Self>) {
         // This computer's folder isn't the remote agent's: its own folder
         // there, when its machine runs git, else nothing.
         let cwd = match &self.remote {
@@ -761,20 +765,29 @@ impl SessionView {
             },
         };
         self.git.seq += 1;
+        let seq = self.git.seq;
         self.git.at = Some(Instant::now());
         cx.spawn(async move |this, cx| {
-            let (snapshot, repository) = cx
+            let observed = cx
                 .background_executor()
                 .spawn(async move {
-                    let snapshot = git::snapshot(&cwd);
-                    let repository = snapshot
-                        .as_ref()
-                        .and_then(|_| git::toplevel(&cwd))
-                        .and_then(|top| git::repository_path(&cwd, &top));
-                    (snapshot, repository)
+                    git::observe(&cwd, after)
+                        .map(|(top, snapshot)| (snapshot, git::repository_path(&cwd, &top)))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.git.seq != seq {
+                    return;
+                }
+                // Don't clear a known dirty badge on a failed refresh of this repository.
+                let (snapshot, repository) = observed
+                    .map(|(snapshot, repository)| {
+                        let previous = this.git.snapshot.take().filter(|old| {
+                            repository == this.git.repository && !old.files.is_empty()
+                        });
+                        (snapshot.or(previous), repository)
+                    })
+                    .unwrap_or_default();
                 this.git.snapshot = snapshot;
                 this.git.repository = repository;
                 cx.notify();
@@ -791,7 +804,7 @@ impl SessionView {
         }
         let wait = git_refresh_wait(self.git.at.map(|at| at.elapsed()));
         if wait.is_zero() {
-            self.refresh_git(cx);
+            self.refresh_git_after(Some(Instant::now()), cx);
             return;
         }
         self.git.scheduled = true;
@@ -802,7 +815,7 @@ impl SessionView {
                 this.git.scheduled = false;
                 // A refresh since (the turn ended) already covered it.
                 if this.git.seq == seq {
-                    this.refresh_git(cx);
+                    this.refresh_git_after(Some(Instant::now()), cx);
                 }
             });
         })
