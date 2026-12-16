@@ -56,13 +56,14 @@ pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The message picked to edit: its queue, its place in that queue and its
-/// text, to find it again among what `clear_queue` returns.
+/// The message picked to edit: its queue, its place in that queue and that
+/// queue's texts as shown, to find it again among what `clear_queue`
+/// returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditTarget {
     kind: QueueKind,
     index: usize,
-    text: String,
+    shown: Vec<String>,
 }
 
 impl EditTarget {
@@ -73,10 +74,15 @@ impl EditTarget {
             .iter()
             .filter(|message| message.kind == picked.kind)
             .count();
+        let shown = queue
+            .iter()
+            .filter(|message| message.kind == picked.kind)
+            .map(|message| message.text.clone())
+            .collect();
         Some(Self {
             kind: picked.kind,
             index,
-            text: picked.text.clone(),
+            shown,
         })
     }
 }
@@ -99,16 +105,31 @@ pub struct QueueEdit {
 /// ended nothing is sent unasked: every returned text goes to the composer,
 /// the edited one first.
 pub fn split_for_edit(returned: &[QueuedMessage], target: &EditTarget, running: bool) -> QueueEdit {
-    // Pi delivers from the front of each queue, so the picked message can
-    // only have moved up: the last match at or before its index is it.
-    let position = returned
+    // Pi delivers from the front of each queue and queues new ones at its
+    // end: what returns of the picked queue is the shown one less its first
+    // `delivered`, then anything queued since. The fewest that fit (all of
+    // them always do) tell whether the picked message is still there, and
+    // where; an equal text left behind is not taken for it.
+    let same_kind: Vec<usize> = returned
         .iter()
         .enumerate()
         .filter(|(_, message)| message.kind == target.kind)
-        .take(target.index + 1)
-        .filter(|(_, message)| message.text == target.text)
-        .last()
-        .map(|(position, _)| position);
+        .map(|(position, _)| position)
+        .collect();
+    let delivered = (0..=target.shown.len())
+        .find(|&delivered| {
+            let left = &target.shown[delivered..];
+            left.len() <= same_kind.len()
+                && left
+                    .iter()
+                    .zip(&same_kind)
+                    .all(|(text, &position)| returned[position].text == *text)
+        })
+        .unwrap_or(target.shown.len());
+    let position = target
+        .index
+        .checked_sub(delivered)
+        .and_then(|index| same_kind.get(index).copied());
     let edited = position.map(|position| returned[position].text.clone());
     let others = returned
         .iter()
@@ -163,6 +184,36 @@ mod tests {
                 found: true,
             }
         );
+    }
+
+    /// An equal text left behind is not the picked message: Pi delivers from
+    /// the front, so with `[x, x]` the first one delivered leaves the second.
+    #[test]
+    fn a_delivered_message_is_not_taken_for_an_equal_one_left() {
+        let target = EditTarget::at(&[steer("x"), steer("x")], 0).unwrap();
+        assert_eq!(
+            split_for_edit(&[steer("x")], &target, true),
+            QueueEdit {
+                composer: Vec::new(),
+                requeue: vec![steer("x")],
+                found: false,
+            }
+        );
+        // Nothing delivered: the first one is the picked one.
+        assert_eq!(
+            split_for_edit(&[steer("x"), steer("x")], &target, true),
+            QueueEdit {
+                composer: vec!["x".into()],
+                requeue: vec![steer("x")],
+                found: true,
+            }
+        );
+        // One delivered ahead of the picked one: it moved up one place.
+        let target = EditTarget::at(&[follow("x"), follow("x"), follow("x")], 1).unwrap();
+        let edit = split_for_edit(&[follow("x"), follow("x")], &target, true);
+        assert_eq!(edit.composer, vec!["x".to_string()]);
+        assert_eq!(edit.requeue, vec![follow("x")]);
+        assert!(edit.found, "{edit:?}");
     }
 
     /// A message queued after the click is queued again, not edited.
@@ -222,7 +273,7 @@ mod tests {
             EditTarget {
                 kind: QueueKind::FollowUp,
                 index: 0,
-                text: "b".into()
+                shown: vec!["b".into()]
             }
         );
         assert_eq!(EditTarget::at(&queue, 3), None);

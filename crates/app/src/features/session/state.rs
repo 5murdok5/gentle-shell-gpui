@@ -370,6 +370,9 @@ pub(super) struct ExtensionUi {
     pub(super) rate_limits: BTreeMap<String, view::RateLimit>,
 }
 
+/// A message sent while an edit waits: its text and images.
+pub(super) type HeldSend = (String, Vec<super::attachments::Attachment>);
+
 /// What the agent is doing besides the conversation: its phase, queued
 /// messages, background jobs and helpers.
 #[derive(Default)]
@@ -377,6 +380,10 @@ pub(super) struct TurnActivity {
     pub(super) phase: Option<&'static str>,
     /// Messages waiting behind the turn (`queue_update`), in delivery order.
     pub(super) queue: Vec<gentle_core::message_queue::QueuedMessage>,
+    /// While an edit waits for `clear_queue` from the backend it asked: the
+    /// messages sent meanwhile, held until the edit has queued the others
+    /// again so they queue behind them.
+    pub(super) held: Option<(WeakLink, Vec<HeldSend>)>,
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
