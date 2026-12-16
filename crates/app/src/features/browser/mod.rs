@@ -923,6 +923,10 @@ impl BrowserPanel {
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
         if self.driven != driven {
             self.driven = driven;
+            // An agent takes the page: what the user was typing doesn't apply.
+            if driven {
+                self.editing = None;
+            }
             self.surface
                 .update(cx, |surface, cx| surface.set_live(driven, cx));
             cx.notify();
@@ -963,7 +967,7 @@ impl BrowserPanel {
             });
         });
         let enter = cx.subscribe(&input, |this, input, event, cx| match event {
-            InputEvent::PressEnter { .. } => {
+            InputEvent::PressEnter { .. } if !this.driven => {
                 match address_url(&input.read(cx).value()) {
                     Some(url) => {
                         this.editing = None;

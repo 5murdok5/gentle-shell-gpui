@@ -388,14 +388,18 @@ pub fn typed_address(text: &str) -> Option<String> {
         Some(rest) => {
             let (ip, port) = rest.split_once(']')?;
             ip.parse::<std::net::Ipv6Addr>().ok()?;
-            (authority, port.strip_prefix(':'))
+            let port = match port {
+                "" => None,
+                port => Some(port.strip_prefix(':')?),
+            };
+            (authority, port)
         }
         None => match authority.split_once(':') {
             Some((host, port)) => (host, Some(port)),
             None => (authority, None),
         },
     };
-    if port.is_some_and(|port| port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit())) {
+    if port.is_some_and(|port| port.parse::<u16>().is_err() || port.starts_with('+')) {
         return None;
     }
     let host = host.to_ascii_lowercase();
@@ -581,6 +585,10 @@ mod tests {
             "https://",
             "--flag",
             "-x.com",
+            "[::1]x",
+            "localhost:99999",
+            "localhost:",
+            "localhost:+80",
         ] {
             assert_eq!(typed_address(bad), None, "{bad}");
         }
