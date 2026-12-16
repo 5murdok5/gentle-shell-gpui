@@ -1082,6 +1082,17 @@ impl Workspace {
             tree.select_sidebar_tool(git, window, cx);
             tree.set_visible(visible, cx);
         });
+        cx.subscribe(
+            &view,
+            |this, tree, read: &crate::features::git::Observation, cx| {
+                if this.sidebar.as_ref() == Some(&tree) {
+                    for session in this.sessions() {
+                        session.update(cx, |tab, cx| tab.observe_sidebar_git(read, cx));
+                    }
+                }
+            },
+        )
+        .detach();
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;

@@ -808,10 +808,14 @@ impl SessionView {
         )
     }
 
+    pub(crate) fn review_count(&self) -> Option<usize> {
+        Some(self.git.snapshot()?.files.len())
+    }
+
     /// The working tree's changes: the `±` icon with the file count in
     /// amber, as on the sidebar's Changes tab; a click opens the review.
     fn render_changes_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let files = self.git.snapshot.as_ref()?.files.len();
+        let files = self.review_count()?;
         if files == 0 {
             return None;
         }

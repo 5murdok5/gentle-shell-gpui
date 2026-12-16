@@ -48,15 +48,15 @@ impl Pool {
             .insert((root, scope), release);
     }
 
-    /// A write during a scan needs a successor. All writes before that
-    /// successor actually starts share it. Readers never queue a successor.
+    /// A freshness barrier after a scan started needs a successor. Requests
+    /// arriving before that successor starts share it and its start time.
     pub(super) fn read(
         &self,
         root: Worktree,
         scope: Folder,
         after: Option<Instant>,
         scan: impl FnOnce() -> Answer,
-    ) -> Answer {
+    ) -> (Instant, Answer) {
         let key = (root, scope);
         let flight = {
             let mut state = self.state.lock().unwrap();
@@ -73,7 +73,7 @@ impl Pool {
             }
             joined
         };
-        flight
+        let answer = flight
             .answer
             .get_or_init(|| {
                 let mut state = self.state.lock().unwrap();
@@ -90,7 +90,11 @@ impl Pool {
                 };
                 scan()
             })
-            .clone()
+            .clone();
+        (
+            *flight.started.get().expect("a completed scan has started"),
+            answer,
+        )
     }
 }
 
@@ -154,6 +158,7 @@ mod tests {
                                 files: vec![],
                             }))
                         })
+                        .1
                         .unwrap();
                     assert_eq!(snapshot.branch.as_deref(), path.to_str());
                 });
@@ -177,7 +182,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(100));
                     None
                 });
-                assert!(first.is_none());
+                assert!(first.1.is_none());
             });
             for _ in 0..3 {
                 threads.spawn(|| {
@@ -186,7 +191,7 @@ mod tests {
                         scans.fetch_add(1, Ordering::SeqCst);
                         Some(Arc::default())
                     });
-                    assert!(next.is_some());
+                    assert!(next.1.is_some());
                 });
             }
         });
@@ -200,10 +205,11 @@ mod tests {
         let key = Worktree(path.clone(), Some(Backend::Local));
         assert!(
             pool.read(key.clone(), path.clone(), None, || None)
+                .1
                 .is_none()
         );
         assert_eq!(
-            pool.read(key, path, None, || Some(Arc::default())),
+            pool.read(key, path, None, || Some(Arc::default())).1,
             Some(Arc::default())
         );
     }

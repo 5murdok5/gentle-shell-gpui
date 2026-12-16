@@ -43,7 +43,8 @@ pub use refs::{
 };
 #[cfg(test)]
 pub(crate) use snapshot::hold_inventory;
-pub use snapshot::{observe, snapshot};
+pub use snapshot::snapshot;
+pub(crate) use snapshot::{Observation, observe};
 
 /// A read: git's output when it succeeded. On another machine, not when
 /// its output was cut: the parsers would take part of it for all of it.
