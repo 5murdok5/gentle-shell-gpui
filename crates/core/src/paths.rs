@@ -23,12 +23,17 @@ pub enum ShellKind {
 
 impl ShellKind {
     /// The Windows shell a `program` starts as: cmd when its name is
-    /// `cmd` (`COMSPEC`'s usual value), PowerShell for any other.
+    /// `cmd` (`COMSPEC`'s usual value), a POSIX shell when it is `bash`,
+    /// `sh`, `zsh`, `ksh` or `ash` (Git Bash or MSYS2 set so), PowerShell for
+    /// any other.
     pub fn windows_program(program: &str) -> Self {
         let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
         let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let posix = ["bash", "sh", "zsh", "ksh", "ash"];
         if stem.eq_ignore_ascii_case("cmd") {
             Self::Cmd
+        } else if posix.iter().any(|shell| stem.eq_ignore_ascii_case(shell)) {
+            Self::Posix
         } else {
             Self::PowerShell
         }
@@ -317,9 +322,34 @@ mod tests {
             "pwsh.exe",
             "pwsh",
             r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "nu.exe",
         ] {
             assert_eq!(ShellKind::windows_program(program), PowerShell, "{program}");
         }
+    }
+
+    /// A POSIX shell set as COMSPEC (Git Bash, MSYS2) reads paths as one:
+    /// a dropped name gets the POSIX escaping, not PowerShell's.
+    #[test]
+    fn a_posix_shell_on_windows_is_a_posix_shell() {
+        for program in [
+            "bash.exe",
+            "bash",
+            "sh.exe",
+            "zsh",
+            "ksh.exe",
+            "ash",
+            r"C:\Program Files\Git\bin\BASH.exe",
+        ] {
+            assert_eq!(ShellKind::windows_program(program), Posix, "{program}");
+        }
+        assert_eq!(
+            shell_path(
+                "/tmp/My Project/it's.md",
+                ShellKind::windows_program("bash.exe")
+            ),
+            "'/tmp/My Project/it'\\''s.md'"
+        );
     }
 
     /// PowerShell reads U+2018, U+2019, U+201A and U+201B as single quotes
