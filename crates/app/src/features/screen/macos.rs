@@ -256,19 +256,47 @@ pub fn input_ready() -> Result<(), String> {
     }
 }
 
-pub fn focus(w: &Window) -> Result<(), String> {
+/// Bring `w`'s app forward and wait until `w` is in front; `w` as it is
+/// then (a window manager may have moved it).
+pub fn focus(w: &Window) -> Result<Window, String> {
     use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
-    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    use objc2_app_kit::{
+        NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
+    };
 
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)
         .ok_or("the window's app is gone")?;
-    // Already in front: activating again would make the next click only
+    // The window server reorders the windows a few frames after the app
+    // reads as active (about 30 ms here): a click before that lands on the
+    // window that was over it, and the app never sees it. So input waits
+    // until no other app's window covers `w`. Windows of apps that aren't
+    // regular (a window manager's focus border, an overlay) take no clicks
+    // and stay over it, so they don't count.
+    let regular = |pid: u32| {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)
+            .is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+    };
+    let in_front = || {
+        let list = windows().ok()?;
+        // Only the windows above it matter: ask about their apps alone.
+        let at = list.iter().position(|other| other.id == w.id)?;
+        let list: Vec<Window> = list
+            .into_iter()
+            .take(at + 1)
+            .filter(|other| other.pid == w.pid || regular(other.pid))
+            .collect();
+        gentle_core::screen::in_front(&list, w.id).cloned()
+    };
+    // Already active: activating again would make the next click only
     // bring its window forward in some apps.
     if app.isActive() {
-        return Ok(());
+        if let Some(now) = in_front() {
+            return Ok(now);
+        }
+    } else {
+        #[allow(deprecated)]
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     }
-    #[allow(deprecated)]
-    app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     // Activation is only a request. NSRunningApplication caches isActive
     // until the main run loop turns in a common mode. This CLI runs on the
     // main thread without an event loop, so run it briefly between checks
@@ -280,8 +308,10 @@ pub fn focus(w: &Window) -> Result<(), String> {
             Duration::from_millis(5),
             false,
         );
-        if app.isActive() {
-            return Ok(());
+        if app.isActive()
+            && let Some(now) = in_front()
+        {
+            return Ok(now);
         }
     }
     Err(super::FOCUS_FAILED.into())

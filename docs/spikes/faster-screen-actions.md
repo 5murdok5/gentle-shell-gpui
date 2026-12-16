@@ -55,3 +55,23 @@ They compile only on their own systems; CI checks them. By reading:
 
 - **Windows**: typing was already one `SendInput` call for the whole text and clicks one call with no pauses. The fixed 100 ms after `SetForegroundWindow` became a check every 10 ms (up to a second); captures go from the GDI bitmap to RGB without a PNG round trip; `quit` posts `WM_CLOSE` to the process tree's windows (what `taskkill /T` did) instead of spawning `taskkill`; a window id is checked alone (`IsWindow`, top level, listed).
 - **Linux (X11)**: the fixed 100 ms after asking for `_NET_ACTIVE_WINDOW` became a check every 10 ms (up to a second); characters the keymap lacks are mapped onto spare keycodes a run at a time, with one 50 ms wait per run instead of per character; captures skip the PNG round trip; `quit` is `kill(2)`; a window id is read alone (after checking it's in the client list).
+
+## The first click after bringing an app forward (S9)
+
+Reported from a live run on `main`: with TextEdit in front, `click` on Calculator's 7 and then + answered `done`, but the display kept its previous value.
+
+**Cause.** `focus` returned as soon as `NSRunningApplication.isActive` was true, but the window server reorders the windows later. Traced here (Calculator covered by another launched app's window, then activated): `isActive` true at 4–5 ms, the other window still over Calculator until 31–35 ms (with or without CPU load). A click sent in between lands on the window that was over it; that app comes forward again, so the next call has to activate Calculator again and can lose its click the same way. `main` only got away with it through its fixed 72 ms before the press, which a slower reorder (the live run) outlasts.
+
+**Fix.** Input waits, up to the same second, until the app is active *and* no other app's window overlaps the target above it in the window list (`gentle_core::screen::in_front`, tested). Windows of apps that aren't regular don't count: OmniWM's focus border sits over the focused window at layer 0 and passes clicks through. The input uses the window's place as read then. Windows and Linux got the same condition (foreground process / `_NET_ACTIVE_WINDOW`, plus the stacking order), by reading: `SetForegroundWindow` and a window manager's activation can both precede the raise; not run there.
+
+**Evidence** (Calculator behind a launched Tk window or TextEdit, AC, the other app brought forward, then 7 + 1 = as separate calls; the display must read 8, or 7 for a single click):
+
+| Build | Lost clicks |
+| --- | --- |
+| `main` | 0 of 6: its 72 ms outlast the reorder on this machine |
+| Faster waits without the fix, press 0–10 ms after `isActive` | 4 of 6 single clicks lost (display 0, Calculator no longer in front) |
+| Faster waits without the fix, as shipped (25 ms) | 1 of 6 (the 7 lost: `0+1 = 1`) |
+| With the fix, press 10 ms after it | 0 of 4 |
+| With the fix, as shipped | 0 of 8 |
+
+When the app is already in front the check costs one window-list read (1–5 ms).

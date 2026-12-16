@@ -223,6 +223,26 @@ pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>
     false
 }
 
+/// Window `id` from `windows` (frontmost first) once a click at its place
+/// would reach it: no window of another process listed before it overlaps
+/// it. An app the OS already calls active still has its windows reordered
+/// a few frames later, and a click sent before that lands on the window
+/// that was over it.
+pub fn in_front(windows: &[Window], id: u64) -> Option<&Window> {
+    let at = windows.iter().position(|w| w.id == id)?;
+    let target = &windows[at];
+    let overlaps = |w: &Window| {
+        w.x < target.x + target.width
+            && target.x < w.x + w.width
+            && w.y < target.y + target.height
+            && target.y < w.y + w.height
+    };
+    windows[..at]
+        .iter()
+        .all(|w| w.pid == target.pid || !overlaps(w))
+        .then_some(target)
+}
+
 /// The window `windows` names by app (case-insensitive substring of the
 /// app's name) or pid: the first one listed, which is the frontmost.
 pub fn pick<'a>(windows: &'a [Window], app: Option<&str>, pid: Option<u32>) -> Option<&'a Window> {
@@ -1108,6 +1128,34 @@ mod tests {
         assert!(!may_drive(500, &[], parent));
         // A loop in a broken process table ends.
         assert!(!may_drive(7, &[100], |p| Some(p + 1)));
+    }
+
+    #[test]
+    fn a_window_is_in_front_once_no_other_app_covers_it() {
+        let w = |id, pid, x, y, width, height| Window {
+            id,
+            pid,
+            app: String::new(),
+            title: String::new(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let target = w(1, 10, 100., 100., 200., 300.);
+        // Another app's window over it: not yet.
+        let cover = w(2, 20, 0., 0., 400., 400.);
+        assert_eq!(in_front(&[cover.clone(), target.clone()], 1), None);
+        // Reordered: in front, as it is now.
+        assert_eq!(in_front(&[target.clone(), cover.clone()], 1), Some(&target));
+        // Windows above it that don't overlap it, or are its own app's.
+        let beside = w(3, 20, 300., 100., 100., 100.);
+        let own = w(4, 10, 0., 0., 400., 400.);
+        assert_eq!(in_front(&[beside, own, target.clone()], 1), Some(&target));
+        // Overlapping by a single point's width still covers.
+        let corner = w(5, 30, 299., 399., 50., 50.);
+        assert_eq!(in_front(&[corner, target.clone()], 1), None);
+        assert_eq!(in_front(&[target], 9), None);
     }
 
     #[test]
