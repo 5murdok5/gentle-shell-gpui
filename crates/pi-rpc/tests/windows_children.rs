@@ -65,6 +65,38 @@ fn app_with_children() {
     std::process::exit(0);
 }
 
+#[test]
+fn closing_a_private_job_stops_descendants_of_an_exited_launcher() {
+    use std::io::Write as _;
+
+    let mut shell = pi_rpc::command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$null = [Console]::ReadLine(); (Start-Process ping -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru).Id",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let job = pi_rpc::child_job(&shell).unwrap();
+    shell.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(shell.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid = line.trim().parse().unwrap();
+    assert!(shell.wait().unwrap().success());
+    assert!(running(pid));
+    drop(job);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!running(pid), "grandchild outlived the command's job");
+}
+
 fn running(pid: u32) -> bool {
     use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows::Win32::System::Threading::{

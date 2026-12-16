@@ -489,6 +489,14 @@ struct SidebarDrag {
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
 }
 
+struct SidebarGitCheck {
+    source: crate::features::git::Folder,
+    next: Option<(
+        crate::features::git::Observation,
+        Vec<crate::features::git::Folder>,
+    )>,
+}
+
 impl SidebarDrag {
     fn new(side: Side, owner: gpui::EntityId, revision: u64) -> Self {
         Self {
@@ -1082,6 +1090,45 @@ impl Workspace {
             tree.select_sidebar_tool(git, window, cx);
             tree.set_visible(visible, cx);
         });
+        // One running verification and at most one successor per source.
+        let checks = Rc::new(std::cell::RefCell::new(Vec::<SidebarGitCheck>::new()));
+        cx.subscribe(
+            &view,
+            move |this, tree, read: &crate::features::git::Observation, cx| {
+                if this.sidebar.as_ref() != Some(&tree) {
+                    return;
+                }
+                let mut folders = Vec::new();
+                for session in this.sessions() {
+                    session.update(cx, |tab, cx| {
+                        tab.observe_sidebar_git(read, cx);
+                        if let Some(cwd) = tab.sidebar_git_candidate(read, cx)
+                            && !folders.contains(&cwd)
+                        {
+                            folders.push(cwd);
+                        }
+                    });
+                }
+                let mut pending = checks.borrow_mut();
+                if let Some(active) = pending.iter_mut().find(|check| check.source == read.cwd) {
+                    active.next = Some((read.clone(), folders));
+                } else if !folders.is_empty() {
+                    pending.push(SidebarGitCheck {
+                        source: read.cwd.clone(),
+                        next: None,
+                    });
+                    drop(pending);
+                    this.verify_sidebar_git(
+                        tree.entity_id(),
+                        read.clone(),
+                        folders,
+                        checks.clone(),
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
@@ -1094,6 +1141,75 @@ impl Workspace {
             self.ensure_sidebar_agents(window, cx);
         }
         cx.notify();
+    }
+
+    /// Resolve each distinct candidate once, off the UI thread, without
+    /// requesting another inventory. A subfolder may now be its own repo.
+    fn verify_sidebar_git(
+        &self,
+        tree: EntityId,
+        read: crate::features::git::Observation,
+        mut folders: Vec<crate::features::git::Folder>,
+        checks: Rc<std::cell::RefCell<Vec<SidebarGitCheck>>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let (read, folders) = cx
+                .background_executor()
+                .spawn(async move {
+                    folders.retain(|cwd| read.still_covers(cwd));
+                    (read, folders)
+                })
+                .await;
+            let next = {
+                let mut pending = checks.borrow_mut();
+                let Some(index) = pending.iter().position(|check| check.source == read.cwd) else {
+                    return;
+                };
+                let next = pending[index].next.take();
+                if next
+                    .as_ref()
+                    .is_none_or(|(_, candidates)| candidates.is_empty())
+                {
+                    pending.swap_remove(index);
+                }
+                next
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar.as_ref().is_none_or(|s| s.entity_id() != tree) {
+                    return;
+                }
+                // Never reuse a folder check for a newer observation. The
+                // folder can become a nested repo between the two polls.
+                if let Some((newer, candidates)) = &next {
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    this.verify_sidebar_git(tree, newer.clone(), candidates.clone(), checks, cx);
+                    if !read.same_inventory(newer) {
+                        return;
+                    }
+                }
+                if folders.is_empty() || !read.matches_backend(&read.cwd) {
+                    return;
+                }
+                for session in this.sessions() {
+                    let Some(cwd) = session.read(cx).sidebar_git_candidate(&read, cx) else {
+                        continue;
+                    };
+                    if folders.contains(&cwd)
+                        && next
+                            .as_ref()
+                            .is_none_or(|(_, candidates)| candidates.contains(&cwd))
+                    {
+                        let mut verified = read.clone();
+                        verified.cwd = cwd;
+                        session.update(cx, |tab, cx| tab.observe_sidebar_git(&verified, cx));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Point the sidebar's Changes and Branches at the focused tab's folder
