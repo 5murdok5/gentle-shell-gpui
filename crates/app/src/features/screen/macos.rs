@@ -24,6 +24,9 @@ use core_graphics::window::{
 };
 use gentle_core::screen::{Button, Chord, Key, Window};
 
+#[path = "macos_background.rs"]
+mod background;
+
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
@@ -169,6 +172,10 @@ pub fn focus(w: &Window) -> Result<(), String> {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     use std::time::Duration;
 
+    // Spike: the background path never brings the app forward.
+    if background::on() {
+        return Ok(());
+    }
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)
         .ok_or("the window's app is gone")?;
     // Already in front: activating again would make the next click only
@@ -209,6 +216,9 @@ fn post(event: Result<CGEvent, ()>) -> Result<(), String> {
 }
 
 pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<(), String> {
+    if background::on() {
+        return background::click(w, x, y, button, count);
+    }
     let at = CGPoint::new(w.x + x, w.y + y);
     let (down, up, which) = match button {
         Button::Left => (
@@ -249,7 +259,10 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
     Ok(())
 }
 
-pub fn type_text(_w: &Window, text: &str) -> Result<(), String> {
+pub fn type_text(w: &Window, text: &str) -> Result<(), String> {
+    if background::on() {
+        return background::type_text(w, text);
+    }
     // Each character rides on a key event of its own: apps that read keys
     // (not text) take only the first character of a longer string.
     let mut buf = [0u16; 2];
@@ -265,7 +278,10 @@ pub fn type_text(_w: &Window, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn key(_w: &Window, chord: &Chord) -> Result<(), String> {
+pub fn key(w: &Window, chord: &Chord) -> Result<(), String> {
+    if background::on() {
+        return background::key(w, chord);
+    }
     let code = keycode(chord.key).ok_or_else(|| format!("no key for {:?} here", chord.key))?;
     let m = chord.modifiers;
     let mut flags = CGEventFlags::empty();
@@ -301,6 +317,9 @@ pub fn key(_w: &Window, chord: &Chord) -> Result<(), String> {
 }
 
 pub fn scroll(w: &Window, x: f64, y: f64, dy: f64) -> Result<(), String> {
+    if background::on() {
+        return background::scroll(w, x, y, dy);
+    }
     post(CGEvent::new_mouse_event(
         source()?,
         CGEventType::MouseMoved,
