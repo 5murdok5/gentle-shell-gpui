@@ -1210,6 +1210,7 @@
   "session.picker.no_models_match": "Ningún modelo coincide.",
   "session.picker.no_models_yet": "Todavía no hay modelos. Inicia sesión en un proveedor.",
   "session.picker.no_reasoning_levels": "El modelo actual no ofrece niveles de esfuerzo de razonamiento.",
+  "session.picker.price": "Precio por millón de tokens: entrada / salida",
   "session.picker.reasoning": "razonamiento",
   "session.picker.sign_in_another": "Iniciar sesión en otro proveedor…",
   "session.picker.sign_in_provider": "Iniciar sesión en un proveedor…",

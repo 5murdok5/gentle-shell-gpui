@@ -1210,6 +1210,7 @@
   "session.picker.no_models_match": "No models match.",
   "session.picker.no_models_yet": "No models yet. Sign in to a provider.",
   "session.picker.no_reasoning_levels": "The current model does not offer reasoning effort levels.",
+  "session.picker.price": "Price per million tokens: input / output",
   "session.picker.reasoning": "reasoning",
   "session.picker.sign_in_another": "Sign in to another provider…",
   "session.picker.sign_in_provider": "Sign in to a provider…",
