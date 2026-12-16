@@ -571,15 +571,29 @@ fn strokes(glyph: Glyph, cell: Size<Pixels>) -> Vec<Stroke> {
 fn bounds(block: Block, cell: Size<Pixels>) -> Bounds<Pixels> {
     let (width, height) = (f32::from(cell.width), f32::from(cell.height));
     let side = |part: f32, whole: f32| {
-        px(if part < 1. {
+        if part < 1. {
             (part * whole).round().max(1.)
         } else {
             whole
+        }
+    };
+    // A side that reaches the cell's edge starts where its whole pixels
+    // end there, so the parts of a block meet on one pixel in a cell of
+    // odd size, which has no exact middle.
+    let start = |at: f32, end: f32, whole: f32, side: f32| {
+        px(if end >= 1. {
+            whole - side
+        } else {
+            (at * whole).round()
         })
     };
+    let (side_x, side_y) = (side(block.width, width), side(block.height, height));
     Bounds::new(
-        point(px(block.x * width), px(block.y * height)),
-        size(side(block.width, width), side(block.height, height)),
+        point(
+            start(block.x, block.x + block.width, width, side_x),
+            start(block.y, block.y + block.height, height, side_y),
+        ),
+        size(px(side_x), px(side_y)),
     )
 }
 
@@ -645,6 +659,11 @@ mod tests {
     /// What a Block Element fills in an 8 x 16 cell: x, y, width, height
     /// and opacity of each of its fills.
     fn filled(c: char) -> Vec<(f32, f32, f32, f32, f32)> {
+        filled_in(c, cell())
+    }
+
+    /// What a Block Element fills in a cell of `cell` pixels.
+    fn filled_in(c: char, cell: Size<Pixels>) -> Vec<(f32, f32, f32, f32, f32)> {
         let Shape::Fill(fills) = shape(c).unwrap_or_else(|| panic!("{c} is not a Block Element"))
         else {
             panic!("{c} is not a Block Element");
@@ -653,7 +672,7 @@ mod tests {
             .iter()
             .filter(|block| block.width > 0.)
             .map(|block| {
-                let bounds = bounds(*block, cell());
+                let bounds = bounds(*block, cell);
                 (
                     f32::from(bounds.origin.x),
                     f32::from(bounds.origin.y),
@@ -823,5 +842,72 @@ mod tests {
         assert_eq!(filled('▀'), [(0., 0., 8., 8., 1.)]);
         assert_eq!(filled('▕'), [(7., 0., 1., 16., 1.)]);
         assert_eq!(filled('▚').len(), 2);
+    }
+
+    /// In a cell of odd size, as a font's cells often are, the parts of a
+    /// block meet, on one pixel at most: none is left out between two
+    /// halves (in a 9 px cell the left half ends at 5 and the right one
+    /// starts at 4), and a part that reaches the cell's edge reaches its
+    /// last pixel.
+    #[test]
+    fn block_elements_meet_in_a_cell_of_odd_size() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.001;
+        for cell in [size(px(9.), px(17.)), size(px(7.), px(15.))] {
+            let (width, height) = (f32::from(cell.width), f32::from(cell.height));
+            for code in 0x2580..=0x259F {
+                let c = char::from_u32(code).unwrap();
+                let Some(Shape::Fill(fills)) = shape(c) else {
+                    continue;
+                };
+                let pixels: Vec<_> = fills
+                    .iter()
+                    .filter(|block| block.width > 0.)
+                    .map(|block| (*block, bounds(*block, cell)))
+                    .collect();
+                // Every part against every other: a part that ends where
+                // another begins meets it, with no pixel left out between
+                // them and at most the one they share.
+                let meets = |end: Pixels, start: Pixels| {
+                    (-1.001..=0.001).contains(&(f32::from(start) - f32::from(end)))
+                };
+                for (a, a_px) in &pixels {
+                    for (b, b_px) in &pixels {
+                        if (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height) {
+                            continue;
+                        }
+                        if near(a.x + a.width, b.x) {
+                            assert!(
+                                meets(a_px.origin.x + a_px.size.width, b_px.origin.x),
+                                "{c} in {width} x {height}: {:?} and {:?} don't meet",
+                                a_px,
+                                b_px
+                            );
+                        }
+                        if near(a.y + a.height, b.y) {
+                            assert!(
+                                meets(a_px.origin.y + a_px.size.height, b_px.origin.y),
+                                "{c} in {width} x {height}: {:?} and {:?} don't meet",
+                                a_px,
+                                b_px
+                            );
+                        }
+                    }
+                }
+                for (block, px) in pixels {
+                    if near(block.x, 0.) {
+                        assert_eq!(f32::from(px.origin.x), 0., "{c}");
+                    }
+                    if near(block.y, 0.) {
+                        assert_eq!(f32::from(px.origin.y), 0., "{c}");
+                    }
+                    if near(block.x + block.width, 1.) {
+                        assert!(near(f32::from(px.origin.x + px.size.width), width), "{c}");
+                    }
+                    if near(block.y + block.height, 1.) {
+                        assert!(near(f32::from(px.origin.y + px.size.height), height), "{c}");
+                    }
+                }
+            }
+        }
     }
 }
