@@ -1319,13 +1319,14 @@ impl TerminalView {
         // dropped images are. They share the pane's image budget with the
         // engine's images: past the count, and over it, the oldest go.
         let bytes = |image: &PastedImage| image.image.width * image.image.height * 4;
-        let over = pasted.len().saturating_sub(MAX_PASTED_IMAGES);
         let mut images = self.images.borrow_mut();
         // An engine image's arrival since may have let pictures go.
         let evicted = std::mem::take(&mut images.pasted_evicted);
         images
             .dropped
             .extend(pasted.drain(..evicted).map(|image| image.image.image));
+        // Counted once they are gone, so they are not counted twice.
+        let over = pasted.len().saturating_sub(MAX_PASTED_IMAGES);
         images.pasted_removed(over, pasted[..over].iter().map(bytes).sum());
         // Only the pictures just saved are new to the count.
         let new_sizes: Vec<usize> = pasted[pasted.len() - new_count..]
@@ -3238,6 +3239,58 @@ mod tests {
         });
         assert_eq!(pngs, bound + 5, "every PNG stays for the shell");
         assert_eq!(kept, textures[5..], "only the newest pictures are kept");
+    }
+
+    /// An engine image's arrival can let the oldest pasted picture go, and
+    /// that eviction is pending until a frame. A save in between counts
+    /// only the pictures that remain: the count stays full, the picture
+    /// the engine let go of is the only one to go, and the new one stays.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_save_after_an_engine_eviction_keeps_the_count_full(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, _, _subscription) = cat_view(cx);
+        cx.run_until_parked();
+        let bound = super::paste::MAX_PASTED_IMAGES;
+        let mut textures = Vec::new();
+        for n in 0..bound {
+            let saved = saved_image(&format!("/tmp/gentle-shell-image-full-{n}.png"));
+            textures.push(saved.saved[0].image.image.clone());
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.images_saved(saved, window, cx))
+            });
+        }
+        let (kept, freed, newest) = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                // What `ImageStore::keep` leaves when the budget makes the
+                // oldest pasted picture go: its eviction waits for the next
+                // frame.
+                view.images.borrow_mut().pasted_evicted = 1;
+                let saved = saved_image("/tmp/gentle-shell-image-new.png");
+                let newest = saved.saved[0].image.image.clone();
+                view.images_saved(saved, window, cx);
+                let kept: Vec<_> = view
+                    .pasted
+                    .borrow()
+                    .iter()
+                    .map(|image| image.image.image.clone())
+                    .collect();
+                let freed = view.images.borrow().dropped.clone();
+                (kept, freed, newest)
+            })
+        });
+        assert_eq!(kept.len(), bound, "the count stays full");
+        assert_eq!(kept.last(), Some(&newest), "the new picture stays");
+        assert_eq!(
+            kept[..bound - 1],
+            textures[1..],
+            "only the picture the engine let go of is gone"
+        );
+        assert!(
+            freed
+                .iter()
+                .all(|image| std::sync::Arc::ptr_eq(image, &textures[0])),
+            "only its texture is freed"
+        );
     }
 
     /// Where the frames paint the path of the pasted image image, once it
