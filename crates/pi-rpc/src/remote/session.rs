@@ -58,8 +58,13 @@ struct Link {
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
     history_paging: bool,
-    /// A record was dropped since the last snapshot: the next one says so.
+    /// A record was dropped and the tab has not been told: the next
+    /// snapshot says so.
     dropped: bool,
+    /// A resync's detach is not answered yet: until its `detached`, the
+    /// attachment it ended may still send (the host sends nothing of it
+    /// after that answer).
+    stale: bool,
     attachment: u64,
     pending: HashMap<String, async_channel::Sender<Response>>,
 }
@@ -70,6 +75,7 @@ impl Link {
     fn disconnect(&mut self) -> Option<Arc<Connection>> {
         self.attachment = self.attachment.wrapping_add(1);
         self.snapshot = false;
+        self.stale = false;
         self.history_paging = false;
         self.pending.clear();
         self.connection.take()
@@ -169,11 +175,13 @@ impl RemoteSession {
                     }
                     self.record(&mut link, question);
                 }
-                if link.following && std::mem::take(&mut link.dropped) {
+                // Not if the snapshot was itself dropped for a resync.
+                if link.following && link.snapshot && std::mem::take(&mut link.dropped) {
                     self.emit(&mut link, Incoming::Event(json!({"type": RECORD_DROPPED})));
                 }
             }
             Some("error") => self.refused(&mut link, message),
+            Some("detached") if link.stale => link.stale = false,
             // A detach names the session, not the attachment. Before the new
             // snapshot it may still belong to the previous attachment.
             _ if !link.snapshot => {}
@@ -210,14 +218,15 @@ impl RemoteSession {
     /// The host refused a message: a request's caller gets the reason; a
     /// refused attach ends the session here. A record the host dropped for
     /// the line limit is not a refusal: once attached, the tab resyncs for
-    /// a fresh snapshot, and the ones after it, before that snapshot, are
-    /// covered by it too.
+    /// a fresh snapshot, which also covers the ones the ended attachment
+    /// sent before its `detached`. After that answer and before the
+    /// snapshot, it is the snapshot that did not fit: the attach failed.
     fn refused(&self, link: &mut Link, message: &Value) {
         let reason = message["message"].as_str().unwrap_or("refused").to_string();
         let Some(id) = message["id"].as_str() else {
-            if reason == wire::RECORD_TOO_LARGE && (link.snapshot || link.dropped) {
+            if reason == wire::RECORD_TOO_LARGE && (link.snapshot || link.stale) {
+                link.dropped = true;
                 if link.snapshot {
-                    link.dropped = true;
                     self.resync(link);
                 }
                 return;
@@ -271,7 +280,8 @@ impl RemoteSession {
 
     fn emit(&self, link: &mut Link, item: Incoming) {
         if self.incoming.len() >= TAB_BACKLOG {
-            // The next snapshot covers `item` too.
+            // The next snapshot covers `item` too, but not a warning.
+            link.dropped |= is_dropped_warning(&item);
             self.resync(link);
             return;
         }
@@ -297,12 +307,15 @@ impl RemoteSession {
             self.end_locked(link, "This tab stopped reading its session.".into());
             return;
         };
-        while queued.try_recv().is_ok() {}
+        while let Ok(item) = queued.try_recv() {
+            link.dropped |= is_dropped_warning(&item);
+        }
         if let Some(connection) = link.disconnect()
             && connection.send(&wire::detach(&self.session)).is_ok()
             && connection.send(&wire::paged_attach(&self.session)).is_ok()
         {
             link.connection = Some(connection);
+            link.stale = true;
             return;
         }
         let _ = self
@@ -381,6 +394,10 @@ impl RemoteSession {
         self.notify_detach(&link);
         link.disconnect();
     }
+}
+
+fn is_dropped_warning(item: &Incoming) -> bool {
+    matches!(item, Incoming::Event(event) if event["type"] == RECORD_DROPPED)
 }
 
 impl Drop for RemoteSession {

@@ -87,6 +87,10 @@ while IFS= read -r line; do
       printf '{"type":"message_update","content":"'
       cat oversized
       printf '"}\n' ;;
+    *'"type":"large-ask"'*)
+      printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"' "$tag"
+      cat oversized
+      printf '"}\n' ;;
     *'"type":"large-reply"'*)
       printf '{"type":"response","id":"%s","command":"large-reply","success":true,"data":"' "$id"
       cat oversized
@@ -2921,6 +2925,50 @@ fn a_tab_resyncs_past_a_dropped_giant_record_that_is_now_the_newest_message() {
         .unwrap();
     follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == "agent_start"));
     assert!(tab.following());
+}
+
+/// An open question over the line limit is in every snapshot of its
+/// session, so the tab's resync after it was dropped live can't succeed:
+/// the tab says why and stops instead of waiting for a snapshot.
+#[test]
+fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-ask");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    tab.attach(client.clone());
+    let mut seen = Vec::new();
+    let mut follow = |until: &dyn Fn(&Incoming) -> bool| loop {
+        if let Ok(item) = rx.try_recv() {
+            let done = until(&item);
+            seen.push(item);
+            if done {
+                return;
+            }
+            continue;
+        }
+        let message = plain::first_message(&client, Duration::from_secs(20))
+            .expect("the tab is waiting for its session");
+        if message["session"] == session {
+            tab.deliver(&message);
+        }
+    };
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == SNAPSHOT));
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "ask",
+            json!({"type":"large-ask","tag":"q1"}),
+        ))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Exited(_)));
+    assert!(matches!(&seen[seen.len() - 2],
+        Incoming::Stderr(why) if why == "The other machine refused this session: session record exceeds the relay line limit."));
+    assert!(!tab.following());
 }
 
 #[test]
