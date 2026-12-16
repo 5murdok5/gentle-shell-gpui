@@ -198,6 +198,8 @@ pub(super) struct ModelInfo {
     pub(super) reasoning: bool,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
+    /// `$input/$output` per million tokens; `None` without a price.
+    pub(super) price: Option<String>,
 }
 
 impl ModelInfo {
@@ -215,6 +217,12 @@ impl ModelInfo {
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
+            price: value["cost"]["input"].as_f64().and_then(|input| {
+                gentle_core::profiles::format_model_price(
+                    input,
+                    value["cost"]["output"].as_f64().unwrap_or(0.),
+                )
+            }),
         })
     }
 }
