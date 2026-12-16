@@ -10,8 +10,9 @@ use gentle_core::git::status::{GitSnapshot, parse_numstat, parse_status};
 use pi_rpc::file_cache::{FileCache, Stamp};
 
 use super::{
-    Folder, git,
+    Folder,
     observation::{Pool, Worktree},
+    passive::passive_git,
 };
 
 static INVENTORIES: LazyLock<Pool> = LazyLock::new(Pool::default);
@@ -87,7 +88,7 @@ impl Observation {
 /// A resolved root and a failed inventory are different from no repository.
 pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
     let requested = Instant::now();
-    let top = super::toplevel(cwd)?;
+    let top = super::toplevel_with(cwd, git)?;
     // A freshly initialized parent of a folder of projects can encompass
     // the whole workspace. Keep indexed and committed monorepos whole.
     let unindexed = if !cwd.is_remote() && top != *cwd {
@@ -121,6 +122,11 @@ pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observatio
         snapshot,
         backend,
     })
+}
+
+fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
+    let (code, stdout) = passive_git(cwd, args)?;
+    (code == 0).then_some(stdout)
 }
 
 fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
@@ -276,6 +282,23 @@ mod tests {
         std::fs::write(&path, "a\0b\n").unwrap();
         assert_eq!(count_lines_in(&cache, &path), None);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_distinguishes_head_from_a_filename() {
+        let Some(dir) = super::super::tests::stat_dirty_repo("head-file") else {
+            return;
+        };
+        std::fs::write(dir.join("HEAD"), "new\n").unwrap();
+        let result = snapshot(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
+        let snapshot = result.unwrap();
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .any(|f| f.path == "HEAD" && f.status == '?')
+        );
     }
 
     /// The Files tab polls `snapshot` every few seconds: it must not rewrite

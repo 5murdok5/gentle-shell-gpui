@@ -124,26 +124,28 @@ impl Drop for Release<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Barrier,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     #[test]
     fn thirty_tabs_share_one_inventory_per_tree_with_two_active_globally() {
         let pool = Pool::default();
-        let start = Barrier::new(30);
+        let gate = Mutex::new(());
+        let (started, running) = mpsc::channel();
         let runs = AtomicUsize::new(0);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         std::thread::scope(|threads| {
+            let hold = gate.lock().unwrap();
             for n in 0..30 {
                 let path = Folder::here(format!("tree-{}", n % 10));
                 let key = Worktree(path.clone(), Some(Backend::Local));
-                let (pool, start, runs, active, peak) = (&pool, &start, &runs, &active, &peak);
+                let (selected, joined) = mpsc::channel();
+                pool.release_on_request(key.clone(), path.clone(), selected);
+                let (pool, gate, runs, active, peak) = (&pool, &gate, &runs, &active, &peak);
+                let started = started.clone();
                 threads.spawn(move || {
-                    start.wait();
                     let snapshot = pool
                         .read(key, path.clone(), None, || {
                             runs.fetch_add(1, Ordering::SeqCst);
@@ -151,7 +153,8 @@ mod tests {
                                 active.fetch_add(1, Ordering::SeqCst) + 1,
                                 Ordering::SeqCst,
                             );
-                            std::thread::sleep(Duration::from_millis(100));
+                            started.send(()).unwrap();
+                            drop(gate.lock().unwrap());
                             active.fetch_sub(1, Ordering::SeqCst);
                             Some(Arc::new(GitSnapshot {
                                 branch: Some(path.display().to_string()),
@@ -162,7 +165,13 @@ mod tests {
                         .unwrap();
                     assert_eq!(snapshot.branch.as_deref(), path.to_str());
                 });
+                joined.recv_timeout(Duration::from_secs(10)).unwrap();
             }
+            // All callers picked flights; both slots must be in use before any scan finishes.
+            for _ in 0..2 {
+                running.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            drop(hold);
         });
         assert_eq!(runs.into_inner(), 10);
         assert_eq!(peak.into_inner(), 2);
@@ -173,27 +182,35 @@ mod tests {
         let pool = Pool::default();
         let path = Folder::here("repo");
         let key = Worktree(path.clone(), Some(Backend::Local));
-        let start = Barrier::new(4);
+        let gate = Mutex::new(());
+        let (started, running) = mpsc::channel();
         let scans = AtomicUsize::new(0);
         std::thread::scope(|threads| {
+            let hold = gate.lock().unwrap();
             threads.spawn(|| {
                 let first = pool.read(key.clone(), path.clone(), None, || {
-                    start.wait();
-                    std::thread::sleep(Duration::from_millis(100));
+                    started.send(()).unwrap();
+                    drop(gate.lock().unwrap());
                     None
                 });
                 assert!(first.1.is_none());
             });
+            running.recv_timeout(Duration::from_secs(10)).unwrap();
+            let after = Instant::now();
             for _ in 0..3 {
-                threads.spawn(|| {
-                    start.wait();
-                    let next = pool.read(key.clone(), path.clone(), Some(Instant::now()), || {
+                let (selected, joined) = mpsc::channel();
+                pool.release_on_request(key.clone(), path.clone(), selected);
+                let (pool, key, path, scans) = (&pool, key.clone(), path.clone(), &scans);
+                threads.spawn(move || {
+                    let next = pool.read(key, path, Some(after), || {
                         scans.fetch_add(1, Ordering::SeqCst);
                         Some(Arc::default())
                     });
                     assert!(next.1.is_some());
                 });
+                joined.recv_timeout(Duration::from_secs(10)).unwrap();
             }
+            drop(hold);
         });
         assert_eq!(scans.into_inner(), 1);
     }
