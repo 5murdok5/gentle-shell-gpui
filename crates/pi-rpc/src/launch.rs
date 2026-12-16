@@ -1231,35 +1231,41 @@ fn shell_variables(text: &str) -> Vec<(String, String)> {
     let first_branch = lines.iter().position(|line| opens_branch(line));
     let mut variables: Vec<(String, String)> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let Some((name, value)) = assignment(line) else {
+        let Some(name) = assigned_name(line) else {
             continue;
         };
         variables.retain(|(seen, _)| seen != name);
         if first_branch.is_some_and(|branch| index > branch) {
             continue;
         }
-        variables.push((name.to_string(), value.to_string()));
+        let value = line.split_once('=').unwrap_or_default().1;
+        if let Some(value) = absolute_value(value) {
+            variables.push((name.to_string(), value.to_string()));
+        }
     }
     variables
 }
 
-/// `NAME="value"` (or `export NAME=value`) on its own line, for a name made of
-/// letters, digits and `_`, and an absolute value with no space, `$` or
-/// parenthesis in it.
-fn assignment(line: &str) -> Option<(&str, &str)> {
+/// The name of an assignment on its own line: `NAME=` or `export NAME=`, for a
+/// name made of letters, digits and `_`. Whatever the value is, it replaces
+/// whatever the name held before.
+fn assigned_name(line: &str) -> Option<&str> {
     let line = line.strip_prefix("export ").unwrap_or(line);
-    let (name, value) = line.split_once('=')?;
+    let (name, _) = line.split_once('=')?;
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(is_name))
+        .then_some(name)
+}
+
+/// The assigned value when the app can follow it: a folder that is absolute,
+/// optionally quoted, with no space, `$` or parenthesis in it.
+fn absolute_value(value: &str) -> Option<&str> {
     let value = value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .unwrap_or(value);
-    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let plain = ![' ', '$', '(', ')'].iter().any(|c| value.contains(*c));
-    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(is_name)
-        && value.starts_with('/')
-        && plain)
-        .then_some((name, value))
+    (value.starts_with('/') && plain).then_some(value)
 }
 
 /// A line that opens a conditional, a loop or a function body. A keyword is a
@@ -3404,6 +3410,24 @@ mod managed_tests {
             shim_script(&similar, dir).as_deref(),
             Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
         );
+        // A later assignment the app cannot resolve still replaces the earlier one.
+        let overwritten = [
+            r#"#!/bin/sh"#,
+            r#"docs="/opt/docs""#,
+            r#"ROOT="/opt/old""#,
+            r#"ROOT="$HOME/new""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&overwritten, dir), None);
+        let exported = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"export ROOT="relative/dir""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&exported, dir), None);
     }
 
     #[test]
