@@ -97,11 +97,9 @@ fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
 /// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
 /// returns their text only; images queued with them are not returned.
 fn queued_text(data: &Value) -> String {
-    ["steering", "followUp"]
+    gentle_core::message_queue::parse(data)
         .into_iter()
-        .filter_map(|key| data[key].as_array())
-        .flatten()
-        .filter_map(Value::as_str)
+        .map(|message| message.text)
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1499,21 +1497,127 @@ impl SessionView {
                             // and a send could steer it: the messages wait in
                             // the composer, unsent, ahead of the draft.
                             this.in_window(cx, move |this, window, cx| {
-                                let draft = this.composer.read(cx).value().to_string();
-                                let text = [queued.as_str(), draft.as_str()]
-                                    .into_iter()
-                                    .filter(|part| !part.trim().is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join("\n\n");
-                                let end = text.len();
-                                this.set_composer_text(text, end, window, cx);
-                                cx.notify();
+                                this.put_ahead_of_draft(&queued, window, cx);
                             });
                         }
                     });
                 },
             );
         }
+    }
+
+    /// Put `text` in the composer ahead of the draft, a blank line apart,
+    /// with the cursor at the end. Pi hands queued text back without its
+    /// images: an `[Image #N]` in it shows as `🖼 #N`, so it is not taken
+    /// for the draft's own image.
+    fn put_ahead_of_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = attachments::chip_text(text);
+        let draft = self.composer.read(cx).value().to_string();
+        let text = [text.as_str(), draft.as_str()]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let end = text.len();
+        self.set_composer_text(text, end, window, cx);
+        cx.notify();
+    }
+
+    /// Edit the queued message `target` (as its row showed it) without
+    /// stopping the turn. Pi can't take one message out of its queue, so
+    /// `clear_queue` takes them all: the picked one goes to the composer,
+    /// ahead of the draft, and the others are queued again in their order
+    /// and queue. One delivered meanwhile is not invented; once the turn has
+    /// ended, every returned text waits in the composer instead. Pi returns
+    /// texts only: images queued with them are lost. A failed clear leaves
+    /// the queue as it was. Enter sends nothing until the answer, so nothing
+    /// lands ahead of the messages queued again.
+    pub(super) fn edit_queued(
+        &mut self,
+        target: gentle_core::message_queue::EditTarget,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::message_queue::{parse, split_for_edit};
+        let Some(link) = self.link() else {
+            return;
+        };
+        if self.edit_waiting() {
+            return;
+        }
+        self.activity.editing = Some(link.downgrade());
+        // The rows go at once, so a second click can't clear the queue
+        // again before the first answer; they come back if the clear fails.
+        let shown = std::mem::take(&mut self.activity.queue);
+        cx.notify();
+        self.request(
+            json!({"type": "clear_queue"}),
+            cx,
+            move |this, result, cx| {
+                this.activity.editing = None;
+                let Some(data) = this.report(result) else {
+                    // Not after the turn ended: those rows would be stale.
+                    if this.activity.queue.is_empty() && this.transcript.running {
+                        this.activity.queue = shown;
+                        cx.notify();
+                    }
+                    return;
+                };
+                // A stop on its way ends the turn: re-sent messages would
+                // outlive it, so they wait in the composer like a stop's.
+                let running = this.transcript.running && this.live.stopping.is_none();
+                let edit = split_for_edit(&parse(&data), &target, running);
+                for message in edit.requeue {
+                    this.requeue(message, cx);
+                }
+                if !edit.found {
+                    let gone = language::text(cx, "session.activity.queued_gone");
+                    this.toast(Notification::info(gone), cx);
+                }
+                if edit.composer.is_empty() {
+                    return;
+                }
+                let text = edit.composer.join("\n\n");
+                this.in_window(cx, move |this, window, cx| {
+                    this.put_ahead_of_draft(&text, window, cx);
+                    this.focus_composer(window, cx);
+                });
+            },
+        );
+    }
+
+    /// Whether an edit of a queued message waits for this backend's
+    /// `clear_queue` answer (one from a backend since replaced never comes).
+    pub(super) fn edit_waiting(&self) -> bool {
+        self.activity
+            .editing
+            .as_ref()
+            .zip(self.link())
+            .is_some_and(|(asked, link)| asked.is(&link))
+    }
+
+    /// Queue `message` again behind the running turn: steering as the
+    /// steering with `steer`, a follow-up with `follow_up`. Neither starts a
+    /// turn; one refused (the turn ended meanwhile) waits in the composer
+    /// instead of being lost.
+    fn requeue(
+        &mut self,
+        message: gentle_core::message_queue::QueuedMessage,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::message_queue::QueueKind;
+        let kind = match message.kind {
+            QueueKind::Steering => "steer",
+            QueueKind::FollowUp => "follow_up",
+        };
+        let text = message.text;
+        let command = json!({"type": kind, "message": text});
+        self.request(command, cx, move |this, result, cx| {
+            if this.report(result).is_none() {
+                this.in_window(cx, move |this, window, cx| {
+                    this.put_ahead_of_draft(&text, window, cx);
+                });
+            }
+        });
     }
 
     /// RPC `new_session`: a fresh conversation on the same backend. A fresh

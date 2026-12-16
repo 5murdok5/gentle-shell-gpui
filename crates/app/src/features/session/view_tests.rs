@@ -4711,7 +4711,9 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         backend
     };
     view.update(cx, |view, cx| {
-        view.activity.queued = 2;
+        view.activity.queue = gentle_core::message_queue::parse(
+            &json!({"steering": ["change course"], "followUp": ["then sum up"]}),
+        );
         cx.notify();
     });
     assert!(drawn(cx, "send-queued-now"));
@@ -4736,6 +4738,216 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         assert!(sent[2].get("streamingBehavior").is_none());
     }
     assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// Clicking a queued message edits it without stopping the turn: the rows
+/// come from `queue_update`; the click takes the queue out with
+/// `clear_queue`, puts the clicked text in the composer ahead of the draft
+/// and queues the others again, each in its own queue and order.
+#[cfg(unix)]
+#[gpui::test]
+fn clicking_a_queued_message_edits_it_and_requeues_the_others(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["first", "second"], "followUp": ["later"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    let mut update = queue.clone();
+    update["type"] = "queue_update".into();
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(update)], window, cx);
+    });
+    assert!(drawn(cx, "queued-message-0"));
+    assert!(drawn(cx, "queued-message-2"));
+    assert!(drawn(cx, "send-queued-now"), "Send now stays");
+
+    click(cx, "queued-message-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    // A second marker: what the answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let sent: Vec<_> = commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["type"], "clear_queue");
+    assert_eq!(sent[1]["type"], "steer");
+    assert_eq!(sent[1]["message"], "first");
+    assert_eq!(sent[2]["type"], "follow_up");
+    assert_eq!(sent[2]["message"], "later");
+    assert_eq!(composer_text(&view, cx), "second\n\ndraft");
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "no stop"
+    );
+    use gpui_kit::Focusable as _;
+    assert!(
+        cx.update(|window, cx| view
+            .read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)),
+        "the composer has the focus"
+    );
+}
+
+/// With `A, B` queued, edit `A` and press Enter on the draft before
+/// `clear_queue` answers; `also` runs in the same turn, before the answer.
+#[cfg(unix)]
+fn edit_and_press_enter(
+    view: &Entity<SessionView>,
+    backend: &Backend,
+    cx: &mut VisualTestContext,
+    also: impl FnOnce(&mut SessionView, &mut Context<SessionView>),
+) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let queue = json!({"steering": ["A", "B"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+        view.submit(window, cx);
+        also(view, cx);
+    });
+}
+
+/// The `type` and `message` of every prompt, queue and abort command sent.
+#[cfg(unix)]
+fn queue_commands(backend: &Backend) -> Vec<(Value, Value)> {
+    read_commands(backend)
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .map(|c| (c["type"].clone(), c["message"].clone()))
+        .collect()
+}
+
+/// Enter while an edit waits for `clear_queue`'s answer sends nothing, so
+/// nothing lands ahead of the messages the edit queues again: the draft
+/// stays in the composer, behind the edited text.
+#[cfg(unix)]
+#[gpui::test]
+fn enter_while_an_edit_waits_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("steer"), json!("B")),
+        ]
+    );
+    assert_eq!(composer_text(&view, cx), "A\n\ndraft");
+}
+
+/// A backend replaced before the edit's answer never answers it: the draft
+/// Enter was pressed on is still in the composer, and Enter sends again.
+#[cfg(unix)]
+#[gpui::test]
+fn a_backend_gone_during_an_edit_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.stop(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+
+    let backend = Backend::start(&view, cx);
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+    assert_eq!(sent, [(json!("prompt"), json!("draft"))]);
+}
+
+/// A stop while an edit waits sends nothing more: the draft Enter was
+/// pressed on stays in the composer, unsent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_stop_during_an_edit_sends_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |view, cx| view.stop(cx));
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("clear_queue"), Value::Null),
+            (json!("abort"), Value::Null),
+        ]
+    );
+    assert!(
+        composer_text(&view, cx).ends_with("draft"),
+        "{}",
+        composer_text(&view, cx)
+    );
+}
+
+/// Pi returns a queued message's text only, its images gone: an `[Image #N]`
+/// in it put back in the composer is not taken for the draft's own image.
+#[cfg(unix)]
+#[gpui::test]
+fn an_edited_message_does_not_take_the_drafts_images(cx: &mut TestAppContext) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let (view, cx) = running_tab_with_escape(cx);
+    let item = gpui_kit::ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::Image(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        )],
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft [Image #1] ");
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["see [Image #1]"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update(cx, |view, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.stop(&view, cx);
+
+    let text = "see 🖼 #1\n\ndraft [Image #1] ";
+    assert_eq!(composer_text(&view, cx), text);
+    assert_eq!(
+        composer_tokens(&view, cx),
+        vec![image_chip(1, text.find("[Image").unwrap())],
+        "only the draft's own token is its image"
+    );
 }
 
 /// Lets go of Esc: the next press is a new one, not a key repeat.
