@@ -45,6 +45,8 @@ pub enum Op {
         pid: Option<u32>,
     },
     /// Click at `x`, `y` in the window (its screenshot's pixels).
+    /// `screenshot` (on every input op) answers the window's picture after
+    /// the input too, saving the agent a second call.
     Click {
         window: u64,
         x: f64,
@@ -53,11 +55,26 @@ pub enum Op {
         button: Button,
         #[serde(default = "one")]
         count: u8,
+        #[serde(default)]
+        screenshot: bool,
     },
-    /// Type `text` into the window's focused field.
-    Type { window: u64, text: String },
+    /// Type `text` into the window's focused field. `per_key` sends one key
+    /// event per character, for apps that read keys rather than text.
+    Type {
+        window: u64,
+        text: String,
+        #[serde(default)]
+        per_key: bool,
+        #[serde(default)]
+        screenshot: bool,
+    },
     /// Press keys: `enter`, `cmd+s`, `ctrl+shift+tab`; several, spaced.
-    Key { window: u64, keys: String },
+    Key {
+        window: u64,
+        keys: String,
+        #[serde(default)]
+        screenshot: bool,
+    },
     /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
     Scroll {
         window: u64,
@@ -66,6 +83,8 @@ pub enum Op {
         #[serde(default)]
         y: Option<f64>,
         dy: f64,
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Stop an app `launch` started.
     Quit { pid: u32 },
@@ -95,6 +114,47 @@ impl Op {
             _ => None,
         }
     }
+
+    /// Whether an input op asks for the window's picture after it.
+    pub fn wants_screenshot(&self) -> bool {
+        match self {
+            Op::Click { screenshot, .. }
+            | Op::Type { screenshot, .. }
+            | Op::Key { screenshot, .. }
+            | Op::Scroll { screenshot, .. } => *screenshot,
+            _ => false,
+        }
+    }
+}
+
+/// `text` in pieces of at most `max_units` UTF-16 code units (what one key
+/// event carries), never splitting a character; a character longer than
+/// `max_units` is a piece of its own.
+pub fn text_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let (mut start, mut units) = (0, 0);
+    for (at, c) in text.char_indices() {
+        if units > 0 && units + c.len_utf16() > max_units {
+            chunks.push(&text[start..at]);
+            (start, units) = (at, 0);
+        }
+        units += c.len_utf16();
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
+/// The size a capture of `captured` pixels is scaled to so its pixels are
+/// the window's coordinates (`window`, rounded, at least 1), or `None` when
+/// it already is.
+pub fn picture_size(captured: (u32, u32), window: (f64, f64)) -> Option<(u32, u32)> {
+    let size = (
+        window.0.round().max(1.) as u32,
+        window.1.round().max(1.) as u32,
+    );
+    (size != captured).then_some(size)
 }
 
 /// One window, as `windows` lists it. Coordinates are the OS's for input
@@ -259,15 +319,17 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen launch [--app NAME] [--wait S] [--cwd DIR] -- <command…>
   gentle-screen windows [--app NAME] [--pid N]
   gentle-screen screenshot [--window ID | --app NAME | --pid N]   (the whole screen without one)
-  gentle-screen click <window> <x> <y> [--right] [--double]
-  gentle-screen type <window> <text>
-  gentle-screen key <window> <keys>        enter, cmd+s, ctrl+shift+tab (several, spaced)
-  gentle-screen scroll <window> <dy> [--at X,Y]
+  gentle-screen click <window> <x> <y> [--right] [--double] [--screenshot]
+  gentle-screen type <window> <text> [--per-key] [--screenshot]
+  gentle-screen key <window> <keys> [--screenshot]   enter, cmd+s, ctrl+shift+tab (several, spaced)
+  gentle-screen scroll <window> <dy> [--at X,Y] [--screenshot]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
 
 x and y are pixels of that window's screenshot. Input only reaches apps
-`launch` started. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+`launch` started. --screenshot answers the window's picture after the
+input as well; --per-key types one key event per character.
+Pictures are JPEG files in the temporary folder. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -356,6 +418,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 Button::Left
             },
             count: if has("--double") { 2 } else { 1 },
+            screenshot: has("--screenshot"),
         }),
         "type" => Ok(Op::Type {
             window: window()?,
@@ -364,6 +427,8 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 .filter(|w| !w.is_empty())
                 .ok_or_else(usage)?
                 .join(" "),
+            per_key: has("--per-key"),
+            screenshot: has("--screenshot"),
         }),
         "key" => {
             let keys = words
@@ -375,6 +440,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             Ok(Op::Key {
                 window: window()?,
                 keys,
+                screenshot: has("--screenshot"),
             })
         }
         "scroll" => {
@@ -389,6 +455,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 dy: number(word(2)?, "dy")?,
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
+                screenshot: has("--screenshot"),
             })
         }
         "quit" => Ok(Op::Quit {
@@ -430,14 +497,17 @@ mod tests {
                 x: 10.,
                 y: 20.5,
                 button: Button::Left,
-                count: 2
+                count: 2,
+                screenshot: false,
             }
         );
         assert_eq!(
             parse_args(&args("type 42 hello world")).unwrap(),
             Op::Type {
                 window: 42,
-                text: "hello world".into()
+                text: "hello world".into(),
+                per_key: false,
+                screenshot: false,
             }
         );
         assert!(parse_args(&args("key 42 cmd+nope+s")).is_err());
@@ -447,7 +517,8 @@ mod tests {
                 window: 42,
                 x: Some(5.),
                 y: Some(6.),
-                dy: 300.
+                dy: 300.,
+                screenshot: false,
             }
         );
         assert_eq!(
@@ -467,9 +538,86 @@ mod tests {
                 x: 1.,
                 y: 2.,
                 button: Button::Left,
-                count: 1
+                count: 1,
+                screenshot: false,
             }
         );
+    }
+
+    #[test]
+    fn input_ops_can_answer_the_window_picture_too() {
+        for line in [
+            "click 42 10 20 --screenshot",
+            "type 42 hi --screenshot",
+            "key 42 enter --screenshot",
+            "scroll 42 100 --screenshot",
+        ] {
+            let op = parse_args(&args(line)).unwrap();
+            assert!(op.wants_screenshot(), "{line}");
+            assert_eq!(op.input_window(), Some(42), "{line}");
+        }
+        for line in [
+            "click 42 10 20",
+            "type 42 hi",
+            "key 42 enter",
+            "scroll 42 100",
+            "screenshot --window 42",
+        ] {
+            assert!(
+                !parse_args(&args(line)).unwrap().wants_screenshot(),
+                "{line}"
+            );
+        }
+        // The flag isn't typed.
+        assert_eq!(
+            parse_args(&args("type 42 hi there --screenshot --per-key")).unwrap(),
+            Op::Type {
+                window: 42,
+                text: "hi there".into(),
+                per_key: true,
+                screenshot: true,
+            }
+        );
+        let json = r#"{"op":"key","window":7,"keys":"enter","screenshot":true}"#;
+        assert!(serde_json::from_str::<Op>(json).unwrap().wants_screenshot());
+        let json = r#"{"op":"type","window":7,"text":"x"}"#;
+        assert_eq!(
+            serde_json::from_str::<Op>(json).unwrap(),
+            Op::Type {
+                window: 7,
+                text: "x".into(),
+                per_key: false,
+                screenshot: false,
+            }
+        );
+    }
+
+    #[test]
+    fn text_goes_in_chunks_that_keep_characters_whole() {
+        assert_eq!(text_chunks("hello world", 4), ["hell", "o wo", "rld"]);
+        // 😀 is two UTF-16 units: never split, and alone when it can't fit.
+        assert_eq!(text_chunks("a😀b", 2), ["a", "😀", "b"]);
+        assert_eq!(text_chunks("😀", 1), ["😀"]);
+        assert_eq!(text_chunks("ñandú", 20), ["ñandú"]);
+        assert!(text_chunks("", 20).is_empty());
+        let long = "x".repeat(45);
+        assert_eq!(
+            text_chunks(&long, 20)
+                .iter()
+                .map(|c| c.len())
+                .collect::<Vec<_>>(),
+            [20, 20, 5]
+        );
+    }
+
+    #[test]
+    fn a_picture_is_scaled_only_when_its_pixels_differ_from_the_window() {
+        assert_eq!(picture_size((230, 408), (230., 408.)), None);
+        // A Retina capture: twice the window's points.
+        assert_eq!(picture_size((460, 816), (230., 408.)), Some((230, 408)));
+        assert_eq!(picture_size((1001, 600), (500.4, 300.6)), Some((500, 301)));
+        assert_eq!(picture_size((500, 301), (500.4, 300.6)), None);
+        assert_eq!(picture_size((10, 10), (0.2, 0.)), Some((1, 1)));
     }
 
     #[test]

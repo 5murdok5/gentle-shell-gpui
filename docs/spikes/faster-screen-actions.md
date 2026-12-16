@@ -1,0 +1,57 @@
+# Faster screen actions: timings
+
+Issue #1272. Wall time of each `gentle-screen` action on macOS before and after the change, measured the way the `screen` tool runs it: `execFile(<app>, ["--screen", "--json", <op>])`, plus reading and base64-encoding the picture for screenshots. Windows and Linux were not measured (see the end).
+
+## Setup
+
+- Apple M4 Max, macOS 27.2.1, three displays, a tiling window manager (OmniWM) running. Release builds of `main` (before) and of the branch (after).
+- Isolated: `GENTLE_SHELL_GPUI_DATA_DIR=$(mktemp -d)`; only apps the tool itself launched were driven: Calculator (its binary, a new process) and TextEdit (`open -n -F -a TextEdit <temp file>`, a new instance with no restored windows). Every app launched was quit at the end.
+- A Node script ran each action 5 times in a row; the table shows the median of two runs (run A / run B), in milliseconds.
+
+## Results
+
+| Action | Before | After |
+| --- | --- | --- |
+| Process start only (invalid op) | 8 / 9 | 8 / 9 |
+| `windows` (all) | 52 / 47 | 43 / 40 |
+| `screenshot` of Calculator (230×408) | 127 / 138 | 78 / 81 |
+| `screenshot` of TextEdit (1268×1547) | 184 / 204 | 84 / 85 |
+| `screenshot` of the whole screen | 539 / 555 | 115 / 118 |
+| `click` (Calculator) | 469 / 464 | 124 / 125 |
+| `key right` (TextEdit) | 321 / 316 | 104 / 85 |
+| `key cmd+shift+right` | 376 / 379 | 137 / 97 |
+| `type` 20 characters | 860 / 851 | 96 / 78 |
+| `type` 100 characters (with `ñ`, an emoji, a newline) | 3064 / 3058 | 130 / 116 |
+| `scroll` | 307 / 300 | 80 / 63 |
+| `click`, then a separate `screenshot` (two calls) | 607 / 607 | 212 / 200 |
+| `click` with `screenshot: true` (one call) | — | 240 / 218 |
+| `type` 20 characters with `screenshot: true` | — | 204 / 188 |
+| `launch` Calculator (until its window shows) | 547–580 | 419–503 |
+| `quit` | 10–13 | 7 |
+
+Base64 the model receives: Calculator 57 KB (PNG) → 17 KB (JPEG); the whole screen 11.9 MB (PNG, Retina pixels) → 0.8 MB (JPEG, one pixel per point); a mostly flat TextEdit window 63 KB → 79 KB (flat areas compress better as PNG; the model is charged by pixels, which didn't change).
+
+Checks in the same runs: the typed text, saved by TextEdit and read back, matched exactly (ignoring the capitals TextEdit adds at sentence starts): 595 characters before, 695 after. Calculator, clicked AC 7 + 1 =, showed 8.
+
+`screenshot: true` saves the agent a whole tool call (a model round trip, seconds), not wall time in the command: one call waits 60 ms for the app to draw, about what starting a second command takes anyway.
+
+## Where the time went, and what changed
+
+The floor of any action is the process start (~8 ms) and the first call to the window server (~35–40 ms: the connection; a later lookup takes 1–5 ms). A `click` after the change: lookup 36 ms, permissions 6 ms, focus 0 ms (already in front), events 52 ms.
+
+- **200 ms after every input** (`cli.rs`): gone. Plain input answers as soon as the events are sent: the agent's next command is a new process and the events are queued in order. Only `--screenshot` waits, 60 ms (Calculator showed the click in the picture with 0, 16, 33 and 50 ms).
+- **12 ms after every event**: 4 ms (`GAP`). Not zero: with no time between key events TextEdit typed nothing and lost an Enter; with 1, 2 and 4 ms it typed everything.
+- **Click pauses**, 60 ms after the pointer arrives and 40 ms after the press and the release: 25 ms and 15 ms (`ARRIVE`, `HOLD`). Not zero: with 0/0 Calculator lost the clicks (it showed 0); 10/5 worked every time.
+- **Typing**: one key event per character, 24 ms each, became one per 20 UTF-16 units (`text_chunks`). `--per-key` keeps the old pacing for apps that read keys.
+- **Screenshots**: `screencapture` (a process) to a PNG on disk, decoded, resized with a triangle filter and encoded as PNG again, became `CGWindowListCreateImage` in the process at nominal resolution (the window's points, so no resize on Retina) encoded once as JPEG.
+- **Process ancestry**: `ps -o ppid=` per ancestor (a process each; `windows` walked it for every window) became `proc_pidinfo`.
+- **`quit`**: spawned `kill`; now the `kill(2)` call.
+- **Launch polling**: every 250 ms → every 50 ms. Bringing an app forward: checked every 5 ms instead of 25.
+- **Lookup by id**: input and `screenshot --window` ask the window server for that window alone; on macOS this saves little (the first call's connection dominates).
+
+## Windows and Linux (not measured)
+
+They compile only on their own systems; CI checks them. By reading:
+
+- **Windows**: typing was already one `SendInput` call for the whole text and clicks one call with no pauses. The fixed 100 ms after `SetForegroundWindow` became a check every 10 ms (up to a second); captures go from the GDI bitmap to RGB without a PNG round trip; `quit` posts `WM_CLOSE` to the process tree's windows (what `taskkill /T` did) instead of spawning `taskkill`; a window id is checked alone (`IsWindow`, top level, listed).
+- **Linux (X11)**: the fixed 100 ms after asking for `_NET_ACTIVE_WINDOW` became a check every 10 ms (up to a second); characters the keymap lacks are mapped onto spare keycodes a run at a time, with one 50 ms wait per run instead of per character; captures skip the PNG round trip; `quit` is `kill(2)`; a window id is read alone (after checking it's in the client list).
