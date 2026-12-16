@@ -87,10 +87,7 @@ impl Observation {
 
     /// Revalidate another folder off the UI thread without another status scan.
     pub(crate) fn still_covers(&self, cwd: &Folder) -> bool {
-        self.matches_backend(cwd)
-            && super::toplevel_with(cwd, git).as_ref() == Some(&self.top)
-            && inventory_scope(cwd, &self.top)
-                .is_some_and(|scope| self.scope.as_ref() == Some(scope))
+        self.matches_backend(cwd) && discover(cwd).is_some_and(|fresh| self.same_inventory(&fresh))
     }
 }
 
@@ -103,33 +100,65 @@ fn inventory_scope<'a>(cwd: &'a Folder, top: &'a Folder) -> Option<&'a Folder> {
     Some(top)
 }
 
-/// A resolved root and a failed inventory are different from no repository.
-pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
-    let requested = Instant::now();
+fn discover(cwd: &Folder) -> Option<Observation> {
+    let started = Instant::now();
     let backend = inventory_backend(cwd);
     let top = super::toplevel_with(cwd, git)?;
-    let Some(scope) = inventory_scope(cwd, &top) else {
-        return Some(Observation::unresolved_scope(cwd, top, requested));
-    };
-    let unindexed = scope != &top;
-    let root = Worktree(top.clone(), backend.clone());
-    let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, |permit| {
-        // Scope is a sharing key, not a launch directory. Resolving a WSL
-        // path to a mounted drive can change which backend host paths select.
-        if inventory_backend(cwd) != backend {
-            return None;
-        }
-        let result = scan(cwd, &top, unindexed, permit)?;
-        (inventory_backend(cwd) == backend).then(|| Arc::new(result))
-    });
+    let scope = inventory_scope(cwd, &top).cloned();
+    if scope.is_none() || inventory_backend(cwd) != backend {
+        return Some(Observation::unresolved_scope(cwd, top, started));
+    }
     Some(Observation {
         cwd: cwd.clone(),
-        scope: Some(scope.clone()),
+        scope,
         top,
         started,
-        snapshot,
+        snapshot: None,
         backend,
     })
+}
+
+/// A resolved root and a failed inventory are different from no repository.
+pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
+    let mut read = discover(cwd)?;
+    // Reuse a changed discovery as the next key, at most once. Failed Git
+    // commands and unknown scopes are not reasons to launch another scan.
+    for _ in 0..2 {
+        let Some(scope) = &read.scope else { break };
+        let root = Worktree(read.top.clone(), read.backend.clone());
+        let mut changed = None;
+        let mut validate = || {
+            let fresh = discover(cwd)?;
+            if !read.same_inventory(&fresh) {
+                changed = Some(fresh);
+                return None;
+            }
+            Some(())
+        };
+        let mut leader = false;
+        let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, |permit| {
+            leader = true;
+            validate()?;
+            // Scope is a sharing key, not a launch directory. Resolving a WSL
+            // path to a mounted drive can change which backend host paths select.
+            let result = scan(cwd, &read.top, scope != &read.top, permit)?;
+            validate()?;
+            Some(Arc::new(result))
+        });
+        // The leader checked its own folder, not the folder of a caller
+        // that joined the flight. Never hand that caller a stale result.
+        let valid = leader || validate().is_some();
+        if let Some(fresh) = changed {
+            read = fresh;
+            continue;
+        }
+        read.started = started;
+        if valid {
+            read.snapshot = snapshot;
+        }
+        break;
+    }
+    Some(read)
 }
 
 fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
@@ -170,14 +199,22 @@ fn scan(cwd: &Folder, top: &Folder, unindexed: bool, permit: GitPermit<'_>) -> O
     let reference = reference.trim();
     let (branch, unborn) = match code {
         0 => {
-            let name = reference.strip_prefix("refs/heads/")?;
+            if !reference.starts_with("refs/") {
+                return None;
+            }
             let exists = passive_git(cwd, &["show-ref", "--verify", "--quiet", reference])?;
             let unborn = match exists.0 {
                 0 => false,
                 1 => true,
                 _ => return None,
             };
-            (Some(name.to_owned()), unborn)
+            let name = match reference.strip_prefix("refs/heads/") {
+                Some(branch) => branch.to_owned(),
+                None => git(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])?
+                    .trim()
+                    .to_owned(),
+            };
+            (Some(name), unborn)
         }
         1 => (None, false),
         _ => return None,
@@ -210,6 +247,10 @@ fn scan(cwd: &Folder, top: &Folder, unindexed: bool, permit: GitPermit<'_>) -> O
     diff.push("--");
     let numstat = git(cwd, &diff)?;
     drop(permit);
+    #[cfg(test)]
+    if let Some(change) = tests::AFTER_DIFF.take() {
+        change(cwd);
+    }
     let mut files = parse_status(&status);
     let stats = parse_numstat(&numstat);
     for file in &mut files {
@@ -253,6 +294,104 @@ fn count_lines_in(cache: &FileCache<Option<u64>>, path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static AFTER_DIFF: std::cell::Cell<Option<fn(&Folder)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn init_nested(cwd: &Folder) {
+        super::super::run(cwd, &["init", "-q", "-b", "nested"]).unwrap();
+    }
+
+    #[test]
+    fn changed_root_after_diff_discards_the_parent_inventory() {
+        let Some(top) = super::super::tests::stat_dirty_repo("after-diff") else {
+            return;
+        };
+        let opened = top.at(top.join("child"));
+        std::fs::create_dir(opened.path()).unwrap();
+        std::fs::write(opened.join("inside.txt"), "inside\n").unwrap();
+        AFTER_DIFF.set(Some(init_nested));
+        let read = observe(&opened, None).unwrap();
+        let nested = super::super::toplevel(&opened).unwrap();
+        std::fs::remove_dir_all(top.path()).unwrap();
+        assert_eq!(read.top, nested);
+        let snapshot = read.snapshot.unwrap();
+        assert_eq!(snapshot.branch.as_deref(), Some("nested"));
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].path, "inside.txt");
+    }
+
+    // Hold the worktree until the reader has picked its flight, then change
+    // its identity. An equal scope joins us; a different one queues behind us.
+    fn change_during_wait(opened: &Folder, join: bool, change: impl FnOnce()) -> Observation {
+        let top = super::super::toplevel(opened).unwrap();
+        let key = Worktree(top.clone(), inventory_backend(opened));
+        let held = if join { top.clone() } else { opened.clone() };
+        std::thread::scope(|threads| {
+            let mut reader = None;
+            INVENTORIES.read(key.clone(), held, None, |_permit| {
+                let (selected, joined) = std::sync::mpsc::channel();
+                INVENTORIES.release_on_request(key, top, selected);
+                reader = Some(threads.spawn(|| observe(opened, None)));
+                joined
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                change();
+                Some(Arc::default())
+            });
+            reader.unwrap().join().unwrap().unwrap()
+        })
+    }
+
+    #[test]
+    fn queued_child_rechecks_index_before_scanning_an_unborn_ancestor() {
+        let Some(top) = super::super::tests::stat_dirty_repo("queued-index") else {
+            return;
+        };
+        super::super::run(&top, &["symbolic-ref", "HEAD", "refs/heads/unborn"]).unwrap();
+        let opened = top.at(top.join("child"));
+        std::fs::create_dir(opened.path()).unwrap();
+        std::fs::write(opened.join("inside.txt"), "inside\n").unwrap();
+        let read = change_during_wait(&opened, false, || {
+            std::fs::remove_file(top.join(".git/index")).unwrap();
+        });
+        std::fs::remove_dir_all(top.path()).unwrap();
+        let snapshot = read.snapshot.unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].path, "child/inside.txt");
+    }
+
+    #[test]
+    fn joined_child_rediscovers_its_own_new_root() {
+        let Some(top) = super::super::tests::stat_dirty_repo("joined-root") else {
+            return;
+        };
+        let opened = top.at(top.join("child"));
+        std::fs::create_dir(opened.path()).unwrap();
+        let read = change_during_wait(&opened, true, || init_nested(&opened));
+        let nested = super::super::toplevel(&opened).unwrap();
+        std::fs::remove_dir_all(top.path()).unwrap();
+        assert_eq!(read.top, nested);
+        assert_eq!(read.snapshot.unwrap().branch.as_deref(), Some("nested"));
+    }
+
+    #[test]
+    fn symbolic_tag_head_displays_short_name_and_counts_staged_changes() {
+        let Some(top) = super::super::tests::stat_dirty_repo("symbolic-tag") else {
+            return;
+        };
+        super::super::run(&top, &["update-ref", "refs/tags/v1", "HEAD"]).unwrap();
+        super::super::run(&top, &["symbolic-ref", "HEAD", "refs/tags/v1"]).unwrap();
+        super::super::run(&top, &["add", "edit.txt"]).unwrap();
+        let result = snapshot(&top);
+        std::fs::remove_dir_all(top.path()).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.branch.as_deref(), Some("v1"));
+        let edit = result.files.iter().find(|f| f.path == "edit.txt").unwrap();
+        assert_eq!((edit.added, edit.removed), (Some(2), Some(1)));
+    }
 
     #[test]
     fn unindexed_ancestor_limits_automatic_inventory_to_the_open_folder() {
