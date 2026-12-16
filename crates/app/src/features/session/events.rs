@@ -251,8 +251,8 @@ impl SessionView {
             }
         }
         if effects.settled {
-            // Always once at turn end, whatever the tool calls scheduled.
-            self.refresh_git(cx);
+            // A read started before this turn ended may not include its last edits.
+            self.refresh_git_after(Some(Instant::now()), cx);
         } else if effects.files_touched {
             self.refresh_git_soon(cx);
         }
@@ -750,37 +750,94 @@ impl SessionView {
         cx.notify();
     }
 
-    pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_after(None, cx);
+    }
+
+    fn git_folder(&self, cx: &App) -> Option<git::Folder> {
         // This computer's folder isn't the remote agent's: its own folder
         // there, when its machine runs git, else nothing.
-        let cwd = match &self.remote {
-            None => git::Folder::here(&self.cwd),
-            Some(at) => match crate::features::remote::session_folder(at, cx) {
-                Some(folder) => folder,
-                None => return,
-            },
+        match &self.remote {
+            None => Some(git::Folder::here(&self.cwd)),
+            Some(at) => crate::features::remote::session_folder(at, cx),
+        }
+    }
+
+    fn refresh_git_after(&mut self, after: Option<Instant>, cx: &mut Context<Self>) {
+        let Some(cwd) = self.git_folder(cx) else {
+            return;
         };
-        self.git.seq += 1;
-        self.git.at = Some(Instant::now());
+        let requested = Instant::now();
+        let (seq, after) = self.git.begin_refresh(after);
         cx.spawn(async move |this, cx| {
-            let (snapshot, repository) = cx
+            let (cwd, observed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let snapshot = git::snapshot(&cwd);
-                    let repository = snapshot
-                        .as_ref()
-                        .and_then(|_| git::toplevel(&cwd))
-                        .and_then(|top| git::repository_path(&cwd, &top));
-                    (snapshot, repository)
+                    let observed = git::observe(&cwd, after);
+                    (cwd, observed)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.git.snapshot = snapshot;
-                this.git.repository = repository;
-                cx.notify();
+                if this.git_folder(cx).as_ref() != Some(&cwd) || !this.git.accept_completion(seq) {
+                    return;
+                }
+                if let Some(read) = observed {
+                    this.apply_observation(read, cx);
+                } else if this.git.latest_scan.is_none_or(|last| requested > last) {
+                    this.git.latest_scan = Some(requested);
+                    if this.git.observed.take().is_some() {
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
+    }
+
+    /// Files has already paid for this read. Other folders can only share it
+    /// after Git confirmed the same backend, worktree and inventory scope.
+    pub(crate) fn observe_sidebar_git(&mut self, read: &git::Observation, cx: &mut Context<Self>) {
+        let Some(cwd) = self.git_folder(cx) else {
+            return;
+        };
+        if cwd != read.cwd
+            && !self
+                .git
+                .observed
+                .as_ref()
+                .is_some_and(|old| old.cwd == cwd && old.same_inventory(read))
+        {
+            return;
+        }
+        let mut shared = read.clone();
+        shared.cwd = cwd;
+        self.apply_observation(shared, cx);
+    }
+
+    fn apply_observation(&mut self, read: git::Observation, cx: &mut Context<Self>) {
+        let old = self.git.observed.as_ref();
+        let stale = self
+            .git
+            .latest_scan
+            .is_some_and(|last| last >= read.started);
+        if stale || !read.matches_backend(&read.cwd) {
+            return;
+        }
+        self.git.latest_scan = Some(read.started);
+        // A failed scan is not a clean worktree. Keep dirty data only for
+        // the same inventory, without advancing its observation time.
+        if read.snapshot.is_none()
+            && old.is_some_and(|old| {
+                read.can_retain(old) && old.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
+            })
+        {
+            return;
+        }
+        let changed = self.git.snapshot() != read.snapshot.as_deref();
+        self.git.observed = Some(read);
+        if changed {
+            cx.notify();
+        }
     }
 
     /// [`Self::refresh_git`] at most once per [`GIT_REFRESH_INTERVAL`]: a
@@ -791,7 +848,7 @@ impl SessionView {
         }
         let wait = git_refresh_wait(self.git.at.map(|at| at.elapsed()));
         if wait.is_zero() {
-            self.refresh_git(cx);
+            self.refresh_git_after(Some(Instant::now()), cx);
             return;
         }
         self.git.scheduled = true;
@@ -802,7 +859,7 @@ impl SessionView {
                 this.git.scheduled = false;
                 // A refresh since (the turn ended) already covered it.
                 if this.git.seq == seq {
-                    this.refresh_git(cx);
+                    this.refresh_git_after(Some(Instant::now()), cx);
                 }
             });
         })
@@ -1222,8 +1279,53 @@ fn git_refresh_wait(since_last: Option<Duration>) -> Duration {
     })
 }
 
+impl super::state::GitStatus {
+    pub(super) fn snapshot(&self) -> Option<&git::GitSnapshot> {
+        self.observed.as_ref()?.snapshot.as_deref()
+    }
+
+    fn begin_refresh(&mut self, after: Option<Instant>) -> (u64, Option<Instant>) {
+        self.seq += 1;
+        self.at = Some(Instant::now());
+        self.required_after = self.required_after.max(after);
+        (self.seq, self.required_after)
+    }
+
+    fn accept_completion(&mut self, seq: u64) -> bool {
+        if seq <= self.applied_seq {
+            return false;
+        }
+        self.applied_seq = seq;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_refresh_overtaking_a_write_still_reads_the_edit() {
+        use crate::features::git;
+        let Some(repo) = git::tests::stat_dirty_repo("overtaking-write") else {
+            return;
+        };
+        let old = git::snapshot(&repo).unwrap();
+        assert!(!old.files.iter().any(|file| file.path == "same.txt"));
+        let pending = git::hold_inventory(git::toplevel(&repo).unwrap(), old);
+        std::fs::write(repo.join("same.txt"), "new content\n").unwrap();
+        let mut state = super::super::state::GitStatus::default();
+        let (write_seq, write) = state.begin_refresh(Some(std::time::Instant::now()));
+        let (latest, ordinary) = state.begin_refresh(None);
+        // The last request reaches the pool first, while the old scan is held.
+        let first = git::observe(&repo, ordinary).unwrap().snapshot.unwrap();
+        pending.join().unwrap();
+        let second = git::observe(&repo, write).unwrap().snapshot.unwrap();
+        std::fs::remove_dir_all(repo.path()).unwrap();
+        assert_eq!(state.seq, latest);
+        assert!(write_seq < latest);
+        assert!(second.files.iter().any(|file| file.path == "same.txt"));
+        assert_eq!(first, second);
+    }
+
     use std::time::Duration;
 
     use pi_rpc::desktop_rpc::{DesktopMethod, SCHEMA, WIDGET_KEY, decode_widget};
@@ -1238,6 +1340,23 @@ mod tests {
     use crate::features::browser::CanvasNotice;
     use crate::features::session::state::TurnActivity;
     use gentle_core::transcript::NoticeLevel;
+
+    #[test]
+    fn git_completions_progress_during_edits_without_regressing() {
+        let mut git = super::super::state::GitStatus {
+            seq: 2,
+            ..Default::default()
+        };
+        // Each completion arrives with another request already pending.
+        assert!(git.accept_completion(1));
+        git.seq = 3;
+        assert!(git.accept_completion(2));
+        git.seq = 5;
+        assert!(git.accept_completion(4));
+        // Request 3 finishes after 4 has been displayed.
+        assert!(!git.accept_completion(3));
+        assert!(git.accept_completion(5));
+    }
 
     #[test]
     fn git_refreshes_are_spaced_out() {

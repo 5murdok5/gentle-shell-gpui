@@ -22,6 +22,7 @@ use pi_rpc::remote::relay::{EXEC_MAX_TIMEOUT_MS, Exec, ExecOutput};
 
 mod changes;
 mod log;
+mod observation;
 pub mod ops;
 mod refs;
 mod snapshot;
@@ -40,7 +41,10 @@ pub use refs::{
     StashAction, add_worktree, checkout_remote, folder_contents, other_worktree_at, refs_snapshot,
     remove_worktree, stash, unlock_worktree,
 };
+#[cfg(test)]
+pub(crate) use snapshot::hold_inventory;
 pub use snapshot::snapshot;
+pub(crate) use snapshot::{Observation, observe};
 
 /// A read: git's output when it succeeded. On another machine, not when
 /// its output was cut: the parsers would take part of it for all of it.

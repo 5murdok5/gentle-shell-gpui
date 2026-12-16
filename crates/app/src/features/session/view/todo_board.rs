@@ -689,7 +689,7 @@ impl SessionView {
     /// How many files the working tree changed and by how much, as one
     /// quiet line; a click opens the review.
     fn board_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let files = &self.git.snapshot.as_ref()?.files;
+        let files = &self.git.snapshot()?.files;
         if files.is_empty() {
             return None;
         }

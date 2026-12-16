@@ -3,62 +3,181 @@
 //! (not on another machine, whose files aren't this computer's).
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use gentle_core::git::status::{GitSnapshot, parse_numstat, parse_status};
 use pi_rpc::file_cache::{FileCache, Stamp};
 
-use super::{Folder, git};
+use super::{
+    Folder, git,
+    observation::{Pool, Worktree},
+};
 
-/// `None` when `cwd` is not inside a git work tree.
-pub fn snapshot(cwd: &Folder) -> Option<GitSnapshot> {
-    let status = git(
-        cwd,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-        ],
-    )?;
-    // `symbolic-ref` also names the branch of a repository without commits;
-    // it fails only on a detached HEAD.
-    let branch = git(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .map(|b| b.trim().to_string())
-        .filter(|b| !b.is_empty());
-    // Staged + unstaged against HEAD; a repository without commits has no HEAD.
-    // `diff` rewrites a stat-dirty index even without optional locks.
-    let numstat = git(
-        cwd,
-        &[
-            "-c",
-            "diff.autoRefreshIndex=false",
-            "diff",
-            "--numstat",
-            "-z",
-            "HEAD",
-        ],
-    )
-    .or_else(|| {
+static INVENTORIES: LazyLock<Pool> = LazyLock::new(Pool::default);
+
+/// `None` outside a worktree or when the inventory couldn't be completed.
+pub fn snapshot(cwd: &Folder) -> Option<Arc<GitSnapshot>> {
+    observe(cwd, None)?.snapshot
+}
+
+#[cfg(test)]
+pub(crate) fn hold_inventory(top: Folder, old: Arc<GitSnapshot>) -> std::thread::JoinHandle<()> {
+    let key = Worktree(top.clone(), Some(crate::features::backend::for_tab(&top)));
+    let (started, ready) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        INVENTORIES.read(key.clone(), top.clone(), None, || {
+            let (release, requested) = std::sync::mpsc::channel();
+            INVENTORIES.release_on_request(key, top, release);
+            started.send(()).unwrap();
+            requested
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            Some(old)
+        });
+    });
+    ready.recv().unwrap();
+    thread
+}
+
+/// A poll and a tab refresh can finish in either order. Keep the scan's
+/// identity and start time with its result, including for callers that joined.
+#[derive(Clone)]
+pub(crate) struct Observation {
+    pub cwd: Folder,
+    pub top: Folder,
+    pub started: Instant,
+    pub snapshot: Option<Arc<GitSnapshot>>,
+    backend: Option<gentle_core::backend::Backend>,
+    // Metadata lookup can fail after Git has already resolved the root.
+    scope: Option<Folder>,
+}
+
+impl Observation {
+    pub(crate) fn unresolved_scope(cwd: &Folder, top: Folder, started: Instant) -> Self {
+        Self {
+            cwd: cwd.clone(),
+            top,
+            started,
+            snapshot: None,
+            backend: (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd)),
+            scope: None,
+        }
+    }
+
+    pub fn same_inventory(&self, other: &Self) -> bool {
+        self.scope.is_some() && self.scope == other.scope && self.same_worktree(other)
+    }
+
+    fn same_worktree(&self, other: &Self) -> bool {
+        self.top == other.top && self.backend == other.backend
+    }
+
+    /// Unknown scope permits retaining this folder's own badge, never sharing it.
+    pub fn can_retain(&self, old: &Self) -> bool {
+        self.same_inventory(old)
+            || (self.scope.is_none() && self.cwd == old.cwd && self.same_worktree(old))
+    }
+
+    pub fn matches_backend(&self, cwd: &Folder) -> bool {
+        self.backend == (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd))
+    }
+}
+
+/// A resolved root and a failed inventory are different from no repository.
+pub(crate) fn observe(cwd: &Folder, after: Option<Instant>) -> Option<Observation> {
+    let requested = Instant::now();
+    let top = super::toplevel(cwd)?;
+    // A freshly initialized parent of a folder of projects can encompass
+    // the whole workspace. Keep indexed and committed monorepos whole.
+    let unindexed = if !cwd.is_remote() && top != *cwd {
+        let failed = || Observation::unresolved_scope(cwd, top.clone(), requested);
+        let Ok(metadata) = top.join(".git").metadata() else {
+            return Some(failed());
+        };
+        // A linked worktree has a .git file, not a directory.
+        if metadata.is_dir() {
+            let Ok(indexed) = top.join(".git/index").try_exists() else {
+                return Some(failed());
+            };
+            !indexed
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let scope = if unindexed { cwd } else { &top };
+    let backend = (!cwd.is_remote()).then(|| crate::features::backend::for_tab(cwd));
+    let root = Worktree(top.clone(), backend.clone());
+    let (started, snapshot) = INVENTORIES.read(root, scope.clone(), after, || {
+        scan(scope, &top, unindexed).map(Arc::new)
+    });
+    Some(Observation {
+        cwd: cwd.clone(),
+        scope: Some(scope.clone()),
+        top,
+        started,
+        snapshot,
+        backend,
+    })
+}
+
+fn scan(cwd: &Folder, top: &Folder, unindexed: bool) -> Option<GitSnapshot> {
+    // Both queries succeed on an unborn branch. A failed or truncated read
+    // must never mean detached HEAD or permission to skip the HEAD diff.
+    let name = git(cwd, &["branch", "--show-current"])?;
+    let name = name.trim();
+    let branch = (!name.is_empty()).then(|| name.to_owned());
+    let unborn = if let Some(branch) = &branch {
+        let reference = format!("refs/heads/{branch}");
+        // A pattern also matches refs below it (e.g. main/topic for main).
         git(
             cwd,
             &[
-                "-c",
-                "diff.autoRefreshIndex=false",
-                "diff",
-                "--numstat",
-                "-z",
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                &reference,
             ],
-        )
-    })
-    .unwrap_or_default();
+        )?
+        .trim_end()
+            != reference
+    } else {
+        false
+    };
+    let mut args = vec![
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ];
+    if unindexed && unborn {
+        args.extend(["--", "."]);
+    }
+    let status = git(cwd, &args)?;
+    // Staged + unstaged against HEAD. Don't let diff rewrite a stat-dirty
+    // index, or interpret HEAD as a filename.
+    let mut diff = vec![
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "diff",
+        "--numstat",
+        "-z",
+    ];
+    if !unborn {
+        diff.push("HEAD");
+    }
+    diff.push("--");
+    let numstat = git(cwd, &diff)?;
     let mut files = parse_status(&status);
     let stats = parse_numstat(&numstat);
     for file in &mut files {
         if let Some(&(added, removed)) = stats.get(&file.path) {
             (file.added, file.removed) = (added, removed);
         } else if file.status == '?' && !cwd.is_remote() {
-            file.added = count_lines(&cwd.join(&file.path));
+            file.added = count_lines(&top.join(&file.path));
             file.removed = Some(0);
         }
     }
@@ -95,6 +214,39 @@ fn count_lines_in(cache: &FileCache<Option<u64>>, path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unindexed_ancestor_limits_automatic_inventory_to_the_open_folder() {
+        let top = Folder::here(
+            std::env::temp_dir().join(format!("gpui-ancestor-{}", std::process::id())),
+        );
+        let opened = top.at(top.join("opened"));
+        std::fs::create_dir_all(opened.path()).unwrap();
+        super::super::run(&top, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(top.join("outside.txt"), "outside\n").unwrap();
+        std::fs::write(opened.join("new.txt"), "one\ntwo\n").unwrap();
+        let scoped = snapshot(&opened).unwrap();
+        let whole = snapshot(&top).unwrap();
+        std::fs::remove_dir_all(top.path()).unwrap();
+        assert_eq!(scoped.files.len(), 1);
+        assert_eq!(scoped.files[0].path, "opened/new.txt");
+        assert_eq!(scoped.files[0].added, Some(2));
+        assert_eq!(whole.files.len(), 2);
+    }
+
+    #[test]
+    fn committed_monorepo_shares_inventory_and_counts_from_the_root() {
+        let Some(top) = super::super::tests::stat_dirty_repo("monorepo") else {
+            return;
+        };
+        let folder = top.at(top.join("nested"));
+        std::fs::create_dir(folder.path()).unwrap();
+        let nested = snapshot(&folder).unwrap();
+        let full = snapshot(&top).unwrap();
+        std::fs::remove_dir_all(top.path()).unwrap();
+        assert_eq!(nested, full);
+        assert_eq!(nested.files.len(), 2);
+    }
 
     #[test]
     fn untracked_line_counts_are_cached_by_mtime_and_len() {
