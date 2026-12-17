@@ -12,6 +12,12 @@ use gentle_core::remote_machines::Placement;
 /// Tallest one workspace's tab list grows in the Accordion (at 100%)
 /// while other workspaces are listed: about a dozen rows.
 const GROUP_MAX_HEIGHT: f32 = 360.;
+
+/// The Accordion's own padding for a workspace's items: the rows it holds
+/// sit this far right of the guide, so a tab's icon starts clearly past the
+/// workspace's badge and reads as its child, not as its sibling. The
+/// Machines and Bots sections keep their own, tighter inset.
+const ITEMS_PADDING: f32 = 14.;
 use super::*;
 use crate::shared::language;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -95,7 +101,7 @@ impl Workspace {
                     })
                     .flex_none()
                     .ml(rems(10. / 16.))
-                    .pl(rems(4. / 16.))
+                    .pl(rems(ITEMS_PADDING / 16.))
                     .border_l_1()
                     .border_color(ui::border().opacity(0.6))
                     .gap_px();
