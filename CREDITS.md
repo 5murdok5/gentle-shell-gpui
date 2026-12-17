@@ -17,19 +17,19 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 - Derillo (@Derillo)
 - Dylan Ospina (@SrDylanCol)
 - fAcuggod (@fAcuggod)
-- Fernando Gimeno
+- Fernando Gimeno (@fernando-gimeno)
 - Fisi Dj (@fisidj)
 - FrankiNarvaez (@FrankiNarvaez)
-- FranklinF25
+- FranklinF25 (@FranklinF25)
 - Ismael Osuna (@ismaelosuna7824)
-- Ividni
+- Ividni (@Ividni)
 - JaViJeC (@javijec)
-- jereok91
-- Jose A. Mendez Santiago
+- jereok91 (@jereok91)
+- Jose A. Mendez Santiago (@JamsMendez)
 - Josue Rodriguez (@josuerodcat90)
-- Juan Barbat
+- Juan Barbat (@barbatdev)
 - Juan Pa´ (@Juanstudy)
-- JuanPE44
+- JuanPE44 (@JuanPE44)
 - lioneljg (@lioneljg)
 - marcoslescano (@marcoslescano)
 - MarsSall (@MarsSall)
@@ -38,6 +38,6 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 - NunLamedCaf (@mabuabaranlc)
 - Pablo-GNU (@Pablo-GNU)
 - Reaan (@Reaan06)
-- Sergio
-- Temps-code
+- Sergio (@sergioperez8042)
+- Temps-code (@temps-code)
 - Vladotas (@Vladotas)
