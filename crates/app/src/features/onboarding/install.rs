@@ -89,7 +89,8 @@ impl OnboardingView {
                 }
             }
         }
-        if recovered || std::mem::take(&mut self.announce) {
+        let announce = std::mem::take(&mut self.announce);
+        if recovered || announce {
             cx.emit(OnboardingEvent::Installed);
         }
         self.next_queued(cx);

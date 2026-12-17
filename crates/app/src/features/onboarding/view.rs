@@ -715,6 +715,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_install_completion_overlapping_a_recovering_retry_announces_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // An install just finished (its announce is pending) while the user
+        // triggers a Retry whose re-check passes.
+        view.update(cx, |view, _| view.announce = true);
+        view.update(cx, |view, cx| view.retry(CheckId::GentleShell, cx));
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            1,
+            "install completion overlapping a recovering Retry announces once"
+        );
+        view.update(cx, |view, cx| view.check_again(cx));
+        settle(cx);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            1,
+            "a later look does not re-announce the consumed recovery"
+        );
+    }
+
+    #[gpui::test]
     fn retry_rechecks_and_installs_once_when_the_row_still_fails(cx: &mut TestAppContext) {
         let (view, installs, announced, cx) = open(
             cx,
