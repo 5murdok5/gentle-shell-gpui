@@ -105,6 +105,11 @@ pub enum OnboardingEvent {
     Terminal(String),
 }
 
+#[cfg(test)]
+type TestProbe = Arc<dyn Fn() -> Probe + Send + Sync>;
+#[cfg(test)]
+type TestInstall = Arc<dyn Fn(CheckId) -> Result<(), String> + Send + Sync>;
+
 pub struct OnboardingView {
     mode: Mode,
     /// The sequence's steps start coming in after this (the welcome's
@@ -124,6 +129,8 @@ pub struct OnboardingView {
     hold: Option<SetupHold>,
     /// "Install everything": what still runs after the current install.
     queue: VecDeque<CheckId>,
+    /// A retry's re-check in flight: if the row still fails, install it.
+    pending_retry: Option<CheckId>,
     /// Output of the last install, and the check it belongs to.
     log: Vec<String>,
     log_for: Option<CheckId>,
@@ -137,6 +144,10 @@ pub struct OnboardingView {
     registry_sign_in: Option<Result<String, String>>,
     _probe: Task<()>,
     _job: Task<()>,
+    #[cfg(test)]
+    test_probe: Option<TestProbe>,
+    #[cfg(test)]
+    test_install: Option<TestInstall>,
 }
 
 impl EventEmitter<OnboardingEvent> for OnboardingView {}
@@ -155,6 +166,7 @@ impl OnboardingView {
             rechecking: None,
             hold: None,
             queue: VecDeque::new(),
+            pending_retry: None,
             log: Vec::new(),
             log_for: None,
             log_scroll: ScrollHandle::new(),
@@ -163,6 +175,10 @@ impl OnboardingView {
             registry_sign_in: None,
             _probe: Task::ready(()),
             _job: Task::ready(()),
+            #[cfg(test)]
+            test_probe: None,
+            #[cfg(test)]
+            test_install: None,
         };
         match probe {
             Some(probe) => this.apply(probe, cx),
