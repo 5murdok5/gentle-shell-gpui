@@ -82,10 +82,27 @@ fn meaningful_stderr_line(raw: &str) -> Option<&str> {
     lines.find(|line| is_js_error_line(line)).or(Some(first))
 }
 
-/// A JavaScript error line such as `Error: …` or `TypeError: …`.
+/// A JavaScript error line such as `Error: …`, `TypeError: …`,
+/// `Error [ERR_MODULE_NOT_FOUND]: …` or `TypeError [ERR_INVALID_ARG_TYPE]: …`.
 fn is_js_error_line(line: &str) -> bool {
     let Some((head, rest)) = line.split_once(':') else {
         return false;
+    };
+    let head = match head.split_once(" [") {
+        Some((name, code)) => {
+            let Some(code) = code.strip_suffix(']') else {
+                return false;
+            };
+            if code.is_empty()
+                || !code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return false;
+            }
+            name
+        }
+        None => head,
     };
     let named = head == "Error"
         || head.strip_suffix("Error").is_some_and(|name| {
@@ -246,6 +263,35 @@ mod tests {
                 path.display()
             )
         );
+        let esm = [
+            "node:internal/modules/esm/resolve:873",
+            "  throw new ERR_MODULE_NOT_FOUND(",
+            "  ^",
+            "",
+            "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x' imported from C:\\app\\a.mjs",
+            "    at x",
+        ];
+        assert_eq!(
+            failed_version(path, Some(&esm.join("\n")), &english()),
+            format!("{} ({})", esm[4], path.display())
+        );
+        let typed_code = "node:internal/process/execution:78\nthrow err;\n\nTypeError [ERR_INVALID_ARG_TYPE]: Cannot read properties of undefined\n";
+        assert_eq!(
+            failed_version(path, Some(typed_code), &english()),
+            format!(
+                "TypeError [ERR_INVALID_ARG_TYPE]: Cannot read properties of undefined ({})",
+                path.display()
+            )
+        );
+        for not_error in [
+            "node:internal/modules/esm/resolve:873\n\nErrors are bad: x\n",
+            "node:internal/modules/esm/resolve:873\n\nError [lowercase]: x\n",
+        ] {
+            assert_eq!(
+                failed_version(path, Some(not_error), &english()),
+                format!("node:internal/modules/esm/resolve:873 ({})", path.display())
+            );
+        }
         let long = format!(
             "node:internal/modules/cjs/loader:1503\n\nError: {}",
             "é".repeat(320)
