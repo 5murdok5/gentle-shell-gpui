@@ -911,6 +911,12 @@ impl RefsView {
             tip.push('\n');
             tip.push_str(&lock_label(reason, cx));
         }
+        // What the status chips say, for a screen reader too.
+        let mut described = tip.clone();
+        if w.prunable && !w.missing {
+            described.push('\n');
+            described.push_str(&language::text(cx, "files.refs.chip.prunable"));
+        }
         let tree = w.clone();
         let weak = cx.entity().downgrade();
         path_row(
@@ -924,7 +930,7 @@ impl RefsView {
         )
         .role(Role::Button)
         .aria_label(title.clone())
-        .aria_description(w.path.display().to_string())
+        .aria_description(described)
         .cursor_pointer()
         .on_click(cx.listener({
             let tree = tree.clone();

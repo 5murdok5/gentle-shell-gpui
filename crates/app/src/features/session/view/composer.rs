@@ -381,7 +381,10 @@ impl SessionView {
                         }),
                     )
                     .debug_selector(move || format!("attachment-remove-{ix}"))
-                    .aria_label(format!("{remove} {}", ix + 1))
+                    .aria_label(
+                        language::text(cx, "session.composer.remove_image")
+                            .replace("{}", &(ix + 1).to_string()),
+                    )
                     .test_support(),
                 )
             })
@@ -416,7 +419,10 @@ impl SessionView {
                     ("pasted-remove", ix),
                     cx.listener(move |this, _, window, cx| this.remove_pasted(ix, window, cx)),
                 )
-                .aria_label(format!("{remove} {}", ix + 1))
+                .aria_label(
+                    language::text(cx, "session.composer.remove_pasted")
+                        .replace("{}", &(ix + 1).to_string()),
+                )
                 .test_support(),
             )
         });

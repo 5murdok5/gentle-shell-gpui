@@ -1813,6 +1813,7 @@ impl FileTreeView {
             .aria_label(entry.name.clone())
             .aria_level(row.depth + 1)
             .aria_selected(selected)
+            .when(selected, |d| d.aria_active_descendant())
             .when(entry.is_dir, |d| d.aria_expanded(open))
             .child(
                 div()
@@ -1945,30 +1946,21 @@ impl FileTreeView {
             };
             empty_state(IconName::FolderOpen, text).into_any_element()
         } else {
-            // `UniformList` takes no role, so a node around it holds the
-            // rows as one tree; each row says its depth with its level.
-            div()
-                .id("file-tree")
-                .role(Role::Tree)
-                .aria_label(language::text(cx, "files.tree.tab.files"))
-                .size_full()
-                .child(
-                    uniform_list(
-                        "file-tree-rows",
-                        self.rows.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                            let rows = this.rows.clone();
-                            rows[range]
-                                .iter()
-                                .map(|row| this.render_row(row, cx).test_support())
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .size_full()
-                    .p_1p5()
-                    .track_scroll(&self.scroll),
-                )
-                .into_any_element()
+            uniform_list(
+                "file-tree-rows",
+                self.rows.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let rows = this.rows.clone();
+                    rows[range]
+                        .iter()
+                        .map(|row| this.render_row(row, cx).test_support())
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .p_1p5()
+            .track_scroll(&self.scroll)
+            .into_any_element()
         };
         // Over the rows the root shows: why it couldn't be listed again, or
         // that they are only its first entries.
@@ -2003,8 +1995,12 @@ impl FileTreeView {
             None => body,
         };
         let tree = cx.entity().downgrade();
+        // The focused element is the tree's node, so the selected row can
+        // claim the focus for assistive technology.
         div()
             .id("file-tree-files")
+            .role(Role::Tree)
+            .aria_label(language::text(cx, "files.tree.tab.files"))
             .track_focus(&self.focus)
             // Not while a name field is open: its keys are its own.
             .when(self.editing.is_none(), |d| {

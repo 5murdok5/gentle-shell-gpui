@@ -4175,5 +4175,7 @@
   "workspace.badge.icon.atom": "Átomo",
   "workspace.badge.icon.bug": "Insecto",
   "workspace.badge.icon.puzzle": "Rompecabezas",
-  "workspace.badge.icon.cat": "Gato"
+  "workspace.badge.icon.cat": "Gato",
+  "session.composer.remove_image": "Quitar imagen {}",
+  "session.composer.remove_pasted": "Quitar texto pegado {}"
 }
