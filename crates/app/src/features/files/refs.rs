@@ -913,6 +913,10 @@ impl RefsView {
         }
         // What the status chips say, for a screen reader too.
         let mut described = tip.clone();
+        if w.main {
+            described.push('\n');
+            described.push_str(&language::text(cx, "files.refs.main_worktree"));
+        }
         if w.prunable && !w.missing {
             described.push('\n');
             described.push_str(&language::text(cx, "files.refs.chip.prunable"));
