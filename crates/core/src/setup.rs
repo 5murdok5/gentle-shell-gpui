@@ -1,10 +1,10 @@
 //! Pure decisions for the Gentle Shell setup check and installer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallAction {
-    Npm,
+    Npm { prefix: Option<PathBuf> },
     Upgrade,
 }
 
@@ -28,6 +28,7 @@ pub struct Launcher<'a> {
 /// The refusal is in the interface language, read through `text`.
 pub fn install_action(
     launcher: Option<Launcher<'_>>,
+    npm_prefix: impl FnOnce() -> Option<PathBuf>,
     text: &dyn Fn(&'static str) -> String,
 ) -> Result<InstallAction, String> {
     match launcher {
@@ -48,7 +49,9 @@ pub fn install_action(
             text("setup.install.no_second_copy")
         )),
         Some(launcher) if launcher.can_upgrade == Some(true) => Ok(InstallAction::Upgrade),
-        _ => Ok(InstallAction::Npm),
+        _ => Ok(InstallAction::Npm {
+            prefix: npm_prefix(),
+        }),
     }
 }
 
@@ -192,14 +195,24 @@ mod tests {
             stderr,
         };
         assert_eq!(
-            install_action(Some(found(Some(stderr))), &english()).unwrap_err(),
+            install_action(
+                Some(found(Some(stderr))),
+                || panic!("npm is not asked when refusing"),
+                &english()
+            )
+            .unwrap_err(),
             format!(
                 "{stderr} ({})\nNo second gentle-pi copy was installed.",
                 path.display()
             )
         );
         assert_eq!(
-            install_action(Some(found(None)), &english()).unwrap_err(),
+            install_action(
+                Some(found(None)),
+                || panic!("npm is not asked when refusing"),
+                &english()
+            )
+            .unwrap_err(),
             format!(
                 "{} didn't report its version (Node.js or Pi may be missing)\nNo second gentle-pi copy was installed.",
                 path.display()
@@ -320,6 +333,7 @@ mod tests {
                     npm_global: false,
                     stderr: None,
                 }),
+                || panic!("npm is not asked when refusing"),
                 &english()
             )
             .unwrap_err(),
@@ -333,7 +347,17 @@ mod tests {
     #[test]
     fn npm_and_upgrade_choices_are_preserved() {
         let path = Path::new("/npm/gentle-shell");
-        assert_eq!(install_action(None, &english()), Ok(InstallAction::Npm));
+        let prefix = PathBuf::from("/data/npm-global");
+        assert_eq!(
+            install_action(None, || Some(prefix.clone()), &english()),
+            Ok(InstallAction::Npm {
+                prefix: Some(prefix.clone())
+            })
+        );
+        assert_eq!(
+            install_action(None, || None, &english()),
+            Ok(InstallAction::Npm { prefix: None })
+        );
         for can_upgrade in [None, Some(false)] {
             assert_eq!(
                 install_action(
@@ -345,9 +369,12 @@ mod tests {
                         npm_global: true,
                         stderr: Some("node missing"),
                     }),
+                    || Some(prefix.clone()),
                     &english()
                 ),
-                Ok(InstallAction::Npm)
+                Ok(InstallAction::Npm {
+                    prefix: Some(prefix.clone())
+                })
             );
         }
         for protected in [false, true] {
@@ -361,6 +388,7 @@ mod tests {
                         npm_global: false,
                         stderr: None,
                     }),
+                    || panic!("npm is not asked for an upgrade"),
                     &english()
                 ),
                 Ok(InstallAction::Upgrade)
@@ -381,23 +409,40 @@ mod tests {
             stderr,
         };
         assert_eq!(
-            install_action(Some(found(pnpm, false, Some(stderr))), &english()).unwrap_err(),
+            install_action(
+                Some(found(pnpm, false, Some(stderr))),
+                || panic!("npm is not asked when refusing"),
+                &english()
+            )
+            .unwrap_err(),
             format!(
                 "Error: Cannot find module 'C:\\pnpm\\gentle-shell.mjs' ({})\nNo second gentle-pi copy was installed.",
                 pnpm.display()
             )
         );
         assert_eq!(
-            install_action(Some(found(pnpm, false, None)), &english()).unwrap_err(),
+            install_action(
+                Some(found(pnpm, false, None)),
+                || panic!("npm is not asked when refusing"),
+                &english()
+            )
+            .unwrap_err(),
             format!(
                 "{} didn't report its version (Node.js or Pi may be missing)\nNo second gentle-pi copy was installed.",
                 pnpm.display()
             )
         );
         let npm = Path::new(r"C:\Users\ana\AppData\Roaming\npm\gentle-shell.cmd");
+        let prefix = PathBuf::from(r"C:\Users\ana\AppData\Roaming\npm");
         assert_eq!(
-            install_action(Some(found(npm, true, Some(stderr))), &english()),
-            Ok(InstallAction::Npm)
+            install_action(
+                Some(found(npm, true, Some(stderr))),
+                || Some(prefix.clone()),
+                &english()
+            ),
+            Ok(InstallAction::Npm {
+                prefix: Some(prefix)
+            })
         );
     }
 }

@@ -190,18 +190,42 @@ fn launcher_status(version: &LauncherVersion, words: &Words) -> (Status, Fix) {
 
 // ── npm prefix ─────────────────────────────────────────────────────────────
 
-/// Where `npm install -g` should go: `None` for npm's own global prefix (the
-/// managed Node's is always writable), else the app's user prefix.
-pub fn choose_prefix(
+/// Where Setup's `npm install -g` writes, resolved once before the
+/// replacement check and carried into the install command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NpmDestination {
+    /// npm's own global prefix (the managed Node's is always writable).
+    Global(PathBuf),
+    /// The app's `toolchain/npm-global`, when the global one needs root.
+    User(PathBuf),
+}
+
+impl NpmDestination {
+    fn prefix(&self) -> &Path {
+        match self {
+            Self::Global(prefix) | Self::User(prefix) => prefix,
+        }
+    }
+}
+
+/// Where `npm install -g` should go: npm's own global prefix when the managed
+/// Node's or the global prefix is writable, else the app's user prefix.
+/// `global` is the `npm prefix -g` answer the caller resolved once, so the
+/// replacement check and the install use the same destination.
+fn choose_prefix(
     npm: &Path,
     managed_node: Option<&Path>,
-    global_writable: impl FnOnce() -> bool,
-    user_prefix: &Path,
-) -> Option<PathBuf> {
-    if managed_node.is_some_and(|dir| npm.starts_with(dir)) || global_writable() {
-        None
+    global: Option<PathBuf>,
+    global_writable: bool,
+    user_prefix: Option<&Path>,
+) -> Option<NpmDestination> {
+    if managed_node.is_some_and(|dir| npm.starts_with(dir)) || global_writable {
+        global.map(NpmDestination::Global)
     } else {
-        Some(user_prefix.to_path_buf())
+        match user_prefix {
+            Some(prefix) => Some(NpmDestination::User(prefix.to_path_buf())),
+            None => global.map(NpmDestination::Global),
+        }
     }
 }
 
@@ -231,37 +255,30 @@ fn prefix_writable(prefix: &Path) -> bool {
     dirs.iter().all(|d| writable(d))
 }
 
-/// Whether `npm install -g` can write npm's global prefix without sudo.
-fn global_prefix_writable(npm: &Path) -> bool {
-    global_prefix(npm).is_some_and(|prefix| prefix_writable(&prefix))
-}
-
-/// The prefix a global npm install should use (see `choose_prefix`).
-pub fn install_prefix(npm: &Path) -> Option<PathBuf> {
-    let toolchain = toolchain_dir()?;
+/// The prefix Setup's `npm install -g` writes to (see `choose_prefix`),
+/// asking npm once for its global prefix.
+fn npm_install_destination(npm: &Path) -> Option<NpmDestination> {
+    let toolchain = toolchain_dir();
+    let managed_node = toolchain.as_deref().map(|dir| dir.join("node"));
+    let user_prefix = toolchain.as_deref().map(|dir| dir.join("npm-global"));
+    let global = global_prefix(npm);
+    let global_writable = global.as_deref().is_some_and(prefix_writable);
     choose_prefix(
         npm,
-        Some(&toolchain.join("node")),
-        || global_prefix_writable(npm),
-        &toolchain.join("npm-global"),
+        managed_node.as_deref(),
+        global,
+        global_writable,
+        user_prefix.as_deref(),
     )
 }
 
-/// The prefix Setup's `npm install -g` writes to: the app's user prefix when
-/// npm's global one needs root, else npm's own global prefix.
-fn npm_install_destination(npm: &Path) -> Option<PathBuf> {
-    match install_prefix(npm) {
-        Some(prefix) => Some(prefix),
-        None => global_prefix(npm),
-    }
-}
-
 /// Whether Setup's `npm install -g` would replace `launcher`: it lies in the
-/// bin folder of the prefix that install writes to. `false` when npm reports
-/// no prefix, so Setup refuses instead of risking a second copy.
-fn npm_install_replaces(launcher: &Path, npm: &Path) -> bool {
-    npm_install_destination(npm)
-        .is_some_and(|prefix| same_folder(launcher.parent(), &prefix_bin(&prefix, cfg!(windows))))
+/// bin folder of the destination already resolved for the install.
+fn npm_install_replaces(launcher: &Path, destination: &NpmDestination) -> bool {
+    same_folder(
+        launcher.parent(),
+        &prefix_bin(destination.prefix(), cfg!(windows)),
+    )
 }
 
 fn same_folder(left: Option<&Path>, right: &Path) -> bool {
@@ -287,18 +304,37 @@ pub fn install_gentle_shell(log: &Log, words: &Words) -> Result<(), String> {
     install_found(launcher().ok(), log, words)
 }
 
-fn installation_action(
-    found: Option<&Launcher>,
-    words: &Words,
-) -> Result<gentle_core::setup::InstallAction, String> {
-    installation_action_with(found, words, || pi_rpc::find_program("npm"))
+/// The npm executable and destination resolved once for a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NpmPlan {
+    npm: PathBuf,
+    destination: Option<NpmDestination>,
+}
+
+/// What Setup decided and, when it needs npm, the executable and destination
+/// resolved for that decision.
+#[derive(Debug, PartialEq, Eq)]
+struct InstallDecision {
+    action: gentle_core::setup::InstallAction,
+    npm: Option<NpmPlan>,
 }
 
 fn installation_action_with(
     found: Option<&Launcher>,
     words: &Words,
-    find_npm: impl FnOnce() -> Option<PathBuf>,
-) -> Result<gentle_core::setup::InstallAction, String> {
+    find_npm: impl Fn() -> Option<PathBuf>,
+) -> Result<InstallDecision, String> {
+    let npm_cell = std::cell::OnceCell::<Option<NpmPlan>>::new();
+    let resolve_npm = || {
+        npm_cell
+            .get_or_init(|| {
+                find_npm().map(|npm| NpmPlan {
+                    destination: npm_install_destination(&npm),
+                    npm,
+                })
+            })
+            .as_ref()
+    };
     let protected = found.is_some_and(|launcher| {
         launcher.version.is_none() && launcher.spec.requires_installer_repair()
     });
@@ -309,13 +345,17 @@ fn installation_action_with(
             .is_some_and(|version| parse_version(&version.gentle_shell).is_none())
     });
     let broken = found.filter(|launcher| !protected && launcher.version.is_none());
-    let npm_global = broken.is_some_and(move |launcher| {
-        find_npm().is_some_and(|npm| npm_install_replaces(&launcher.spec.launcher, &npm))
+    let npm_global = broken.is_some_and(|launcher| {
+        resolve_npm().is_some_and(|plan| {
+            plan.destination.as_ref().is_some_and(|destination| {
+                npm_install_replaces(&launcher.spec.launcher, destination)
+            })
+        })
     });
     let stderr = found
         .filter(|launcher| launcher.version.is_none() && (protected || !npm_global))
         .and_then(|launcher| pi_rpc::version_stderr(&launcher.spec));
-    gentle_core::setup::install_action(
+    let action = gentle_core::setup::install_action(
         found.map(|launcher| gentle_core::setup::Launcher {
             path: &launcher.spec.launcher,
             can_upgrade: launcher.version.as_ref().map(|version| {
@@ -326,35 +366,70 @@ fn installation_action_with(
             npm_global,
             stderr: stderr.as_deref(),
         }),
+        || {
+            resolve_npm()
+                .and_then(|plan| plan.destination.as_ref())
+                .map(|destination| destination.prefix().to_path_buf())
+        },
         &|key| words.text(key),
-    )
+    )?;
+    Ok(InstallDecision {
+        action,
+        npm: npm_cell.into_inner().flatten(),
+    })
 }
 
 fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<(), String> {
-    match (installation_action(found.as_ref(), words)?, found.as_ref()) {
+    install_found_with(found, log, words, || pi_rpc::find_program("npm"))
+}
+
+fn install_found_with(
+    found: Option<Launcher>,
+    log: &Log,
+    words: &Words,
+    find_npm: impl Fn() -> Option<PathBuf>,
+) -> Result<(), String> {
+    let InstallDecision { action, npm } =
+        installation_action_with(found.as_ref(), words, find_npm)?;
+    match (action, found.as_ref()) {
         (gentle_core::setup::InstallAction::Upgrade, Some(launcher)) => {
-            return upgrade_gentle_shell(&launcher.spec, log, words);
+            upgrade_gentle_shell(&launcher.spec, log, words)
         }
         (gentle_core::setup::InstallAction::Upgrade, None) => {
             unreachable!("an upgrade requires a resolved launcher")
         }
-        (gentle_core::setup::InstallAction::Npm, _) => {}
-    }
-    if cfg!(windows) {
-        let go = pi_rpc::find_program("go")
-            .and_then(|go| output_of(&go, &["version"]))
-            .and_then(|out| go_version(&out));
-        if go.is_none_or(|v: Version| v < MIN_GO) {
-            return Err(format!(
-                "{} {} {}",
-                words.shell_needs_go_prefix,
-                show_version(MIN_GO),
-                words.shell_needs_go_suffix
-            ));
+        (gentle_core::setup::InstallAction::Npm { prefix }, _) => {
+            if cfg!(windows) {
+                let go = pi_rpc::find_program("go")
+                    .and_then(|go| output_of(&go, &["version"]))
+                    .and_then(|out| go_version(&out));
+                if go.is_none_or(|v: Version| v < MIN_GO) {
+                    return Err(format!(
+                        "{} {} {}",
+                        words.shell_needs_go_prefix,
+                        show_version(MIN_GO),
+                        words.shell_needs_go_suffix
+                    ));
+                }
+            }
+            npm_install(prefix, npm, log, words)
         }
     }
-    let npm = pi_rpc::find_program("npm").ok_or_else(|| words.shell_no_npm.clone())?;
-    let mut command = pi_rpc::command(&npm);
+}
+
+/// Run `npm install -g gentle-pi` with the destination decided in the check;
+/// npm's prefix is never queried again here.
+fn npm_install(
+    prefix: Option<PathBuf>,
+    npm_plan: Option<NpmPlan>,
+    log: &Log,
+    words: &Words,
+) -> Result<(), String> {
+    let Some(plan) = npm_plan else {
+        return Err(words.shell_no_npm.clone());
+    };
+    let admin_prefix = matches!(plan.destination, Some(NpmDestination::User(_)));
+    let mut command = pi_rpc::command(&plan.npm);
     command.args([
         "install",
         "-g",
@@ -362,15 +437,17 @@ fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<()
         "--allow-scripts=gentle-pi",
         "--foreground-scripts",
     ]);
-    if let Some(prefix) = install_prefix(&npm) {
-        log(format!(
-            "{} {} {}",
-            words.shell_admin_prefix,
-            prefix.display(),
-            words.shell_admin_suffix
-        ));
-        std::fs::create_dir_all(prefix_bin(&prefix, cfg!(windows)))
-            .map_err(|e| format!("{} {}: {e}", words.error_create, prefix.display()))?;
+    if let Some(prefix) = prefix {
+        if admin_prefix {
+            log(format!(
+                "{} {} {}",
+                words.shell_admin_prefix,
+                prefix.display(),
+                words.shell_admin_suffix
+            ));
+            std::fs::create_dir_all(prefix_bin(&prefix, cfg!(windows)))
+                .map_err(|e| format!("{} {}: {e}", words.error_create, prefix.display()))?;
+        }
         command.arg("--prefix").arg(&prefix);
     }
     log(words.shell_npm_installing.clone());
@@ -734,6 +811,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = TempDir::new("gs-pnpm-retry");
+        let prefix = dir.path.join("npm-prefix");
+        std::fs::create_dir_all(prefix_bin(&prefix, cfg!(windows))).unwrap();
+        let npm = fake_npm(&dir.path.join("fake-npm"), &prefix);
         let launcher_path = dir.path.join("pnpm").join("bin").join(if cfg!(windows) {
             "gentle-shell.cmd"
         } else {
@@ -758,7 +838,9 @@ mod tests {
             log_count.fetch_add(1, Ordering::Relaxed);
         };
         assert_eq!(
-            install_found(Some(launcher), &log, &Words::english()),
+            install_found_with(Some(launcher), &log, &Words::english(), || {
+                Some(npm.clone())
+            }),
             Err(format!(
                 "gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. ({})\nNo second gentle-pi copy was installed.",
                 launcher_path.display()
@@ -766,6 +848,60 @@ mod tests {
         );
         assert_eq!(log_count.load(Ordering::Relaxed), 0);
         assert_eq!(std::fs::read(&profiles).unwrap(), b"existing profiles");
+    }
+
+    #[test]
+    fn install_uses_the_destination_decided_in_the_check() {
+        let dir = TempDir::new("gs-npm-destination");
+        let first = dir.path.join("first-prefix");
+        let later = dir.path.join("later-prefix");
+        std::fs::create_dir_all(prefix_bin(&first, cfg!(windows))).unwrap();
+        std::fs::create_dir_all(prefix_bin(&later, cfg!(windows))).unwrap();
+        let npm_dir = dir.path.join("fake-npm");
+        let npm = scripted_npm(&npm_dir, &first, &later);
+        let launcher_path = prefix_bin(&first, cfg!(windows)).join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&launcher_path);
+        let launcher = Launcher {
+            spec: pi_rpc::LaunchSpec {
+                program: launcher_path.clone(),
+                args: Vec::new(),
+                cwd: dir.path.clone(),
+                env: Vec::new(),
+                launcher: launcher_path,
+                bundled: None,
+            },
+            version: None,
+        };
+        let words = Words::english();
+        let decision =
+            installation_action_with(Some(&launcher), &words, || Some(npm.clone())).unwrap();
+        let InstallDecision {
+            action,
+            npm: npm_plan,
+        } = decision;
+        let prefix = match action {
+            gentle_core::setup::InstallAction::Npm { prefix } => prefix,
+            other => panic!("expected an npm install, got {other:?}"),
+        };
+        assert_eq!(prefix.as_deref(), Some(first.as_path()));
+        let log = |_: String| {};
+        let result = npm_install(prefix, npm_plan, &log, &words);
+        let error = result.unwrap_err();
+        assert!(
+            error.starts_with("npm install -g gentle-pi"),
+            "expected the install to run with the first destination, got: {error}"
+        );
+        let args = std::fs::read_to_string(npm_dir.join("args.log")).unwrap_or_default();
+        assert!(
+            args.contains("--prefix") && args.contains(&first.display().to_string()),
+            "install command did not carry the first destination: {args:?}"
+        );
+        let queries = std::fs::read_to_string(npm_dir.join("queries.log")).unwrap_or_default();
+        assert_eq!(queries.lines().count(), 1, "{queries:?}");
     }
 
     #[test]
@@ -798,13 +934,34 @@ mod tests {
     fn installation_keeps_npm_fallback_and_upgrade_threshold() {
         use gentle_core::setup::InstallAction;
         let words = Words::english();
-
-        assert_eq!(installation_action(None, &words), Ok(InstallAction::Npm));
         let dir = TempDir::new("gs-install-action");
         let prefix = dir.path.join("npm-prefix");
         let bin = prefix_bin(&prefix, cfg!(windows));
         std::fs::create_dir_all(&bin).unwrap();
         let npm = fake_npm(&prefix, &prefix);
+        let resolved = || InstallDecision {
+            action: InstallAction::Npm {
+                prefix: Some(prefix.clone()),
+            },
+            npm: Some(NpmPlan {
+                npm: npm.clone(),
+                destination: Some(NpmDestination::Global(prefix.clone())),
+            }),
+        };
+
+        // Without a launcher, npm installs into the resolved destination.
+        assert_eq!(
+            installation_action_with(None, &words, || Some(npm.clone())),
+            Ok(resolved())
+        );
+        assert_eq!(
+            installation_action_with(None, &words, || None),
+            Ok(InstallDecision {
+                action: InstallAction::Npm { prefix: None },
+                npm: None,
+            })
+        );
+
         let npm_launcher = bin.join(if cfg!(windows) {
             "gentle-shell.cmd"
         } else {
@@ -824,7 +981,7 @@ mod tests {
         };
         assert_eq!(
             installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
-            Ok(InstallAction::Npm)
+            Ok(resolved())
         );
 
         // An unprotected launcher outside npm's prefix refuses instead of
@@ -852,19 +1009,23 @@ mod tests {
             Err(refused)
         );
 
-        // Working launchers keep their upgrade threshold without asking npm.
-        for (version, expected) in [
-            ("4.0.9", InstallAction::Npm),
-            ("4.1.0", InstallAction::Upgrade),
-            ("4.8.0", InstallAction::Upgrade),
-            ("4.8.0-main.3dc902975591", InstallAction::Upgrade),
-        ] {
+        // A working old launcher is replaced with npm into the same resolved
+        // destination.
+        launcher.version = parse_launcher_version("gentle-shell 4.0.9\n");
+        assert_eq!(
+            installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
+            Ok(resolved())
+        );
+        // Newer working launchers keep their upgrade without asking npm.
+        for version in ["4.1.0", "4.8.0", "4.8.0-main.3dc902975591"] {
             launcher.version = parse_launcher_version(&format!("gentle-shell {version}\n"));
             assert_eq!(
                 installation_action_with(Some(&launcher), &words, || {
-                    panic!("npm is not asked for a working launcher")
-                }),
-                Ok(expected),
+                    panic!("npm is not asked for an upgrade")
+                })
+                .unwrap()
+                .action,
+                InstallAction::Upgrade,
                 "{version}"
             );
         }
@@ -1067,6 +1228,35 @@ mod tests {
         path
     }
 
+    /// A fake npm whose `prefix -g` prints `first` the first time and
+    /// `later` after that; every query is appended to `queries.log` in
+    /// `dir`, and an install writes its arguments to `args.log` there and
+    /// fails.
+    fn scripted_npm(dir: &Path, first: &Path, later: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let script = if cfg!(windows) {
+            format!(
+                "@echo off\r\nsetlocal\r\nset \"HERE=%~dp0\"\r\nif \"%1\"==\"prefix\" goto prefix\r\n> \"%HERE%args.log\" echo %*\r\nexit /b 1\r\n:prefix\r\n>> \"%HERE%queries.log\" echo prefix\r\nif exist \"%HERE%asked\" goto later\r\n> \"%HERE%asked\" echo 1\r\necho {}\r\nexit /b 0\r\n:later\r\necho {}\r\nexit /b 0\r\n",
+                first.display(),
+                later.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nhere=${{0%/*}}\nif [ \"$1\" = \"prefix\" ]; then\n  printf 'prefix\\n' >> \"$here/queries.log\"\n  if [ -e \"$here/asked\" ]; then\n    printf '%s\\n' '{later}'\n  else\n    : > \"$here/asked\"\n    printf '%s\\n' '{first}'\n  fi\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$here/args.log\"\nexit 1\n",
+                first = first.display(),
+                later = later.display()
+            )
+        };
+        let path = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
     /// A broken launcher script outside any managed install.
     fn write_broken_launcher(path: &Path) {
         if let Some(dir) = path.parent() {
@@ -1178,7 +1368,9 @@ mod tests {
                 version: parse_launcher_version(&format!("gentle-shell {version}\n")),
             };
             assert_eq!(
-                installation_action(Some(&launcher), &words),
+                installation_action_with(Some(&launcher), &words, || {
+                    panic!("npm is not asked when refusing")
+                }),
                 Err(format!(
                     "{} is a local checkout with no release version; update it directly instead.\nNo second gentle-pi copy was installed.",
                     path.display()
@@ -1201,28 +1393,56 @@ mod tests {
     fn decides_the_npm_prefix() {
         let user = Path::new("/data/toolchain/npm-global");
         let managed = Path::new("/data/toolchain/node");
-        // The managed Node's own prefix is always used, without probing.
+        let global = PathBuf::from("/usr/local");
+        // The managed Node's own global prefix is used even when it looks
+        // unwritable.
         assert_eq!(
             choose_prefix(
                 &managed.join("bin/npm"),
                 Some(managed),
-                || panic!("not probed"),
-                user
+                Some(global.clone()),
+                false,
+                Some(user)
             ),
-            None
+            Some(NpmDestination::Global(global.clone()))
         );
+        // A writable global prefix is used without falling back to the app's.
         assert_eq!(
             choose_prefix(
                 Path::new("/opt/homebrew/bin/npm"),
                 Some(managed),
-                || true,
-                user
+                Some(global.clone()),
+                true,
+                Some(user)
             ),
-            None
+            Some(NpmDestination::Global(global.clone()))
+        );
+        // Otherwise the app's user prefix is used.
+        assert_eq!(
+            choose_prefix(
+                Path::new("/usr/bin/npm"),
+                Some(managed),
+                Some(global.clone()),
+                false,
+                Some(user)
+            ),
+            Some(NpmDestination::User(user.to_path_buf()))
+        );
+        // Without a toolchain user prefix, the global answer is still used
+        // when npm reported one.
+        assert_eq!(
+            choose_prefix(
+                Path::new("/usr/bin/npm"),
+                None,
+                Some(global.clone()),
+                false,
+                None
+            ),
+            Some(NpmDestination::Global(global))
         );
         assert_eq!(
-            choose_prefix(Path::new("/usr/bin/npm"), Some(managed), || false, user),
-            Some(user.to_path_buf())
+            choose_prefix(Path::new("/usr/bin/npm"), None, None, false, None),
+            None
         );
     }
 }
