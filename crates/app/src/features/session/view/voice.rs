@@ -28,7 +28,7 @@ impl SessionView {
             return None;
         }
         let machine = voice.machine();
-        let starting = machine.phase() == VoicePhase::Starting;
+        let starting = machine.phase() == VoicePhase::Starting && !voice.start_unconfirmed();
         let (icon, color, tip, active) = if machine.installing() {
             let installing = language::text(cx, "session.voice.installing");
             let tip = match machine.download().filter(|d| d.total_bytes > 0) {
@@ -46,6 +46,12 @@ impl SessionView {
                     ui::faint(),
                     language::text(cx, "session.voice.transcribing"),
                     false,
+                ),
+                VoicePhase::Starting if voice.start_unconfirmed() => (
+                    IconName::Mic,
+                    ui::danger(),
+                    language::text(cx, "session.voice.unconfirmed"),
+                    true,
                 ),
                 VoicePhase::Starting => (
                     IconName::LoaderCircle,

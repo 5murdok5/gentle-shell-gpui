@@ -91,11 +91,10 @@ fn answer(view: &Entity<SessionView>, cx: &mut VisualTestContext, id: &str, data
     feed(view, cx, &response(id, data));
 }
 
-/// Feed one record through the slice and the wiring's effects.
+/// Route the widget through the same stream and repaint path as the backend.
 fn feed(view: &Entity<SessionView>, cx: &mut VisualTestContext, request: &pi_rpc::UiRequest) {
-    view.update(cx, |view, cx| {
-        let applied = view.desktop.voice_apply(request);
-        view.apply_voice(applied, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.stream_batch([pi_rpc::Incoming::Ui(request.clone())], window, cx);
     });
     cx.run_until_parked();
 }
@@ -111,14 +110,21 @@ fn caret_to_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     });
 }
 
-/// Start a recording on the tab: toggle, take the start request, answer it,
-/// and open the mic with a recording event.
-fn recording(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+/// Accept a start and retain its deadline token without a live transport.
+fn accepted_start(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> u64 {
     occupy(view, cx);
     view.update(cx, |view, cx| view.toggle_voice(cx));
-    let (id, method) = pump(view, cx);
-    assert_eq!(method, "voice_start");
-    answer(view, cx, &id, json!({"ok": true}));
+    let start = view.update(cx, |view, _| {
+        view.desktop.session().abandon();
+        view.desktop.voice_pump().sends.remove(0)
+    });
+    assert_eq!(start.request.method(), DesktopMethod::VoiceStart);
+    answer(view, cx, start.request.request_id(), json!({"ok": true}));
+    start.generation
+}
+
+fn recording(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    accepted_start(view, cx);
     feed(view, cx, &event(2, status(true, true, false)));
 }
 
@@ -185,6 +191,61 @@ fn the_toggle_round_trip_inserts_the_transcript_without_sending(cx: &mut TestApp
     feed(&view, cx, &event(4, status(true, false, false)));
     assert_eq!(composer_text(&view, cx), "hola mundo");
     view.read_with(cx, |view, _| assert!(view.pasted.is_empty()));
+}
+
+#[gpui::test]
+fn a_start_without_worker_updates_offers_a_status_check_not_another_start(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "draft");
+    let generation = accepted_start(&view, cx);
+    feed(&view, cx, &event(2, status(true, false, false)));
+    assert!(drawn(cx, "voice-starting"));
+
+    // The worker exits without a recording or terminal event. Fire the
+    // original request's deadline while another slice holds the slot.
+    occupy(&view, cx);
+    view.update(cx, |view, cx| {
+        let applied = view.desktop.voice_expire(generation);
+        view.apply_voice(applied, cx);
+        view.sync_voice(cx);
+        assert_eq!(
+            view.desktop.session().pending().unwrap().1,
+            DesktopMethod::GetSnapshot
+        );
+    });
+    assert!(drawn(cx, "voice-starting"));
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_status");
+    answer(&view, cx, &id, status(true, false, false));
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-button"));
+    assert_eq!(composer_text(&view, cx), "draft");
+    occupy(&view, cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    assert_eq!(pump(&view, cx).1, "voice_status");
+}
+
+#[gpui::test]
+fn a_failed_start_check_offers_status_not_a_second_start(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    let generation = accepted_start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.desktop.voice_expire(generation);
+        // No transport: the normal send path expires the check immediately.
+        view.sync_voice(cx);
+    });
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-button"));
+    occupy(&view, cx);
+    view.update(cx, |view, cx| {
+        assert!(view.desktop.voice().recording(), "Esc still owns the mic");
+        assert!(!view.desktop.voice_stop());
+        view.toggle_voice(cx);
+    });
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_status");
+    answer(&view, cx, &id, status(true, true, false));
+    assert!(drawn(cx, "voice-recording-pulse"));
 }
 
 #[gpui::test]

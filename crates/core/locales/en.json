@@ -1126,6 +1126,7 @@
   "session.voice.stop_tooltip": "Stop and transcribe",
   "session.voice.transcribing": "Transcribing…",
   "session.voice.starting": "Starting microphone…",
+  "session.voice.unconfirmed": "Microphone status unknown. Click to check again or press Esc to cancel.",
   "session.voice.listening": "Listening…",
   "session.voice.installing": "Installing the voice model",
   "session.voice.install_title": "Install the voice model?",
