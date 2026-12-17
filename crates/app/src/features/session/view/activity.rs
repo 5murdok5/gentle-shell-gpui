@@ -533,6 +533,7 @@ impl SessionView {
         };
         let weak = cx.entity().downgrade();
         let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let row_labels: Vec<SharedString> = rows.iter().map(|row| row.1.clone().into()).collect();
         let label: SharedString = tally.label().into();
         let shown = *open.read(cx);
         let set_open = {
@@ -583,11 +584,14 @@ impl SessionView {
                 // than tall over the conversation.
                 .wide(width, rems(200. / 16.))
                 .spanning()
-                .row_click(std::rc::Rc::new(move |ix, _, cx| {
-                    if let Some(id) = ids.get(ix) {
-                        let _ = weak.update(cx, |this, cx| this.show_job(id, cx));
-                    }
-                })),
+                .row_click(
+                    row_labels,
+                    std::rc::Rc::new(move |ix, _, cx| {
+                        if let Some(id) = ids.get(ix) {
+                            let _ = weak.update(cx, |this, cx| this.show_job(id, cx));
+                        }
+                    }),
+                ),
             move || {
                 rows.iter()
                     .map(|(id, label, status, color, elapsed)| {
@@ -766,6 +770,7 @@ impl SessionView {
         let weak = cx.entity().downgrade();
         let open_agents = weak.clone();
         let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let row_labels: Vec<SharedString> = rows.iter().map(|row| row.1.clone().into()).collect();
         let active_unit = language::text(
             cx,
             if active == 1 {
@@ -792,13 +797,16 @@ impl SessionView {
                 },
             )
             .pill(format!("{total} {total_unit}"), ui::muted())
-            .row_click(std::rc::Rc::new(move |ix, _, cx| {
-                if let Some(id) = ids.get(ix).cloned() {
-                    let _ = weak.update(cx, |_, cx| {
-                        cx.emit(super::super::SessionEvent::OpenAgentActivity(id));
-                    });
-                }
-            }))
+            .row_click(
+                row_labels,
+                std::rc::Rc::new(move |ix, _, cx| {
+                    if let Some(id) = ids.get(ix).cloned() {
+                        let _ = weak.update(cx, |_, cx| {
+                            cx.emit(super::super::SessionEvent::OpenAgentActivity(id));
+                        });
+                    }
+                }),
+            )
             .footer_action(Box::new(move |_window, cx| {
                 h_flex()
                     .child(
@@ -908,6 +916,8 @@ impl SessionView {
             h_flex()
                 .id("review-changes")
                 .debug_selector(|| "review-changes".into())
+                .role(Role::Button)
+                .aria_label(tip.clone())
                 .flex_none()
                 // The box of an xsmall ghost button, as its neighbours.
                 .h_5()
@@ -930,7 +940,8 @@ impl SessionView {
                     cx.emit(crate::features::session::SessionEvent::OpenScreen(
                         gentle_core::commands::Screen::Changes,
                     ))
-                })),
+                }))
+                .test_support(),
         )
     }
 
@@ -1038,6 +1049,8 @@ fn render_memory_button(
     let tip = format!("{}\n{opens}", memory_status_text(&status, cx));
     h_flex()
         .id("engram-memory")
+        .role(Role::Button)
+        .aria_label(opens)
         .flex_none()
         // The box of an xsmall ghost button, as its neighbours.
         .h_5()
@@ -1062,6 +1075,7 @@ fn render_memory_button(
                 target.clone(),
             ))
         }))
+        .test_support()
 }
 
 /// An extra control at a chip card header's right side (where the count
@@ -1092,7 +1106,9 @@ pub(super) struct ChipPopoverOptions {
     pills: Vec<(SharedString, Hsla)>,
     action: Option<ChipHeaderAction>,
     footer_action: Option<ChipFooterAction>,
-    row_click: Option<ChipRowClick>,
+    /// Each clickable row's accessible name (its job label or helper name)
+    /// and what a click on it does.
+    row_click: Option<(Vec<SharedString>, ChipRowClick)>,
     mono: bool,
     /// The card's width and its list's height when not the default
     /// 360×380 (see [`ChipPopoverOptions::wide`]).
@@ -1187,9 +1203,10 @@ impl ChipPopoverOptions {
         self
     }
 
-    /// Rows that act on click (see [`ChipRowClick`]).
-    pub(super) fn row_click(mut self, click: ChipRowClick) -> Self {
-        self.row_click = Some(click);
+    /// Rows that act on click (see [`ChipRowClick`]), named by `labels`, one
+    /// per row in order.
+    pub(super) fn row_click(mut self, labels: Vec<SharedString>, click: ChipRowClick) -> Self {
+        self.row_click = Some((labels, click));
         self
     }
 
@@ -1368,14 +1385,14 @@ pub(super) fn chip_popover(
             let rows = body();
             // Rows that act on click take the keyboard too: ↑/↓ move a
             // highlight, Enter does what a click on it does.
-            let keys = row_click.as_ref().map(|click| {
+            let keys = row_click.as_ref().map(|(labels, click)| {
                 let keys =
                     ui::PopoverKeys::new(SharedString::from(format!("{id}-keys")), 0, window, cx);
-                (keys, click.clone())
+                (keys, labels, click.clone())
             });
-            let cursor = keys.as_ref().map(|(keys, _)| keys.cursor(cx));
+            let cursor = keys.as_ref().map(|(keys, _, _)| keys.cursor(cx));
             let scroll = match &keys {
-                Some((keys, _)) => keys.scroll(cx),
+                Some((keys, _, _)) => keys.scroll(cx),
                 None => window
                     .use_keyed_state(
                         SharedString::from(format!("{id}-popover-scroll")),
@@ -1394,12 +1411,15 @@ pub(super) fn chip_popover(
                 .track_scroll(&scroll)
                 .gap_1p5()
                 .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                    let Some((keys, click)) = keys.as_ref() else {
+                    let Some((keys, labels, click)) = keys.as_ref() else {
                         return row;
                     };
                     let click = click.clone();
                     div()
                         .id((SharedString::from(format!("{id}-row")), ix))
+                        .role(Role::ListBoxOption)
+                        .aria_label(labels[ix].clone())
+                        .aria_selected(cursor == Some(ix))
                         .px_1()
                         .py_0p5()
                         .rounded(px(ui::ISLAND_ROW))
@@ -1411,10 +1431,11 @@ pub(super) fn chip_popover(
                             click(ix, window, cx);
                         }))
                         .child(row)
+                        .test_support()
                         .into_any_element()
                 }));
             let list = match keys {
-                Some((keys, click)) => keys.list(list, len, move |ix, state, window, cx| {
+                Some((keys, _, click)) => keys.list(list, len, move |ix, state, window, cx| {
                     state.dismiss(window, cx);
                     click(ix, window, cx);
                 }),

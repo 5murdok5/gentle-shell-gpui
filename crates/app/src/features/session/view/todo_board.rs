@@ -260,7 +260,7 @@ impl SessionView {
 
     /// The task at work (or what the run is doing), the turn's clock, the
     /// helpers' marks and the fold.
-    fn board_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn board_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tasks = &self.todo.tasks;
         let progress = Progress::of(tasks);
         let busy = self.busy();
@@ -306,6 +306,9 @@ impl SessionView {
         h_flex()
             .id("todo-board-head")
             .debug_selector(|| "todo-board-head".into())
+            .role(Role::Button)
+            .aria_label(language::text(cx, fold_key))
+            .aria_expanded(!folded)
             .px_3()
             .py_2()
             .gap_2()
@@ -350,6 +353,7 @@ impl SessionView {
                         std::f32::consts::PI
                     })),
             )
+            .test_support()
     }
 
     /// To-dos and Agents stack independently of Activity, Background and Files
@@ -410,6 +414,9 @@ impl SessionView {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("todo-board-section-{bit}")))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .aria_expanded(!shut)
                     .h(px16(20.))
                     .gap_1p5()
                     .items_center()
@@ -428,7 +435,8 @@ impl SessionView {
                                 .xsmall()
                                 .text_color(ui::faint()),
                         )
-                    }),
+                    })
+                    .test_support(),
             )
             .when(!shut, |d| d.children(rows))
             .into_any_element()
@@ -713,6 +721,8 @@ impl SessionView {
             h_flex()
                 .id("todo-board-files")
                 .debug_selector(|| "todo-board-files".into())
+                .role(Role::Button)
+                .aria_label(tip.clone())
                 .group("todo-board-files")
                 .h(px16(20.))
                 .gap_1p5()
@@ -738,6 +748,7 @@ impl SessionView {
                         .group_hover("todo-board-files", |s| s.text_color(ui::muted()))
                         .child(Icon::new(IconName::ChevronRight).xsmall()),
                 )
+                .test_support()
                 .into_any_element(),
         )
     }

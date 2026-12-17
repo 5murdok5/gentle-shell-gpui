@@ -108,6 +108,9 @@ impl SessionView {
             h_flex()
                 .id(("prompt-history-row", index))
                 .debug_selector(move || format!("prompt-history-row-{index}"))
+                .role(Role::ListBoxOption)
+                .aria_label(preview.clone())
+                .aria_selected(index == self.live.history_cursor)
                 .w_full()
                 // Rows must keep their height when the result list scrolls.
                 .flex_shrink_0()
@@ -134,6 +137,7 @@ impl SessionView {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.pick_history_prompt(picked.clone(), window, cx);
                 }))
+                .test_support()
         });
         Some(
             v_flex()
@@ -160,6 +164,7 @@ impl SessionView {
                         .child(ui::section_label(section))
                         .child(
                             ActionButton::new("close-prompt-history")
+                                .aria_label(language::text(cx, "ui.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

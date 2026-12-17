@@ -735,6 +735,7 @@ impl SettingsView {
                                 };
                                 let hover_weak = weak_for_list.clone();
                                 let click_weak = weak_for_list.clone();
+                                let aria = title.clone();
                                 ui::picker_row(
                                     ("font-menu-row", index),
                                     index == cursor_for_list,
@@ -780,6 +781,9 @@ impl SettingsView {
                                         });
                                     }
                                 })
+                                .role(Role::ListBoxOption)
+                                .aria_label(aria)
+                                .aria_selected(chosen)
                                 .on_click(move |_, window, cx| {
                                     let family = family.clone();
                                     let _ = click_weak.update(cx, |this, cx| {
@@ -791,6 +795,7 @@ impl SettingsView {
                                         )
                                     });
                                 })
+                                .test_support()
                                 .into_any_element()
                             })
                             .collect::<Vec<_>>()

@@ -154,6 +154,7 @@ impl Render for ProfilesView {
                         )
                         .child(
                             ActionButton::new("profiles-close")
+                                .aria_label(language::text(cx, "profiles.footer.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

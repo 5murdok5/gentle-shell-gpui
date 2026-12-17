@@ -73,6 +73,7 @@ impl SettingsView {
         let names: Vec<&str> = Project::ALL.iter().map(|p| p.name()).collect();
         let header = ui::segmented(
             "changelog-project",
+            language::text(cx, "settings.updates.notes.section"),
             &names,
             Project::ALL.iter().position(|p| *p == project),
             cx.listener(|this, index: &usize, _, cx| {
@@ -119,6 +120,9 @@ impl SettingsView {
                             .child(
                                 h_flex()
                                     .id(("changelog-version", index))
+                                    .role(Role::Button)
+                                    .aria_label(note.title.clone())
+                                    .aria_expanded(expanded)
                                     .gap_2()
                                     .cursor_pointer()
                                     .child(
@@ -149,7 +153,8 @@ impl SettingsView {
                                         this.changelog.expanded =
                                             if expanded { None } else { Some(index) };
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .test_support(),
                             )
                             .when(expanded, |card| {
                                 card.child(render_notes(

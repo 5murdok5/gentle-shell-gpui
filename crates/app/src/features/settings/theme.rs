@@ -526,6 +526,7 @@ impl SettingsView {
                 Some(language::text(cx, decorations_summary_key(decorations)).into()),
                 ui::segmented(
                     "theme-decorations",
+                    language::text(cx, "settings.appearance.theme.decorations"),
                     &labels,
                     ThemeDecorations::ALL.iter().position(|c| *c == decorations),
                     cx.listener(|_, index: &usize, _, cx| {
@@ -556,6 +557,7 @@ impl SettingsView {
                     .gap_2()
                     .child(ui::segmented(
                         "backdrop-motion",
+                        language::text(cx, "settings.appearance.theme.scene_motion"),
                         &labels,
                         backdrop::Motion::ALL.iter().position(|m| *m == motion),
                         cx.listener(|_, index: &usize, _, cx| {
@@ -612,6 +614,7 @@ impl SettingsView {
                 Some(language::text(cx, kisses_summary_key(choice)).into()),
                 ui::segmented(
                     "typing-kisses",
+                    language::text(cx, "settings.appearance.theme.typing_kisses"),
                     &labels,
                     TypingKisses::ALL.iter().position(|c| *c == choice),
                     cx.listener(|_, index: &usize, _, cx| {
@@ -677,7 +680,7 @@ impl SettingsView {
                     })
                     .collect();
                 stacked(
-                    title,
+                    title.clone(),
                     None,
                     with_summary(
                         self.choice_grid(
@@ -706,12 +709,13 @@ impl SettingsView {
                 )
             }
             None => setting(
-                title,
+                title.clone(),
                 Some(language::text(cx, borders_summary_key(choice)).into()),
                 h_flex()
                     .gap_2()
                     .child(ui::segmented(
                         "panel-borders",
+                        title,
                         &labels,
                         Some(selected),
                         cx.listener(|_, index: &usize, _, cx| {
@@ -817,6 +821,7 @@ impl SettingsView {
                 )
                 .child(ui::segmented(
                     "theme-filter",
+                    language::text(cx, "settings.appearance.theme.filter"),
                     &filters,
                     ThemeFilter::ALL.iter().position(|f| *f == filter),
                     cx.listener(|this, index: &usize, _, cx| {
@@ -1063,6 +1068,7 @@ impl SettingsView {
             Some(language::text(cx, source.summary_key()).into()),
             ui::segmented(
                 "background-source",
+                language::text(cx, "settings.appearance.theme.background_source"),
                 &labels,
                 BackgroundSource::ALL.iter().position(|s| *s == source),
                 cx.listener(|this, index: &usize, _, cx| {
@@ -1120,7 +1126,7 @@ impl SettingsView {
                     })
                     .collect();
                 stacked(
-                    fit_title,
+                    fit_title.clone(),
                     None,
                     with_summary(
                         self.choice_grid(
@@ -1141,10 +1147,11 @@ impl SettingsView {
                 )
             }
             None => setting(
-                fit_title,
+                fit_title.clone(),
                 Some(language::text(cx, fit_summary_key(custom.fit)).into()),
                 ui::segmented(
                     "background-fit",
+                    fit_title,
                     &fit_labels,
                     Some(fit_selected),
                     cx.listener(|_, index: &usize, _, cx| {
@@ -1313,6 +1320,9 @@ fn anchor_picker(selected: Option<usize>, cx: &mut Context<SettingsView>) -> Div
             let on = selected == Some(index);
             div()
                 .id(("background-anchor", index))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(on)
                 .size(cell)
                 .flex()
                 .items_center()
@@ -1337,6 +1347,7 @@ fn anchor_picker(selected: Option<usize>, cx: &mut Context<SettingsView>) -> Div
                     edit_background(cx, |c| c.position = position);
                     cx.notify();
                 }))
+                .test_support()
         }))
     }))
 }
@@ -1666,13 +1677,16 @@ fn theme_card(
     theme: &themes::Theme,
     selected: bool,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let solid = |hex: u32| -> Hsla { rgb(hex).into() };
     let swatches = swatches(theme);
     let sky = sky(theme);
     let shareable = theme.source == themes::Source::App;
     div()
         .id(("theme-card", index))
+        .role(Role::ListBoxOption)
+        .aria_label(theme.name.clone())
+        .aria_selected(selected)
         .flex()
         .flex_col()
         .gap_1p5()
@@ -1736,6 +1750,7 @@ fn theme_card(
                 })
                 .when(shareable, |d| d.child(share_button(index, cx))),
         )
+        .test_support()
 }
 
 #[cfg(test)]

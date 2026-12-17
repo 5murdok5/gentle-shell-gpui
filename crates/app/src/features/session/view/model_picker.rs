@@ -278,6 +278,9 @@ impl SessionView {
                     list = list.child(
                         h_flex()
                             .id(("model-row", i))
+                            .role(Role::ListBoxOption)
+                            .aria_label(model.name.clone())
+                            .aria_selected(is_current)
                             .relative()
                             .w_full()
                             .gap_2()
@@ -341,7 +344,8 @@ impl SessionView {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.pick_model(pick.clone(), window, cx)
                                 });
-                            }),
+                            })
+                            .test_support(),
                     );
                 }
                 if models.is_empty() {

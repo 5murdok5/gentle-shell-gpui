@@ -608,16 +608,17 @@ impl CanvasView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(tools.into_iter().map(|(tool, icon, tip)| {
                         let active = current == tool;
-                        tool_button(("canvas-tool", tool as usize), icon, active, tip).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        tool_button(("canvas-tool", tool as usize), icon, active, tip)
+                            .aria_toggled(active.into())
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let tool = match tool {
                                     Tool::Rect if this.tool == Tool::Rect => Tool::Ellipse,
                                     Tool::Ellipse if this.tool == Tool::Ellipse => Tool::Rect,
                                     t => t,
                                 };
                                 this.set_tool(tool, window, cx);
-                            }),
-                        )
+                            }))
+                            .test_support()
                     }))
                     .child(div().w(px(1.)).h(px(18.)).mx_1().bg(ui::border()))
                     .child(
@@ -627,7 +628,11 @@ impl CanvasView {
                             self.agent_shown(),
                             language::text(cx, "canvas.agent.tip"),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_agent(window, cx))),
+                        .role(Role::Switch)
+                        .aria_label(language::text(cx, "canvas.agent.title"))
+                        .aria_toggled(toggled(self.agent_shown()))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)))
+                        .test_support(),
                     )
                     .child(
                         tool_button(
@@ -640,10 +645,13 @@ impl CanvasView {
                             self.tool_lock,
                             language::text(cx, "canvas.tool_lock.tip"),
                         )
+                        .role(Role::Switch)
+                        .aria_toggled(toggled(self.tool_lock))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.tool_lock = !this.tool_lock;
                             cx.notify();
-                        })),
+                        }))
+                        .test_support(),
                     ),
             )
     }
@@ -675,7 +683,8 @@ impl CanvasView {
                     language::text(cx, "canvas.undo"),
                 )
                 .when(!self.history.can_undo(), |d| d.opacity(0.4))
-                .on_click(cx.listener(|this, _, window, cx| this.undo(&Undo, window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.undo(&Undo, window, cx)))
+                .test_support(),
             )
             .child(
                 tool_button(
@@ -685,7 +694,8 @@ impl CanvasView {
                     language::text(cx, "canvas.redo"),
                 )
                 .when(!self.history.can_redo(), |d| d.opacity(0.4))
-                .on_click(cx.listener(|this, _, window, cx| this.redo(&Redo, window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.redo(&Redo, window, cx)))
+                .test_support(),
             )
             .child(div().w(px(1.)).h(px(18.)).mx_1().bg(ui::border()))
             .child(
@@ -695,11 +705,16 @@ impl CanvasView {
                     false,
                     language::text(cx, "canvas.zoom_out"),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.zoom_center(0.8, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.zoom_center(0.8, cx)))
+                .test_support(),
             )
             .child(
                 div()
                     .id("canvas-zoom-reset")
+                    .role(Role::Button)
+                    .aria_label(
+                        without_shortcut(&language::text(cx, "canvas.zoom_reset_tip")).to_string(),
+                    )
                     .w(px(48.))
                     .h(px(30.))
                     .flex()
@@ -718,7 +733,8 @@ impl CanvasView {
                         .build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_to(1., cx)))
-                    .child(format!("{zoom}%")),
+                    .child(format!("{zoom}%"))
+                    .test_support(),
             )
             .child(
                 tool_button(
@@ -727,7 +743,8 @@ impl CanvasView {
                     false,
                     language::text(cx, "canvas.zoom_in"),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.zoom_center(1.25, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.zoom_center(1.25, cx)))
+                .test_support(),
             )
             .child(
                 tool_button(
@@ -736,7 +753,8 @@ impl CanvasView {
                     false,
                     language::text(cx, "canvas.fit_tip"),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.fit(cx)))
+                .test_support(),
             )
             .child(
                 tool_button(
@@ -745,15 +763,19 @@ impl CanvasView {
                     self.minimap,
                     language::text(cx, "canvas.minimap"),
                 )
+                .role(Role::Switch)
+                .aria_toggled(toggled(self.minimap))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.minimap = !this.minimap;
                     cx.notify();
-                })),
+                }))
+                .test_support(),
             )
             .child(div().w(px(1.)).h(px(18.)).mx_1().bg(ui::border()))
             .child(
                 div().child(
                     ActionButton::new("canvas-more")
+                        .aria_label(language::text(cx, "canvas.menu.more"))
                         .ghost()
                         .small()
                         .icon(Icon::new(IconName::Ellipsis))
@@ -851,6 +873,9 @@ impl CanvasView {
                     let active = c == shown;
                     div()
                         .id(("canvas-color", r * 8 + i))
+                        .role(Role::ListBoxOption)
+                        .aria_label(language::text(cx, c.label_key()))
+                        .aria_selected(active)
                         .size(px(24.))
                         .flex()
                         .items_center()
@@ -890,6 +915,7 @@ impl CanvasView {
                                 .border_1()
                                 .border_color(ui::border_strong()),
                         )
+                        .test_support()
                 }))
         });
         let fills = Fill::ALL.into_iter().enumerate().map(|(i, f)| {
@@ -909,7 +935,9 @@ impl CanvasView {
                 ),
             };
             option(("canvas-fill", i), style.fill == f, swatch)
+                .aria_label(language::text(cx, fill_label_key(f)))
                 .on_click(cx.listener(move |this, _, _, cx| this.restyle(move |s| s.fill = f, cx)))
+                .test_support()
         });
         let opacities = OPACITIES.into_iter().enumerate().map(|(i, o)| {
             option(
@@ -920,7 +948,9 @@ impl CanvasView {
                     .font_family(ui::mono())
                     .child(o.to_string()),
             )
+            .aria_label(format!("{o}%"))
             .on_click(cx.listener(move |this, _, _, cx| this.restyle(move |s| s.opacity = o, cx)))
+            .test_support()
         });
         let ink = paint::color(style.color);
         let pens = Pen::ALL.into_iter().enumerate().map(|(i, p)| {
@@ -943,7 +973,9 @@ impl CanvasView {
                 ))
                 .build(window, cx)
             })
+            .aria_label(language::text(cx, p.name_key()))
             .on_click(cx.listener(move |this, _, _, cx| this.restyle(move |s| s.pen = p, cx)))
+            .test_support()
         });
         let sizes = SIZES.iter().enumerate().map(|(i, _)| {
             let d = 4. + i as f32 * 2.2;
@@ -959,9 +991,15 @@ impl CanvasView {
                         ui::fg().opacity(0.75)
                     }),
             )
+            .aria_label(format!(
+                "{} {}",
+                language::text(cx, "canvas.style.size"),
+                i + 1
+            ))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.restyle(move |s| s.size = i as u8, cx)),
             )
+            .test_support()
         });
         v_flex()
             .absolute()
@@ -994,15 +1032,21 @@ impl CanvasView {
                     language::text(cx, "canvas.style.tab_fill"),
                 ];
                 d.child(
-                    ui::segmented("canvas-style-tab", &tabs, Some(usize::from(fill_tab)), {
-                        let weak = cx.entity().downgrade();
-                        move |i, _, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.fill_tab = *i == 1;
-                                cx.notify();
-                            });
-                        }
-                    })
+                    ui::segmented(
+                        "canvas-style-tab",
+                        language::text(cx, "canvas.style.part"),
+                        &tabs,
+                        Some(usize::from(fill_tab)),
+                        {
+                            let weak = cx.entity().downgrade();
+                            move |i, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.fill_tab = *i == 1;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )
                     .w_full()
                     .justify_center(),
                 )
@@ -1143,6 +1187,8 @@ fn tool_button(
     let tip: SharedString = tip.into();
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(without_shortcut(&tip).to_string())
         .size(px(32.))
         .flex()
         .items_center()
@@ -1161,10 +1207,31 @@ fn tool_button(
         })
 }
 
-/// One choice in a style row.
+/// A tooltip's text without its shortcut, as a control's accessible name:
+/// "Zoom out (−)" names the button "Zoom out".
+fn without_shortcut(tip: &str) -> &str {
+    tip.split_once(" (").map_or(tip, |(name, _)| name)
+}
+
+fn fill_label_key(fill: Fill) -> &'static str {
+    match fill {
+        Fill::None => "canvas.style.fill.none",
+        Fill::Semi => "canvas.style.fill.semi",
+        Fill::Solid => "canvas.style.fill.solid",
+        Fill::Pattern => "canvas.style.fill.pattern",
+    }
+}
+
+fn toggled(on: bool) -> Toggled {
+    if on { Toggled::True } else { Toggled::False }
+}
+
+/// One choice in a style row; the caller names it and adds `test_support`.
 fn option(id: impl Into<ElementId>, active: bool, child: impl IntoElement) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(active)
         .flex_1()
         .h(px(26.))
         .flex()

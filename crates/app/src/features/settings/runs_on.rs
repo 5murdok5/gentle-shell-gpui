@@ -353,7 +353,13 @@ impl SettingsView {
                 }
                 .into(),
             ),
-            ui::segmented("runs-on", &labels, selected, pick),
+            ui::segmented(
+                "runs-on",
+                language::text(cx, "settings.general.runs_on.control"),
+                &labels,
+                selected,
+                pick,
+            ),
         ))
         .child(detail)
         .child(self.render_runs_on_status(cx))
@@ -399,6 +405,9 @@ impl SettingsView {
             };
             h_flex()
                 .id(("runs-on-distro", ix))
+                .role(Role::ListBoxOption)
+                .aria_label(distro.name.clone())
+                .aria_selected(selected)
                 .h(rems(26. / 16.))
                 .px_2()
                 .gap_2()
@@ -430,6 +439,7 @@ impl SettingsView {
                         .text_color(if *found { ui::faint() } else { ui::warning() })
                         .child(note),
                 )
+                .test_support()
         });
         stacked(
             language::text(cx, "settings.general.runs_on.distro"),

@@ -654,6 +654,9 @@ impl RefsView {
         let label = section.label(cx);
         h_flex()
             .id(SharedString::from(format!("refs-section-{section:?}")))
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(!collapsed)
             .h(rems(ROW_HEIGHT / 16.))
             .w_full()
             .px_1p5()
@@ -692,6 +695,7 @@ impl RefsView {
                 this.relayout(cx);
                 cx.notify();
             }))
+            .test_support()
             .into_any_element()
     }
 
@@ -907,6 +911,16 @@ impl RefsView {
             tip.push('\n');
             tip.push_str(&lock_label(reason, cx));
         }
+        // What the status chips say, for a screen reader too.
+        let mut described = tip.clone();
+        if w.main {
+            described.push('\n');
+            described.push_str(&language::text(cx, "files.refs.main_worktree"));
+        }
+        if w.prunable && !w.missing {
+            described.push('\n');
+            described.push_str(&language::text(cx, "files.refs.chip.prunable"));
+        }
         let tree = w.clone();
         let weak = cx.entity().downgrade();
         path_row(
@@ -918,6 +932,9 @@ impl RefsView {
             chips,
             tip,
         )
+        .role(Role::Button)
+        .aria_label(title.clone())
+        .aria_description(described)
         .cursor_pointer()
         .on_click(cx.listener({
             let tree = tree.clone();
@@ -1000,6 +1017,8 @@ impl RefsView {
         let from_head = language::text(cx, "files.refs.from_head");
         h_flex()
             .id("refs-new-worktree")
+            .role(Role::Button)
+            .aria_label(tip.clone())
             .w_full()
             .h(rems(ROW_HEIGHT / 16.))
             .pl(rems(24. / 16.))
@@ -1031,6 +1050,7 @@ impl RefsView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.new_worktree(branch.clone(), true, window, cx)
             }))
+            .test_support()
             .into_any_element()
     }
 
@@ -1119,6 +1139,9 @@ impl RefsView {
             },
             trailing,
         )
+        .role(Role::Button)
+        .aria_label(branch.name.clone())
+        .aria_toggled(current.into())
         .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
         .when(!current, |d| d.cursor_pointer())
         .on_click(cx.listener(move |this, _, window, cx| this.checkout(name.clone(), window, cx)))
@@ -1194,6 +1217,8 @@ impl RefsView {
             chips,
             tip,
         )
+        .role(Role::Button)
+        .aria_label(branch.name.clone())
         .cursor_pointer()
         .on_click(cx.listener({
             let tree = tree.clone();

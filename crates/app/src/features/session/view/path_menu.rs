@@ -600,6 +600,9 @@ impl SessionView {
                                         h_flex()
                                             .id(("path-row", i))
                                             .debug_selector(move || format!("path-row-{i}"))
+                                            .role(Role::ListBoxOption)
+                                            .aria_label(path.clone())
+                                            .aria_selected(i == cursor)
                                             .w_full()
                                             .px_2()
                                             .py_1p5()
@@ -640,6 +643,7 @@ impl SessionView {
                                                     at, end, &path, &drawn_in, window, cx,
                                                 )
                                             }))
+                                            .test_support()
                                     })),
                             )
                             .vertical_scrollbar(&self.path_menu.scroll),

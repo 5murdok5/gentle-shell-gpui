@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use gentle_core::sessions::fork::{ForkMessage, candidates};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -306,9 +307,14 @@ impl ForkView {
         list = list.children(matching.into_iter().map(|(index, row)| {
             let id = row.entry_id.clone();
             let selected = self.selected.as_ref() == Some(&id);
+            let preview = SharedString::from(row.preview());
             h_flex()
                 .id(("fork-message", index))
                 .debug_selector(move || format!("fork-message-{index}"))
+                .role(Role::ListBoxOption)
+                .aria_label(format!("{message} {}", index + 1))
+                .aria_selected(selected)
+                .aria_description(preview.clone())
                 .min_w_0()
                 .gap_3()
                 .px_3()
@@ -347,12 +353,14 @@ impl ForkView {
                                 .text_color(ui::fg())
                                 .min_w_0()
                                 .whitespace_normal()
-                                .child(row.preview()),
+                                .child(preview),
                         ),
                 )
                 .when(selected, |d| {
                     d.child(Icon::new(IconName::Check).small().text_color(ui::success()))
                 })
+                .test_support()
+                .a11y_disabled(creating)
         }));
         list
     }
@@ -411,6 +419,7 @@ impl Render for ForkView {
                         )
                         .child(
                             ActionButton::new("fork-close")
+                                .aria_label(language::text(cx, "session.fork.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

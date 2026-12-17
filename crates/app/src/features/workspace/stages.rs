@@ -1396,6 +1396,8 @@ fn tray_panel(
             d.child(
                 div()
                     .id("instances-hide-all")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "workspace.browser.hide_all"))
                     .px_2()
                     .h(rems(24. / 16.))
                     .flex()
@@ -1408,7 +1410,8 @@ fn tray_panel(
                     .child(language::text(cx, "workspace.browser.hide_all"))
                     .on_click(move |_, window, cx| {
                         let _ = workspace.update(cx, |this, cx| this.hide_all_stages(window, cx));
-                    }),
+                    })
+                    .test_support(),
             )
         });
     let pick = {
@@ -1424,15 +1427,18 @@ fn tray_panel(
             });
         }
     };
+    let new_page_label = language::text(cx, "browser.new_page");
     let new_page = ui::option_row("instances-new", cursor == 0)
+        .aria_label(new_page_label.clone())
         .debug_selector(|| "new-page".into())
         .on_hover(keys.hover(0))
         .child(Icon::new(IconName::Plus).xsmall())
-        .child(language::text(cx, "browser.new_page"))
+        .child(new_page_label)
         .on_click(cx.listener({
             let pick = pick.clone();
             move |state, _, window, cx| pick(None, state, window, cx)
-        }));
+        }))
+        .test_support();
     let rows = rows.into_iter().enumerate().map(|(i, row)| {
         let id = row.id;
         let icon = if row.design {
@@ -1476,6 +1482,9 @@ fn tray_panel(
                 // The row's text opens the card and closes the list.
                 v_flex()
                     .id(("instance-open", id as usize))
+                    .role(Role::ListBoxOption)
+                    .aria_label(row.title.clone())
+                    .aria_selected(i + 1 == cursor)
                     .debug_selector(move || format!("page-row-{id}"))
                     .flex_1()
                     .min_w_0()
@@ -1497,7 +1506,8 @@ fn tray_panel(
                             .text_color(ui::faint())
                             .truncate()
                             .child(meta),
-                    ),
+                    )
+                    .test_support(),
             )
             .child(
                 h_flex()
@@ -1588,6 +1598,9 @@ impl RenderOnce for TrayTrigger {
             .role(Role::Button)
             .aria_label(language::text(cx, "workspace.browser.pages_opened"))
             .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .debug_selector(|| "pages-tray".into())
             .relative()
             .size(rems(28. / 16.))

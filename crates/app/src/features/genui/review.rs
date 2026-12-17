@@ -572,6 +572,9 @@ impl PanelView {
                     file.path
                 )))
                 .debug_selector(move || selector)
+                .role(Role::ListBoxOption)
+                .aria_label(file.path.clone())
+                .aria_selected(current_file == Some(file.path.as_str()))
                 .px_2()
                 .py_1()
                 .gap_1p5()
@@ -636,6 +639,7 @@ impl PanelView {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.select_file(&path, window, cx)),
                 )
+                .test_support()
         });
         // The scroll wrapper copies width constraints onto its content.
         div()

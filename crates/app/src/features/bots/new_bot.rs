@@ -283,6 +283,9 @@ impl Render for NewBotSheet {
                             .text_size(ui::code_rems(12.))
                             .child(path.clone()),
                     )
+                    .role(Role::ListBoxOption)
+                    .aria_label(tip.clone())
+                    .aria_selected(picked)
                     .debug_selector(move || format!("new-bot-recent-{i}"))
                     .track_focus(&self.recent_focus[i])
                     .border_1()
@@ -291,7 +294,8 @@ impl Render for NewBotSheet {
                     .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_folder(path.clone(), window, cx)
-                    })),
+                    }))
+                    .test_support(),
                 );
         }
         let error = self.error.as_ref().map(|error| {
@@ -381,6 +385,8 @@ impl Render for NewBotSheet {
                     .child(
                         div()
                             .id("new-bot-folder")
+                            .role(Role::Button)
+                            .aria_label(folder.clone())
                             .debug_selector(|| "new-bot-folder".into())
                             .track_focus(&self.folder_focus)
                             .flex_1()
@@ -409,7 +415,8 @@ impl Render for NewBotSheet {
                                     .text_size(ui::code_rems(12.))
                                     .text_color(if chosen { ui::fg() } else { ui::faint() })
                                     .child(folder),
-                            ),
+                            )
+                            .test_support(),
                     )
                     .child(
                         ActionButton::new("new-bot-browse")

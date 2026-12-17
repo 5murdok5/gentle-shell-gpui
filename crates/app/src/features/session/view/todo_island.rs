@@ -69,6 +69,16 @@ impl SessionView {
 
         let pill = h_flex()
             .id("todo-island-pill")
+            .role(Role::Button)
+            .aria_label(language::text(
+                cx,
+                if self.todo.open {
+                    "session.todo.hide"
+                } else {
+                    "session.todo.show"
+                },
+            ))
+            .aria_expanded(self.todo.open)
             .absolute()
             .left_0()
             .right_0()
@@ -119,6 +129,8 @@ impl SessionView {
                 div()
                     .id("todo-island-checklist")
                     .debug_selector(|| "todo-island-checklist".into())
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "session.todo.show_as_checklist"))
                     .size(rems(22. / 16.))
                     .flex_shrink_0()
                     .flex()
@@ -137,7 +149,8 @@ impl SessionView {
                         cx.stop_propagation();
                         this.genui.show_todo(cx);
                         cx.notify();
-                    })),
+                    }))
+                    .test_support(),
             )
             .child(
                 Icon::new(IconName::ChevronDown)
@@ -145,7 +158,8 @@ impl SessionView {
                     .text_color(ui::faint())
                     // Folded the card opens down; open, it collapses back up.
                     .rotate(gpui_kit::radians(std::f32::consts::PI * t)),
-            );
+            )
+            .test_support();
 
         let body = div()
             .absolute()

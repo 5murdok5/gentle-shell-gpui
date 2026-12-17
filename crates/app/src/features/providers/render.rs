@@ -276,6 +276,7 @@ impl Render for ProvidersView {
                             )
                             .child(
                                 ActionButton::new("providers-close")
+                                    .aria_label(language::text(cx, "ui.close"))
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::X))

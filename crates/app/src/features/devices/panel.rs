@@ -465,8 +465,11 @@ impl DevicePanel {
 
     // ── Rendering ───────────────────────────────────────────────────────────
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         h_flex()
+            .id("device-tabs")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "devices.tabs"))
             .gap_1()
             .flex_1()
             .min_w_0()
@@ -477,6 +480,9 @@ impl DevicePanel {
                     self.hub.read(cx).is_booting(&tab.device) || tab.device.state == State::Booting;
                 h_flex()
                     .id(("device-tab", i))
+                    .role(Role::Tab)
+                    .aria_label(tab.device.name.clone())
+                    .aria_selected(active)
                     .group("device-tab")
                     .h(rems(26. / 16.))
                     .min_w_0()
@@ -509,6 +515,8 @@ impl DevicePanel {
                     .child(
                         div()
                             .id(("device-tab-close", i))
+                            .role(Role::Button)
+                            .aria_label(language::text(cx, "devices.tab.close_tip"))
                             .size(rems(18. / 16.))
                             .flex()
                             .flex_none()
@@ -530,11 +538,14 @@ impl DevicePanel {
                                 cx.stop_propagation();
                                 this.close_tab(i, cx);
                             }))
-                            .child(Icon::new(IconName::X).xsmall()),
+                            .child(Icon::new(IconName::X).xsmall())
+                            .test_support(),
                     )
+                    .test_support()
             }))
             .child(
                 ActionButton::new("device-add")
+                    .aria_expanded(self.picking)
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Plus))
@@ -650,6 +661,8 @@ impl DevicePanel {
             list = list.child(
                 h_flex()
                     .id(("device-row", i))
+                    .role(Role::ListBoxOption)
+                    .aria_label(device.name.clone())
                     .gap_2p5()
                     .px_2()
                     .py_1p5()
@@ -682,7 +695,8 @@ impl DevicePanel {
                         ui::chip(language::text(cx, "devices.state.running"), ui::success())
                     } else {
                         ui::chip(language::text(cx, "devices.state.off"), ui::faint())
-                    }),
+                    })
+                    .test_support(),
             );
         }
         for error in hub

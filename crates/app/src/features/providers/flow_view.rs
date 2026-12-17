@@ -137,26 +137,30 @@ impl ProvidersView {
                         .child(v_flex().w_full().gap_0p5().children(
                             options.iter().enumerate().map(|(i, option)| {
                                 let id = option.id.clone();
+                                let hint = default.as_ref().filter(|(d, _)| *d == i);
+                                let aria = match hint {
+                                    Some((_, hint)) => format!("{} ({hint})", option.label),
+                                    None => option.label.clone(),
+                                };
                                 ui::option_row(("auth-option", i), i == cursor)
+                                    .aria_label(aria)
                                     .child(div().flex_1().min_w_0().child(option.label.clone()))
-                                    .when_some(
-                                        default.as_ref().filter(|(d, _)| *d == i),
-                                        |row, (_, hint)| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_xs()
-                                                    .text_color(ui::muted())
-                                                    .child(hint.clone()),
-                                            )
-                                        },
-                                    )
+                                    .when_some(hint, |row, (_, hint)| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(ui::muted())
+                                                .child(hint.clone()),
+                                        )
+                                    })
                                     .when(i < 9, |row| {
                                         row.child(ui::kbd(format!("{}", i + 1)).flex_none())
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.respond(id.clone(), window, cx)
                                     }))
+                                    .test_support()
                             }),
                         ))
                         .into_any_element()

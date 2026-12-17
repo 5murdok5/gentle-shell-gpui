@@ -3,7 +3,7 @@
 //! choices live in `browser::external`; the browsers found here come from
 //! `platform::browsers`.
 
-use gentle_core::web_browsers::{AgentPages, SYSTEM_DEFAULT, WebBrowser};
+use gentle_core::web_browsers::{AgentPages, WebBrowser};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -60,6 +60,7 @@ impl SettingsView {
             None,
             ui::segmented(
                 "agent-pages",
+                language::text(cx, "settings.devices.browser.open_pages"),
                 &labels,
                 AgentPages::ALL.iter().position(|p| *p == pages),
                 cx.listener(|_, index: &usize, _, cx| {
@@ -111,7 +112,7 @@ impl SettingsView {
             .children(choices.into_iter().enumerate().map(|(ix, choice)| {
                 let selected = choice.map(|b| b.id) == chosen.map(|b| b.id);
                 let label = match choice {
-                    None => SYSTEM_DEFAULT.to_string(),
+                    None => language::text(cx, "settings.devices.browser.system_default"),
                     Some(browser) if missing(browser) => format!(
                         "{} ({})",
                         browser.name,
@@ -119,6 +120,7 @@ impl SettingsView {
                     ),
                     Some(browser) => browser.name.to_string(),
                 };
+                let aria = label.clone();
                 ui::picker_row(
                     ("external-browser", ix),
                     false,
@@ -136,10 +138,14 @@ impl SettingsView {
                         .text_color(if selected { ui::fg() } else { ui::muted() })
                         .child(label),
                 )
+                .role(Role::ListBoxOption)
+                .aria_label(aria)
+                .aria_selected(selected)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     external::set_browser(choice, cx);
                     cx.notify();
                 }))
+                .test_support()
             }))
             .into_any_element()
     }

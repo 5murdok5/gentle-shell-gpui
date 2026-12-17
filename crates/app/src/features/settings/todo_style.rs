@@ -70,7 +70,7 @@ impl SettingsView {
                     })
                     .collect();
                 stacked(
-                    title,
+                    title.clone(),
                     None,
                     with_summary(
                         self.choice_grid(
@@ -91,10 +91,11 @@ impl SettingsView {
                 )
             }
             None => stacked(
-                title,
+                title.clone(),
                 Some(language::text(cx, summary_key(current)).into()),
                 ui::segmented(
                     "todo-style",
+                    title,
                     &labels,
                     Some(selected),
                     cx.listener(|_, index: &usize, _, cx| {

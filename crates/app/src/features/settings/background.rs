@@ -435,6 +435,7 @@ impl SettingsView {
             .when(writable && !pending, |d| {
                 d.child(ui::segmented(
                     "persona-mode",
+                    language::text(cx, "settings.agents.gentle_ai.persona"),
                     &persona,
                     selected,
                     cx.listener(|this, index: &usize, _, cx| {

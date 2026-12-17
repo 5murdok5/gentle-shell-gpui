@@ -80,12 +80,15 @@ impl Workspace {
     /// which opens Configuration on Remote access.
     fn render_host_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let address = crate::features::remote::listening(cx)?;
+        let label = language::text(cx, "workspace.remote.host_chip");
         let tip: SharedString = language::text(cx, "workspace.remote.host_tip")
             .replace("{}", &address.to_string())
             .into();
         Some(
             div()
                 .id("remote-host-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .debug_selector(|| "remote-host-chip".into())
                 .flex_none()
                 .cursor_pointer()
@@ -93,10 +96,8 @@ impl Workspace {
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)))
-                .child(ui::chip(
-                    language::text(cx, "workspace.remote.host_chip"),
-                    ui::info(),
-                ))
+                .child(ui::chip(label, ui::info()))
+                .test_support()
                 .into_any_element(),
         )
     }
@@ -736,6 +737,8 @@ impl Render for Workspace {
                                             d.child(
                                                 div()
                                                     .id("app-update-pill")
+                                                    .role(Role::Button)
+                                                    .aria_label(label.clone())
                                                     .cursor_pointer()
                                                     .hover(|s| s.opacity(0.8))
                                                     .tooltip(move |window, cx| {
@@ -747,7 +750,8 @@ impl Render for Workspace {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.open_app_updates(window, cx)
                                                     }))
-                                                    .child(ui::chip(label, ui::accent())),
+                                                    .child(ui::chip(label, ui::accent()))
+                                                    .test_support(),
                                             )
                                         },
                                     )

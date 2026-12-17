@@ -1009,6 +1009,10 @@ pub(super) fn pills(
                 .hover(|d| d.text_color(ui::fg()))
                 .child(choice)
                 .on_click(cx.listener(move |this, _, _, cx| pick(this, choice, cx)))
+                .role(Role::ListBoxOption)
+                .aria_label(choice)
+                .aria_selected(on)
+                .test_support()
         }))
         .into_any_element()
 }

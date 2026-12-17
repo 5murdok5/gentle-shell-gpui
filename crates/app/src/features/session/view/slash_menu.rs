@@ -1,5 +1,6 @@
 //! The `/` command menu over the composer.
 
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -197,6 +198,9 @@ impl SessionView {
                                                 .debug_selector(move || {
                                                     format!("slash-command-{i}")
                                                 })
+                                                .role(Role::ListBoxOption)
+                                                .aria_label(format!("/{name}"))
+                                                .aria_selected(i == cursor)
                                                 .w_full()
                                                 .px_2()
                                                 .py_1p5()
@@ -278,6 +282,8 @@ impl SessionView {
                                                         this.pick_command(&name, window, cx)
                                                     },
                                                 ))
+                                                .test_support()
+                                                .a11y_disabled(pending)
                                         },
                                     )),
                             )

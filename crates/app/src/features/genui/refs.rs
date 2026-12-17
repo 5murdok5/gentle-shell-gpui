@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gentle_core::genui::refs::CodeRef;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -68,12 +69,16 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
         _ => None,
     };
     let selector = id.clone();
+    let menu_id = SharedString::from(format!("{id}-menu"));
     let open = code_ref.clone();
     let menu_ref = code_ref.clone();
     let weak = cx.entity().downgrade();
-    div()
+    let unknown = matches!(state, RefState::Unknown);
+    let link = div()
         .id(SharedString::from(id))
         .debug_selector(move || selector)
+        .role(Role::Link)
+        .aria_label(code_ref.text())
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -90,7 +95,7 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when(!matches!(state, RefState::Unknown), |chip| {
+        .when(!unknown, |chip| {
             chip.cursor_pointer()
                 .hover(|d| d.bg(ui::surface_hover()))
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -98,6 +103,12 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
                     cx.emit(DiagramEvent::OpenRef(open.clone()));
                 }))
         })
+        .a11y_disabled(unknown);
+    // The menu wraps the link: the disabled wrapper takes no children.
+    div()
+        .id(menu_id)
+        .flex_shrink_0()
+        .child(link)
         .context_menu(move |menu, _, cx| {
             let code_ref = menu_ref.clone();
             let mut menu = menu.item(

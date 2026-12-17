@@ -298,6 +298,45 @@ pub(super) fn badge_hue(color: BadgeColor) -> Hsla {
     }
 }
 
+/// An icon's name in the picker, from the catalogs.
+fn icon_label(icon: BadgeIcon, cx: &App) -> String {
+    let key = match icon {
+        BadgeIcon::Folder => "workspace.badge.icon.folder",
+        BadgeIcon::Code => "workspace.badge.icon.code",
+        BadgeIcon::Terminal => "workspace.badge.icon.terminal",
+        BadgeIcon::Globe => "workspace.badge.icon.globe",
+        BadgeIcon::Bot => "workspace.badge.icon.bot",
+        BadgeIcon::Brain => "workspace.badge.icon.brain",
+        BadgeIcon::Rocket => "workspace.badge.icon.rocket",
+        BadgeIcon::Zap => "workspace.badge.icon.zap",
+        BadgeIcon::Flame => "workspace.badge.icon.flame",
+        BadgeIcon::Leaf => "workspace.badge.icon.leaf",
+        BadgeIcon::Database => "workspace.badge.icon.database",
+        BadgeIcon::Server => "workspace.badge.icon.server",
+        BadgeIcon::Cloud => "workspace.badge.icon.cloud",
+        BadgeIcon::Smartphone => "workspace.badge.icon.smartphone",
+        BadgeIcon::Palette => "workspace.badge.icon.palette",
+        BadgeIcon::Pen => "workspace.badge.icon.pen",
+        BadgeIcon::Book => "workspace.badge.icon.book",
+        BadgeIcon::Music => "workspace.badge.icon.music",
+        BadgeIcon::Package => "workspace.badge.icon.package",
+        BadgeIcon::Shield => "workspace.badge.icon.shield",
+        BadgeIcon::Sparkles => "workspace.badge.icon.sparkles",
+        BadgeIcon::Star => "workspace.badge.icon.star",
+        BadgeIcon::Heart => "workspace.badge.icon.heart",
+        BadgeIcon::Gem => "workspace.badge.icon.gem",
+        BadgeIcon::Crown => "workspace.badge.icon.crown",
+        BadgeIcon::Coffee => "workspace.badge.icon.coffee",
+        BadgeIcon::Gamepad => "workspace.badge.icon.gamepad",
+        BadgeIcon::Flask => "workspace.badge.icon.flask",
+        BadgeIcon::Atom => "workspace.badge.icon.atom",
+        BadgeIcon::Bug => "workspace.badge.icon.bug",
+        BadgeIcon::Puzzle => "workspace.badge.icon.puzzle",
+        BadgeIcon::Cat => "workspace.badge.icon.cat",
+    };
+    language::text(cx, key)
+}
+
 /// The first letters of a workspace's first `words` words, uppercase.
 pub(super) fn initials(name: &str, words: usize) -> String {
     let mut out: String = name
@@ -538,6 +577,9 @@ impl Workspace {
         let cell = |id: ElementId, selected: bool, tip: SharedString| {
             div()
                 .id(id)
+                .role(Role::ListBoxOption)
+                .aria_label(tip.clone())
+                .aria_selected(selected)
                 .size(rems(CELL / 16.))
                 .flex_none()
                 .flex()
@@ -574,7 +616,8 @@ impl Workspace {
                     .line_height(relative(1.))
                     .text_color(if initials_selected { hue } else { ui::muted() })
                     .child(initials(&mark.name, 2)),
-            ),
+            )
+            .test_support(),
         );
         for (i, icon) in BadgeIcon::ALL.into_iter().enumerate() {
             let selected = !has_logo && badge.icon == Some(icon);
@@ -582,7 +625,7 @@ impl Workspace {
                 cell(
                     ("badge-icon", i).into(),
                     selected,
-                    format!("{icon:?}").into(),
+                    icon_label(icon, cx).into(),
                 )
                 .on_click(cx.listener({
                     let target = target.clone();
@@ -592,12 +635,16 @@ impl Workspace {
                     hue
                 } else {
                     ui::muted()
-                })),
+                }))
+                .test_support(),
             );
         }
         let swatch = |id: ElementId, color: Hsla, selected: bool, tip: SharedString| {
             div()
                 .id(id)
+                .role(Role::ListBoxOption)
+                .aria_label(tip.clone())
+                .aria_selected(selected)
                 .p(px(2.))
                 .rounded_full()
                 .border_2()
@@ -636,7 +683,8 @@ impl Workspace {
                         cx,
                     )
                 }
-            })),
+            }))
+            .test_support(),
         );
         for (i, color) in BadgeColor::ALL.into_iter().enumerate() {
             colors = colors.child(
@@ -655,7 +703,8 @@ impl Workspace {
                         };
                         this.set_target_badge(&target, badge, cx)
                     }
-                })),
+                }))
+                .test_support(),
             );
         }
         let island = ui::island(cx)

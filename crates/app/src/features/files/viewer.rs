@@ -1431,6 +1431,7 @@ impl FileView {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
                     "file-view-mode",
+                    language::text(cx, "files.viewer.view_mode"),
                     &MdMode::LABELS,
                     Some(mode.index()),
                     !full_mode,
@@ -1445,6 +1446,7 @@ impl FileView {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
                     "file-view-diff-mode",
+                    language::text(cx, "files.viewer.diff_layout"),
                     &DIFF_LABELS,
                     DIFF_MODES.iter().position(|m| *m == current),
                     !full_mode,
