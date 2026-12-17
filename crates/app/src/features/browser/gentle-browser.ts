@@ -11,6 +11,8 @@ import { promises as fs } from "node:fs";
 // The app's executable, filled in when the app writes this file.
 const APP = __GENTLE_APP__;
 
+// __HOST_PATH__
+
 const ACTIONS = ["click", "fill", "type", "press", "select", "check", "uncheck", "hover", "focus", "scroll"];
 const OPS = [
 	"open", "tabs", "goto", "back", "forward", "reload", "state", "eval", "snapshot",
@@ -20,16 +22,17 @@ const OPS = [
 type Json = Record<string, unknown>;
 
 /** Runs one operation in the app; its `{ok}` or `{error}` answer. */
-function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(APP, ["--browser", "--json", JSON.stringify(op)], { signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+	execFile(app, ["--browser", "--json", JSON.stringify(op)], { signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
 				return resolve(JSON.parse(text) as Json);
 			} catch {}
 		}
-		reject(new Error(stderr.trim() || error?.message || "gentle-browser gave no answer"));
+		reject(launchError(app, error, stderr, "gentle-browser"));
 	});
 	return promise;
 }
@@ -78,8 +81,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {
-				const data = (await fs.readFile(ok.path)).toString("base64");
-				await fs.rm(ok.path, { force: true });
+				const path = await hostPath(ok.path, signal);
+				const data = (await fs.readFile(path)).toString("base64");
+				await fs.rm(path, { force: true });
 				return {
 					content: [
 						{ type: "text", text: `Screenshot of ${p.tab} (${ok.width}×${ok.height})` },
