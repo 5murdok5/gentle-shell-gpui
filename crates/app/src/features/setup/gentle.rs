@@ -276,13 +276,35 @@ fn npm_install_destination(npm: &Path) -> (Option<NpmDestination>, bool) {
     )
 }
 
-/// Whether Setup's `npm install -g` would replace `launcher`: it lies in the
-/// bin folder of the destination already resolved for the install.
+/// Whether `launcher` has a name `npm install -g gentle-pi` installs: the
+/// package's `gentle-shell` launcher plus npm's Windows shims.
+fn npm_launcher_name(launcher: &Path) -> bool {
+    let Some(name) = launcher.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let names: &[&str] = if cfg!(windows) {
+        &["gentle-shell", "gentle-shell.cmd", "gentle-shell.ps1"]
+    } else {
+        &["gentle-shell"]
+    };
+    names.iter().any(|expected| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(expected)
+        } else {
+            name == *expected
+        }
+    })
+}
+
+/// Whether Setup's `npm install -g` would replace `launcher`: it is npm's own
+/// launcher file in the bin folder of the destination already resolved for
+/// the install.
 fn npm_install_replaces(launcher: &Path, destination: &NpmDestination) -> bool {
-    same_folder(
-        launcher.parent(),
-        &prefix_bin(destination.prefix(), cfg!(windows)),
-    )
+    npm_launcher_name(launcher)
+        && same_folder(
+            launcher.parent(),
+            &prefix_bin(destination.prefix(), cfg!(windows)),
+        )
 }
 
 fn same_folder(left: Option<&Path>, right: &Path) -> bool {
@@ -319,7 +341,8 @@ struct NpmPlan {
 }
 
 /// Whether Setup's `npm install -g` would replace this broken launcher, and
-/// only when npm reported its global prefix (the refusal rule).
+/// only when npm reported its global prefix (the refusal rule). The caller
+/// also requires the Local backend.
 fn npm_repairs(launcher: &Path, plan: &NpmPlan) -> bool {
     plan.global_known
         && plan
@@ -339,6 +362,7 @@ struct InstallDecision {
 fn installation_action_with(
     found: Option<&Launcher>,
     words: &Words,
+    local: bool,
     find_npm: impl Fn() -> Option<PathBuf>,
 ) -> Result<InstallDecision, String> {
     let npm_cell = std::cell::OnceCell::<Option<NpmPlan>>::new();
@@ -366,9 +390,11 @@ fn installation_action_with(
             .is_some_and(|version| parse_version(&version.gentle_shell).is_none())
     });
     let broken = found.filter(|launcher| !protected && launcher.version.is_none());
-    let npm_global = broken.is_some_and(|launcher| {
-        resolve_npm().is_some_and(|plan| npm_repairs(&launcher.spec.launcher, plan))
-    });
+    // Another backend probes its own launcher while npm runs on this computer.
+    let npm_global = local
+        && broken.is_some_and(|launcher| {
+            resolve_npm().is_some_and(|plan| npm_repairs(&launcher.spec.launcher, plan))
+        });
     let stderr = found
         .filter(|launcher| launcher.version.is_none() && (protected || !npm_global))
         .and_then(|launcher| pi_rpc::version_stderr(&launcher.spec));
@@ -397,17 +423,19 @@ fn installation_action_with(
 }
 
 fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<(), String> {
-    install_found_with(found, log, words, || pi_rpc::find_program("npm"))
+    let local = crate::features::backend::saved() == gentle_core::backend::Backend::Local;
+    install_found_with(found, log, words, local, || pi_rpc::find_program("npm"))
 }
 
 fn install_found_with(
     found: Option<Launcher>,
     log: &Log,
     words: &Words,
+    local: bool,
     find_npm: impl Fn() -> Option<PathBuf>,
 ) -> Result<(), String> {
     let InstallDecision { action, npm } =
-        installation_action_with(found.as_ref(), words, find_npm)?;
+        installation_action_with(found.as_ref(), words, local, find_npm)?;
     match (action, found.as_ref()) {
         (gentle_core::setup::InstallAction::Upgrade, Some(launcher)) => {
             upgrade_gentle_shell(&launcher.spec, log, words)
@@ -855,7 +883,7 @@ mod tests {
             log_count.fetch_add(1, Ordering::Relaxed);
         };
         assert_eq!(
-            install_found_with(Some(launcher), &log, &Words::english(), || {
+            install_found_with(Some(launcher), &log, &Words::english(), true, || {
                 Some(npm.clone())
             }),
             Err(format!(
@@ -895,7 +923,7 @@ mod tests {
         };
         let words = Words::english();
         let decision =
-            installation_action_with(Some(&launcher), &words, || Some(npm.clone())).unwrap();
+            installation_action_with(Some(&launcher), &words, true, || Some(npm.clone())).unwrap();
         let InstallDecision {
             action,
             npm: npm_plan,
@@ -969,11 +997,11 @@ mod tests {
 
         // Without a launcher, npm installs into the resolved destination.
         assert_eq!(
-            installation_action_with(None, &words, || Some(npm.clone())),
+            installation_action_with(None, &words, true, || Some(npm.clone())),
             Ok(resolved())
         );
         assert_eq!(
-            installation_action_with(None, &words, || None),
+            installation_action_with(None, &words, true, || None),
             Ok(InstallDecision {
                 action: InstallAction::Npm { prefix: None },
                 npm: None,
@@ -998,7 +1026,7 @@ mod tests {
             version: None,
         };
         assert_eq!(
-            installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
+            installation_action_with(Some(&launcher), &words, true, || Some(npm.clone())),
             Ok(resolved())
         );
 
@@ -1018,12 +1046,12 @@ mod tests {
             pnpm_launcher.display()
         );
         assert_eq!(
-            installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
+            installation_action_with(Some(&launcher), &words, true, || Some(npm.clone())),
             Err(refused.clone())
         );
         // Without npm the fact can't be known; refusing is the safe side.
         assert_eq!(
-            installation_action_with(Some(&launcher), &words, || None),
+            installation_action_with(Some(&launcher), &words, true, || None),
             Err(refused)
         );
 
@@ -1031,14 +1059,14 @@ mod tests {
         // destination.
         launcher.version = parse_launcher_version("gentle-shell 4.0.9\n");
         assert_eq!(
-            installation_action_with(Some(&launcher), &words, || Some(npm.clone())),
+            installation_action_with(Some(&launcher), &words, true, || Some(npm.clone())),
             Ok(resolved())
         );
         // Newer working launchers keep their upgrade without asking npm.
         for version in ["4.1.0", "4.8.0", "4.8.0-main.3dc902975591"] {
             launcher.version = parse_launcher_version(&format!("gentle-shell {version}\n"));
             assert_eq!(
-                installation_action_with(Some(&launcher), &words, || {
+                installation_action_with(Some(&launcher), &words, true, || {
                     panic!("npm is not asked for an upgrade")
                 })
                 .unwrap()
@@ -1386,7 +1414,7 @@ mod tests {
                 version: parse_launcher_version(&format!("gentle-shell {version}\n")),
             };
             assert_eq!(
-                installation_action_with(Some(&launcher), &words, || {
+                installation_action_with(Some(&launcher), &words, true, || {
                     panic!("npm is not asked when refusing")
                 }),
                 Err(format!(
@@ -1433,6 +1461,96 @@ mod tests {
             ..plan
         };
         assert!(npm_repairs(&launcher, &known));
+    }
+
+    #[test]
+    fn npm_repair_requires_the_local_backend() {
+        use gentle_core::setup::InstallAction;
+
+        let words = Words::english();
+        let dir = TempDir::new("gs-npm-local");
+        let prefix = dir.path.join("npm-prefix");
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        std::fs::create_dir_all(&bin).unwrap();
+        let npm = fake_npm(&dir.path.join("fake-npm"), &prefix);
+        let launcher_path = bin.join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&launcher_path);
+        let launcher = Launcher {
+            spec: pi_rpc::LaunchSpec {
+                program: launcher_path.clone(),
+                args: Vec::new(),
+                cwd: dir.path.clone(),
+                env: Vec::new(),
+                launcher: launcher_path.clone(),
+                bundled: None,
+            },
+            version: None,
+        };
+
+        // With the Local backend, npm repairs its own global copy.
+        let decision =
+            installation_action_with(Some(&launcher), &words, true, || Some(npm.clone())).unwrap();
+        assert!(matches!(decision.action, InstallAction::Npm { .. }));
+
+        // With another backend the launcher was probed there while npm runs on
+        // this computer: a broken launcher is refused, never approved.
+        assert_eq!(
+            installation_action_with(Some(&launcher), &words, false, || Some(npm.clone())),
+            Err(format!(
+                "gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. ({})\nNo second gentle-pi copy was installed.",
+                launcher_path.display()
+            ))
+        );
+
+        // An absent launcher keeps its npm fallback regardless of backend.
+        assert!(matches!(
+            installation_action_with(None, &words, false, || Some(npm.clone()))
+                .unwrap()
+                .action,
+            InstallAction::Npm { .. }
+        ));
+    }
+
+    #[test]
+    fn npm_repair_requires_npm_launcher_name_in_destination_bin() {
+        let dir = TempDir::new("gs-npm-name");
+        let prefix = dir.path.join("npm-prefix");
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        std::fs::create_dir_all(&bin).unwrap();
+        let destination = NpmDestination::Global(prefix.clone());
+        let plan = NpmPlan {
+            npm: dir.path.join("npm"),
+            destination: Some(destination.clone()),
+            global_known: true,
+        };
+        let proper = bin.join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&proper);
+        assert!(npm_install_replaces(&proper, &destination));
+        assert!(npm_repairs(&proper, &plan));
+
+        let wrong = bin.join(if cfg!(windows) { "my-gs.cmd" } else { "my-gs" });
+        write_broken_launcher(&wrong);
+        assert!(!npm_install_replaces(&wrong, &destination));
+        assert!(!npm_repairs(&wrong, &plan));
+
+        #[cfg(windows)]
+        for name in [
+            "gentle-shell",
+            "gentle-shell.cmd",
+            "gentle-shell.ps1",
+            "GENTLE-SHELL.CMD",
+        ] {
+            let path = bin.join(name);
+            assert!(npm_install_replaces(&path, &destination), "{name}");
+        }
     }
 
     #[test]
