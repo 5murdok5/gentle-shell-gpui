@@ -561,18 +561,21 @@ mod tests {
 
     use gpui_kit::{
         AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
-        Styled as _, TestAppContext, VisualTestContext, Window, div, px,
+        Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, px,
     };
 
-    use super::super::{Mode, Probe};
+    use super::super::{Mode, OnboardingEvent, Probe};
     use super::OnboardingView;
     use crate::features::setup::{Check, CheckId, Fix, Need, Status};
 
-    struct Host(Entity<OnboardingView>);
+    struct Host {
+        view: Entity<OnboardingView>,
+        _subscription: Subscription,
+    }
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(900.)).h(px(500.)).child(self.0.clone())
+            div().w(px(900.)).h(px(500.)).child(self.view.clone())
         }
     }
 
@@ -587,17 +590,23 @@ mod tests {
         }
     }
 
-    fn probe(statuses: Vec<Status>) -> Probe {
-        let ids = [CheckId::GentleShell, CheckId::Setup];
+    fn probe_of(checks: Vec<Check>) -> Probe {
         Probe {
             platform: "test".into(),
             first_run: false,
-            checks: statuses
+            checks,
+        }
+    }
+
+    fn probe(statuses: Vec<Status>) -> Probe {
+        let ids = [CheckId::GentleShell, CheckId::Setup];
+        probe_of(
+            statuses
                 .into_iter()
                 .enumerate()
                 .map(|(i, status)| check(ids[i], status))
                 .collect(),
-        }
+        )
     }
 
     fn draw(cx: &mut VisualTestContext) {
@@ -620,6 +629,20 @@ mod tests {
     ) -> (
         Entity<OnboardingView>,
         Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        &mut VisualTestContext,
+    ) {
+        open_checks(cx, probe(initial).checks, probe(on_retry).checks)
+    }
+
+    fn open_checks(
+        cx: &mut TestAppContext,
+        initial: Vec<Check>,
+        on_retry: Vec<Check>,
+    ) -> (
+        Entity<OnboardingView>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
         &mut VisualTestContext,
     ) {
         cx.update(|cx| {
@@ -629,23 +652,34 @@ mod tests {
         });
         let installs = Arc::new(AtomicUsize::new(0));
         let installs_hook = installs.clone();
+        let announced = Arc::new(AtomicUsize::new(0));
+        let announced_hook = announced.clone();
         let (host, cx) = cx.add_window_view(move |_, cx| {
             let installs = installs_hook;
             let view = cx.new(move |cx| {
-                let mut view = OnboardingView::new(Some(probe(initial)), cx);
+                let mut view = OnboardingView::new(Some(probe_of(initial)), cx);
                 view.mode = Mode::Embedded;
-                view.test_probe = Some(Arc::new(move || probe(on_retry.clone())));
+                view.test_probe = Some(Arc::new(move || probe_of(on_retry.clone())));
                 view.test_install = Some(Arc::new(move |_| {
                     installs.fetch_add(1, Ordering::SeqCst);
                     Err("still failing".into())
                 }));
                 view
             });
-            Host(view)
+            let subscription =
+                cx.subscribe(&view, move |_: &mut Host, _, event: &OnboardingEvent, _| {
+                    if matches!(event, OnboardingEvent::Installed) {
+                        announced_hook.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            Host {
+                view,
+                _subscription: subscription,
+            }
         });
-        let view = host.read_with(cx, |host, _| host.0.clone());
+        let view = host.read_with(cx, |host, _| host.view.clone());
         settle(cx);
-        (view, installs, cx)
+        (view, installs, announced, cx)
     }
 
     fn status(view: &Entity<OnboardingView>, cx: &VisualTestContext) -> Status {
@@ -656,7 +690,7 @@ mod tests {
 
     #[gpui::test]
     fn retry_rechecks_and_skips_install_when_the_row_passes(cx: &mut TestAppContext) {
-        let (view, installs, cx) = open(
+        let (view, installs, announced, cx) = open(
             cx,
             vec![Status::Failed("not found".into())],
             vec![Status::Ok("found".into())],
@@ -671,13 +705,18 @@ mod tests {
             0,
             "no install on a passing re-check"
         );
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            1,
+            "a retry that recovers notifies the workspace"
+        );
         assert_eq!(status(&view, cx), Status::Ok("found".into()));
         assert!(!view.read_with(cx, |view, _| view.busy()));
     }
 
     #[gpui::test]
     fn retry_rechecks_and_installs_once_when_the_row_still_fails(cx: &mut TestAppContext) {
-        let (view, installs, cx) = open(
+        let (view, installs, announced, cx) = open(
             cx,
             vec![Status::Failed("not found".into())],
             vec![Status::Failed("still not found".into())],
@@ -688,14 +727,63 @@ mod tests {
         cx.simulate_click(retry.center(), Modifiers::none());
         settle(cx);
         assert_eq!(installs.load(Ordering::SeqCst), 1, "the install runs once");
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "an unhealthy row does not announce recovery"
+        );
         assert!(matches!(status(&view, cx), Status::Failed(_)));
         assert!(!view.read_with(cx, |view, _| view.busy()));
     }
 
     #[gpui::test]
+    fn retry_does_not_announce_a_row_that_lost_its_automatic_fix(cx: &mut TestAppContext) {
+        let initial = vec![check(
+            CheckId::GentleShell,
+            Status::Failed("not found".into()),
+        )];
+        let mut unhealthily_manual =
+            check(CheckId::GentleShell, Status::Failed("still broken".into()));
+        unhealthily_manual.fix = Fix::Terminal("run manually".into());
+        let (view, installs, announced, cx) = open_checks(cx, initial, vec![unhealthily_manual]);
+        let retry = cx
+            .debug_bounds("onboarding-install-1")
+            .expect("Retry is drawn");
+        cx.simulate_click(retry.center(), Modifiers::none());
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "an unhealthy row does not announce recovery"
+        );
+        assert!(matches!(status(&view, cx), Status::Failed(_)));
+    }
+
+    #[gpui::test]
+    fn check_again_that_passes_does_not_announce_recovery(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.check_again(cx));
+        });
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "only Retry announces a recovery"
+        );
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+    }
+
+    #[gpui::test]
     fn check_again_superseding_retry_does_not_install(cx: &mut TestAppContext) {
         let failed = Status::Failed("still not found".into());
-        let (view, installs, cx) = open(cx, vec![failed.clone()], vec![failed]);
+        let (view, installs, announced, cx) = open(cx, vec![failed.clone()], vec![failed]);
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.retry(CheckId::GentleShell, cx);
@@ -708,6 +796,7 @@ mod tests {
             0,
             "a superseding look drops the retry"
         );
+        assert_eq!(announced.load(Ordering::SeqCst), 0);
         assert!(!view.read_with(cx, |view, _| view.busy()));
     }
 
@@ -717,13 +806,14 @@ mod tests {
             Status::Missing("not found".into()),
             Status::Outdated("1.0".into()),
         ];
-        let (view, installs, cx) = open(cx, initial.clone(), initial);
+        let (view, installs, announced, cx) = open(cx, initial.clone(), initial);
         for (selector, expected) in [("onboarding-install-1", 1), ("onboarding-install-2", 2)] {
             let button = cx.debug_bounds(selector).expect("button is drawn");
             cx.simulate_click(button.center(), Modifiers::none());
             settle(cx);
             assert_eq!(installs.load(Ordering::SeqCst), expected, "{selector}");
         }
+        assert_eq!(announced.load(Ordering::SeqCst), 0);
         assert!(!view.read_with(cx, |view, _| view.busy()));
     }
 }

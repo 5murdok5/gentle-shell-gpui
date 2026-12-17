@@ -96,7 +96,8 @@ pub fn setup_running(cx: &App) -> bool {
 pub enum OnboardingEvent {
     /// Continue (after recording completion) or Skip.
     Close,
-    /// An install finished; tabs whose backend failed may start now.
+    /// An install finished or a Retry found the row healthy; tabs whose
+    /// backend failed may start now.
     Installed,
     /// Open the Providers screen.
     SignIn,

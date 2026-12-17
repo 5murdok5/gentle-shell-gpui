@@ -61,6 +61,7 @@ impl OnboardingView {
             with_registry(&mut checks, answer);
         }
         self.checks = Some(checks);
+        let mut recovered = false;
         if let Some(id) = self.pending_retry.take() {
             let still_needed = self.checks.as_deref().is_some_and(|checks| {
                 checks
@@ -69,18 +70,26 @@ impl OnboardingView {
             });
             if still_needed {
                 self.install(id, cx);
-            } else if self
-                .failure
-                .as_ref()
-                .is_some_and(|(failed, _)| *failed == id)
-            {
-                self.failure = None;
-                if self.log_for == Some(id) {
-                    self.log_for = None;
+            } else {
+                // Retry found the row healthy without installing: the
+                // workspace still needs to hear it, as when an install ends.
+                recovered = self
+                    .checks
+                    .as_deref()
+                    .is_some_and(|checks| checks.iter().any(|c| c.id == id && is_ok(c)));
+                if self
+                    .failure
+                    .as_ref()
+                    .is_some_and(|(failed, _)| *failed == id)
+                {
+                    self.failure = None;
+                    if self.log_for == Some(id) {
+                        self.log_for = None;
+                    }
                 }
             }
         }
-        if std::mem::take(&mut self.announce) {
+        if recovered || std::mem::take(&mut self.announce) {
             cx.emit(OnboardingEvent::Installed);
         }
         self.next_queued(cx);
