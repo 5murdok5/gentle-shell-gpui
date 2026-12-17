@@ -85,7 +85,7 @@ pub(crate) fn wsl_commands(
             # DrvFS can mask the execute bit on files written by Windows.
             for shim in "$bin/gentle-open" "$bin/gentle-browser"; do
                 if [ -f "$shim" ] && [ ! -L "$shim" ] && [ ! -x "$shim" ]; then
-                    /bin/chmod u+x "$shim"
+                    /bin/chmod u+x "$shim" 2>/dev/null
                 fi
             done
             export PATH="$bin:$PATH" GENTLE_WSL_APP="$app"
@@ -201,6 +201,17 @@ mod tests {
         wsl_commands(&mut launch, &bin, &exe, record, Some("/usr/bin:/bin"));
         // The temporary paths are already POSIX paths on the test host.
         launch[2] = launch[2].replace("/usr/bin/wslpath -u", "printf '%s'");
+        // A read-only mount must not add diagnostics to unrelated commands.
+        let mut denied = launch.clone();
+        denied[2] = denied[2].replace("/bin/chmod", "sh -c 'echo denied >&2; exit 1'");
+        let probe = pi_rpc::command(&denied[0])
+            .args(&denied[1..])
+            .args(["/bin/sh", "-c", "echo ok; echo original >&2"])
+            .output()
+            .unwrap();
+        assert_eq!(probe.status.code(), Some(0));
+        assert_eq!(probe.stdout, b"ok\n");
+        assert_eq!(probe.stderr, b"original\n");
         launch.extend(
             [
                 "sh",
