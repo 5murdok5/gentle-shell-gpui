@@ -81,7 +81,12 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {
-				const path = await hostPath(ok.path, signal);
+				// Cancellation must not strand a screenshot Windows already wrote.
+				const path = await hostPath(ok.path);
+				if (signal?.aborted) {
+					await fs.rm(path, { force: true }).catch(() => {});
+					signal.throwIfAborted();
+				}
 				const data = (await fs.readFile(path)).toString("base64");
 				await fs.rm(path, { force: true });
 				return {

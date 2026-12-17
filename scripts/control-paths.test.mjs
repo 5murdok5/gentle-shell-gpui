@@ -58,6 +58,18 @@ for (const [tool, op] of [["screen", "windows"], ["browser", "tabs"]]) {
     });
   }
 
+  test(tool + " removes a screenshot even when cancelled during conversion", async () => {
+    const controller = new AbortController();
+    const host = load(tool, "linux", "/opt/app", { path: shot }, {
+      convert(path) {
+        controller.abort();
+        return paths.get(path);
+      },
+    });
+    await assert.rejects(host.run("screenshot", controller.signal), { name: "AbortError" });
+    assert.deepEqual(host.calls.slice(1), [["rm", paths.get(shot)]]);
+  });
+
   test(tool + " reads and removes the same translated screenshot", async () => {
     const host = load(tool, "linux", app, { path: shot });
     const answer = await host.run("screenshot");

@@ -79,10 +79,16 @@ pub(crate) fn wsl_commands(
 ) {
     let script = r#"
         PATH=${4:-$PATH}
+        export GENTLE_SHELL_GPUI_INSTANCE="$3"
+        export WSLENV="${WSLENV:+$WSLENV:}GENTLE_SHELL_GPUI_INSTANCE/w"
         if bin=$(/usr/bin/wslpath -u "$1") && app=$(/usr/bin/wslpath -u "$2"); then
+            # DrvFS can mask the execute bit on files written by Windows.
+            for shim in "$bin/gentle-open" "$bin/gentle-browser"; do
+                if [ -f "$shim" ] && [ ! -L "$shim" ] && [ ! -x "$shim" ]; then
+                    /bin/chmod u+x "$shim"
+                fi
+            done
             export PATH="$bin:$PATH" GENTLE_WSL_APP="$app"
-            export GENTLE_SHELL_GPUI_INSTANCE="$3"
-            export WSLENV="${WSLENV:+$WSLENV:}GENTLE_SHELL_GPUI_INSTANCE/w"
         fi
         shift 4
         exec "$@"
@@ -143,10 +149,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wsl_keeps_the_instance_when_shim_conversion_fails() {
+        let mut launch = vec![];
+        let record = Path::new(r"C:\Isolated\instance.json");
+        wsl_commands(
+            &mut launch,
+            Path::new("missing"),
+            Path::new("app"),
+            record,
+            None,
+        );
+        launch[2] = launch[2].replace("/usr/bin/wslpath -u", "false");
+        let output = pi_rpc::command(&launch[0])
+            .args(&launch[1..])
+            .args([
+                "/bin/sh",
+                "-c",
+                r#"printf '%s\n' "$WSLENV" "$GENTLE_SHELL_GPUI_INSTANCE" "$PATH""#,
+            ])
+            .env_remove("WSLENV")
+            .env_remove("GENTLE_SHELL_GPUI_INSTANCE")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "GENTLE_SHELL_GPUI_INSTANCE/w\n{}\n/usr/bin:/bin\n",
+                record.display()
+            )
+        );
+    }
+
+    #[test]
     fn wsl_agent_reaches_both_browser_commands_and_the_starting_instance() {
         let dir = std::env::temp_dir().join(format!("gpui wsl-{}", std::process::id()));
         let bin = dir.join("bin");
         install_wsl(&bin);
+        use std::os::unix::fs::PermissionsExt as _;
+        for name in ["gentle-open", "gentle-browser"] {
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
         let exe = dir.join("Desktop's app.exe");
         std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
         make_executable(&exe);

@@ -81,7 +81,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 				let data: string;
 				let path: string | undefined;
 				try {
-					path = await hostPath(shot.path, signal);
+					// Finish translating even after cancellation so finally can remove the file.
+					path = await hostPath(shot.path);
+					signal?.throwIfAborted();
 					data = (await fs.readFile(path)).toString("base64");
 				} catch (error) {
 					if (p.op === "screenshot") throw error;
