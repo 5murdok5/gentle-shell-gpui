@@ -1,9 +1,10 @@
 //! The device side of the session relay: one of a host's sessions followed
 //! through this computer's [`Connection`] to it, as a tab follows its own
 //! backend. What the host sends for the session comes out as the
-//! [`Incoming`] items a [`crate::PiProcess`] gives, plus three events of
-//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`]); requests
-//! go out as `request` messages and come back by id, answers as `answer`.
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus four events of
+//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
+//! [`RECORD_DROPPED`]); requests go out as `request` messages and come
+//! back by id, answers as `answer`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,10 @@ pub const SNAPSHOT: &str = "remote_snapshot";
 pub const RESOLVED: &str = "remote_resolved";
 /// The connection to the host was lost; a [`SNAPSHOT`] comes once it is back.
 pub const RECONNECTING: &str = "remote_reconnecting";
+/// The host dropped one of the session's records, over the relay's line
+/// limit; the session goes on, and the [`SNAPSHOT`] just before this
+/// brought the tab up to date without it.
+pub const RECORD_DROPPED: &str = "remote_record_dropped";
 
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
@@ -53,6 +58,13 @@ struct Link {
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
     history_paging: bool,
+    /// A record was dropped and the tab has not been told: the next
+    /// snapshot says so.
+    dropped: bool,
+    /// A resync's detach is not answered yet: until its `detached`, the
+    /// attachment it ended may still send (the host sends nothing of it
+    /// after that answer).
+    stale: bool,
     attachment: u64,
     pending: HashMap<String, async_channel::Sender<Response>>,
 }
@@ -63,6 +75,7 @@ impl Link {
     fn disconnect(&mut self) -> Option<Arc<Connection>> {
         self.attachment = self.attachment.wrapping_add(1);
         self.snapshot = false;
+        self.stale = false;
         self.history_paging = false;
         self.pending.clear();
         self.connection.take()
@@ -162,8 +175,13 @@ impl RemoteSession {
                     }
                     self.record(&mut link, question);
                 }
+                // Not if the snapshot was itself dropped for a resync.
+                if link.following && link.snapshot && std::mem::take(&mut link.dropped) {
+                    self.emit(&mut link, Incoming::Event(json!({"type": RECORD_DROPPED})));
+                }
             }
             Some("error") => self.refused(&mut link, message),
+            Some("detached") if link.stale => link.stale = false,
             // A detach names the session, not the attachment. Before the new
             // snapshot it may still belong to the previous attachment.
             _ if !link.snapshot => {}
@@ -206,10 +224,21 @@ impl RemoteSession {
     }
 
     /// The host refused a message: a request's caller gets the reason; a
-    /// refused attach ends the session here.
+    /// refused attach ends the session here. A record the host dropped for
+    /// the line limit is not a refusal: once attached, the tab resyncs for
+    /// a fresh snapshot, which also covers the ones the ended attachment
+    /// sent before its `detached`. After that answer and before the
+    /// snapshot, it is the snapshot that did not fit: the attach failed.
     fn refused(&self, link: &mut Link, message: &Value) {
         let reason = message["message"].as_str().unwrap_or("refused").to_string();
         let Some(id) = message["id"].as_str() else {
+            if reason == wire::RECORD_TOO_LARGE && (link.snapshot || link.stale) {
+                link.dropped = true;
+                if link.snapshot {
+                    self.resync(link);
+                }
+                return;
+            }
             self.end_locked(
                 link,
                 format!("The other machine refused this session: {reason}."),
@@ -259,7 +288,8 @@ impl RemoteSession {
 
     fn emit(&self, link: &mut Link, item: Incoming) {
         if self.incoming.len() >= TAB_BACKLOG {
-            // The next snapshot covers `item` too.
+            // The next snapshot covers `item` too, but not a warning.
+            link.dropped |= is_dropped_warning(&item);
             self.resync(link);
             return;
         }
@@ -285,12 +315,15 @@ impl RemoteSession {
             self.end_locked(link, "This tab stopped reading its session.".into());
             return;
         };
-        while queued.try_recv().is_ok() {}
+        while let Ok(item) = queued.try_recv() {
+            link.dropped |= is_dropped_warning(&item);
+        }
         if let Some(connection) = link.disconnect()
             && connection.send(&wire::detach(&self.session)).is_ok()
             && connection.send(&wire::paged_attach(&self.session)).is_ok()
         {
             link.connection = Some(connection);
+            link.stale = true;
             return;
         }
         let _ = self
@@ -371,6 +404,10 @@ impl RemoteSession {
         self.notify_detach(&link);
         link.disconnect();
     }
+}
+
+fn is_dropped_warning(item: &Incoming) -> bool {
+    matches!(item, Incoming::Event(event) if event["type"] == RECORD_DROPPED)
 }
 
 impl Drop for RemoteSession {

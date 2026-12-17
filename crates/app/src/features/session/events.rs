@@ -171,6 +171,10 @@ impl SessionView {
                     }
                 }
             }
+            Some(pi_rpc::remote::RECORD_DROPPED) => {
+                let warning = language::text(cx, "session.events.record_dropped");
+                self.transcript.notice(NoticeLevel::Warning, warning);
+            }
             Some(pi_rpc::remote::RECONNECTING) => {
                 self.history.invalidate();
                 self.reconnecting = true;

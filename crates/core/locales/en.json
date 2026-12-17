@@ -1399,6 +1399,7 @@
   "session.events.outside_workspace": "is outside the workspace.",
   "session.events.no_template": "No UI template named",
   "session.events.no_templates": "none saved yet",
+  "session.events.record_dropped": "Part of this session's output was over 32 MiB and was dropped. The session keeps running; the conversation was reloaded without it.",
   "session.lifecycle.reload_models": "New sign-in saved; this tab reloads its models when the current turn ends.",
   "session.lifecycle.updated": "Gentle Shell was updated; this tab switches to it when the current turn ends.",
   "session.lifecycle.reload": "Gentle Shell reloads in this tab when the current turn ends.",

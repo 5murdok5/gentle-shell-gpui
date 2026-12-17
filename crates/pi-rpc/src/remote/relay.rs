@@ -3189,6 +3189,9 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     Some(limit - budget.0)
 }
 
+/// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
+pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.
 pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
@@ -3198,7 +3201,7 @@ pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
     if history && retain_recent_messages(&mut message) {
         return message;
     }
-    error(&message, "session record exceeds the relay line limit")
+    error(&message, RECORD_TOO_LARGE)
 }
 
 fn retain_recent_messages(message: &mut Value) -> bool {
@@ -3354,6 +3357,16 @@ pub fn error(message: &Value, reason: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_whose_newest_message_is_over_the_line_limit_still_goes_out() {
+        let giant = json!({"role":"toolResult","content":"x".repeat(crate::remote::LINE_LIMIT)});
+        let messages = json!([{"role":"user","content":"hello"}, giant]);
+        let bounded = bounded_session_message(snapshot("s", messages, json!({}), vec![]), true);
+        assert_eq!(bounded["type"], "snapshot");
+        assert_eq!(bounded["messages"], json!([]));
+        assert_eq!(bounded["omittedMessages"], 2);
+    }
 
     #[test]
     fn hosting_carries_the_device_asking_and_the_tailnet_address() {
