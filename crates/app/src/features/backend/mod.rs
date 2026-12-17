@@ -97,7 +97,7 @@ pub fn launch_spec(
     files: &[(String, &Path)],
 ) -> Result<pi_rpc::LaunchSpec> {
     let folder = reach(choice, cwd)?;
-    let Some(launch) = choice.launch(&folder) else {
+    let Some(mut launch) = choice.launch(&folder) else {
         let mut spec = pi_rpc::resolve_backend(cwd)?;
         spec.env
             .extend(env.iter().map(|(k, v)| (k.clone(), v.into())));
@@ -108,8 +108,8 @@ pub fn launch_spec(
         );
         // Their commands (`gentle-browser`, …) find this app by its record,
         // not by the data folder an agent home implies (its own `%APPDATA%`
-        // on Windows). Only programs on this computer reach its loopback
-        // port, so backends don't get it.
+        // on Windows). WSL forwards it to Windows programs below;
+        // other backends cannot reach the app's loopback port.
         if let Some(record) = crate::platform::instance::record_path() {
             spec.env.push((
                 crate::platform::instance::AGENT_ENV.into(),
@@ -136,7 +136,17 @@ pub fn launch_spec(
             choice.label()
         ));
     }
-    pi_rpc::remote_backend(&launch, path.as_deref(), &all, |file| stage(choice, file))
+    let mut path = path.as_deref();
+    if matches!(choice, Backend::Wsl { .. })
+        && let Some(bin) = crate::platform::shims::shim_dir()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(record) = crate::platform::instance::record_path()
+    {
+        crate::platform::shims::wsl_commands(&mut launch, &bin.join("wsl"), &exe, &record, path);
+        // The WSL prefix sets PATH before env starts the agent.
+        path = None;
+    }
+    pi_rpc::remote_backend(&launch, path, &all, |file| stage(choice, file))
 }
 
 /// Where `gentle-shell` is in each backend, for tab starts.

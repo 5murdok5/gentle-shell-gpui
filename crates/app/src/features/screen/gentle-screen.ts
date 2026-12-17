@@ -12,21 +12,24 @@ import { promises as fs } from "node:fs";
 // The app's executable, filled in when the app writes this file.
 const APP = __GENTLE_APP__;
 
+// __HOST_PATH__
+
 const OPS = ["launch", "windows", "screenshot", "click", "type", "key", "scroll", "quit"];
 
 type Json = Record<string, unknown>;
 
 /** Runs one operation; its `{ok}` or `{error}` answer. */
-function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(APP, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+	execFile(app, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
 				return resolve(JSON.parse(text) as Json);
 			} catch {}
 		}
-		reject(new Error(stderr.trim() || error?.message || "gentle-screen gave no answer"));
+		reject(launchError(app, error, stderr, "gentle-screen"));
 	});
 	return promise;
 }
@@ -76,15 +79,19 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			const shot = (p.op === "screenshot" ? ok : ok.screenshot) as Json | undefined;
 			if (shot && typeof shot.path === "string") {
 				let data: string;
+				let path: string | undefined;
 				try {
-					data = (await fs.readFile(shot.path)).toString("base64");
+					// Finish translating even after cancellation so finally can remove the file.
+					path = await hostPath(shot.path);
+					signal?.throwIfAborted();
+					data = (await fs.readFile(path)).toString("base64");
 				} catch (error) {
 					if (p.op === "screenshot") throw error;
 					// The input already happened: say so, never as a failure to retry.
 					const answer = { done: true, mode: ok.mode, screenshot_error: `the screenshot could not be read: ${(error as Error).message}` };
 					return { content: [{ type: "text", text: JSON.stringify(answer, null, 1) }], details: undefined };
 				} finally {
-					await fs.rm(shot.path, { force: true }).catch(() => {});
+					if (path) await fs.rm(path, { force: true }).catch(() => {});
 				}
 				const what = shot.window ? `window ${shot.window}` : "the screen";
 				const done = p.op === "screenshot" ? "" : `${p.op} done (mode ${ok.mode}). `;

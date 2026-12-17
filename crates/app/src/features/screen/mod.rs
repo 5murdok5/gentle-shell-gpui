@@ -31,10 +31,15 @@ const FOCUS_FAILED: &str = "couldn't bring the launched app to the front; no inp
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let source = include_str!("gentle-screen.ts").replace(
-        "__GENTLE_APP__",
-        &serde_json::Value::from(exe.to_string_lossy()).to_string(),
-    );
+    let source = include_str!("gentle-screen.ts")
+        .replace(
+            "// __HOST_PATH__",
+            include_str!("../../shared/host-path.ts"),
+        )
+        .replace(
+            "__GENTLE_APP__",
+            &serde_json::Value::from(exe.to_string_lossy()).to_string(),
+        );
     let path = crate::shared::data_dir::app()?
         .join("extensions")
         .join("gentle-screen.ts");
