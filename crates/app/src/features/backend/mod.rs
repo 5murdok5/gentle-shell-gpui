@@ -418,6 +418,17 @@ pub const NO_DAEMON: [&str; 2] = ["-c", "core.fsmonitor=false"];
 /// backend can't reach runs on this computer, the only place that can read
 /// it.
 pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
+    // The tests build their repositories inside the temp directory; a machine
+    // whose temp directory lives inside a repository (a versioned home) must
+    // not let discovery walk out of it and adopt that outer repository.
+    #[cfg(test)]
+    let ceiling = std::env::temp_dir().to_string_lossy().into_owned();
+    #[cfg(test)]
+    let mut env = env.to_vec();
+    #[cfg(test)]
+    env.push(("GIT_CEILING_DIRECTORIES", ceiling.as_str()));
+    #[cfg(test)]
+    let env = env.as_slice();
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
