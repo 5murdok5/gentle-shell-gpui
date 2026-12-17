@@ -724,6 +724,9 @@ impl Workspace {
         };
         h_flex()
             .id(("layout-shortcut", tool as usize))
+            .role(Role::Button)
+            .aria_label(language::text(cx, tool.label_key()))
+            .aria_toggled(selected.into())
             .size(rems(size / 16.))
             .flex_none()
             .items_center()
@@ -758,6 +761,7 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, Some(tool), cx);
             }))
             .child(Icon::new(tool.icon()))
+            .test_support()
             .into_any_element()
     }
 
@@ -809,9 +813,19 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, None, cx);
             }));
         if placement == ToolPlacement::Right {
+            let toggle_label = language::text(
+                cx,
+                if panel_open {
+                    "workspace.rail.hide_panels"
+                } else {
+                    "workspace.rail.show_panel"
+                },
+            );
             rail = rail.child(
                 h_flex()
                     .id("right-sidebar-toggle")
+                    .role(Role::Button)
+                    .aria_label(toggle_label)
                     .size(rems(34. / 16.))
                     .flex_none()
                     .items_center()
@@ -838,7 +852,8 @@ impl Workspace {
                         IconName::PanelRightClose
                     } else {
                         IconName::PanelRightOpen
-                    })),
+                    }))
+                    .test_support(),
             );
         }
         let scroll_id = if placement == ToolPlacement::Left {
@@ -951,6 +966,264 @@ mod history_refresh_tests {
         });
         cx.run_until_parked();
         (workspace, cx)
+    }
+
+    #[gpui_kit::test]
+    fn changes_poll_updates_the_matching_review_count(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace(cx, &root, &root, GitSection::Changes);
+        let (changes, session) = cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(root.clone(), window, cx);
+                let session = ws.sessions().pop().unwrap();
+                session.update(cx, |s, cx| s.refresh_git(cx));
+                let tree = ws.sidebar.as_ref().unwrap();
+                (tree.read(cx).git_views().0, session)
+            })
+        });
+        cx.run_until_parked();
+        session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+        std::fs::write(root.join("external.txt"), "outside editor").unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        changes.read_with(&cx, |changes, _| assert_eq!(changes.change_count(), 1));
+        session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    fn workspace_with_child(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let sub = root.join("package");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.into()), 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(sub, window, cx);
+                ws.sessions()[0].update(cx, |s, cx| s.refresh_git(cx));
+            });
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_after_missing_child_identity(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        // Git reports the physical spelling, not necessarily the opened path.
+        #[cfg(windows)]
+        let root = {
+            std::fs::create_dir(&root).unwrap();
+            scratch.0.join("APP")
+        };
+        // The child's first root lookup fails before the repository exists.
+        let (workspace, mut cx) = workspace_with_child(cx, &root);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), None));
+        if !repository(&root, "first") {
+            return;
+        }
+        std::fs::write(root.join("external.txt"), "new").unwrap();
+        let poll = git::observe(&Folder::here(&root), None).unwrap();
+        assert_eq!(poll.snapshot.as_ref().unwrap().files.len(), 1);
+        assert!(poll.still_covers(&Folder::here(root.join("package"))));
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_when_parent_gains_an_index(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = Folder::here(&scratch.0);
+        git::run(&root, &["init", "-q"]).unwrap();
+        std::fs::write(scratch.0.join("external.txt"), "new").unwrap();
+        let (workspace, mut cx) = workspace_with_child(cx, &scratch.0);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+
+        git::run(&root, &["add", "external.txt"]).unwrap();
+        let poll = git::observe(&root, None).unwrap();
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_rejects_dirty_child_after_equal_poll(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace_with_child(cx, &root);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+        let temporary = root.join("temporary.txt");
+        std::fs::write(&temporary, "new").unwrap();
+        let delayed = git::observe(&Folder::here(root.join("package")), None).unwrap();
+        assert_eq!(delayed.snapshot.as_ref().unwrap().files.len(), 1);
+        std::fs::remove_file(temporary).unwrap();
+        let poll = git::observe(&Folder::here(&root), None).unwrap();
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.update(&mut cx, |s, cx| s.observe_sidebar_git(&delayed, cx));
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_in_every_matching_tab(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        for n in 0..4 {
+            std::fs::write(root.join(format!("{n}.txt")), "new").unwrap();
+        }
+        check_review_counts(cx, &root, 4, Subfolder::Shared);
+    }
+
+    #[gpui_kit::test]
+    fn files_does_not_publish_parent_changes_to_a_new_nested_repo(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        std::fs::write(root.join("dirty.txt"), "new").unwrap();
+        check_review_counts(cx, &root, 1, Subfolder::BecomesRepository);
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_under_an_unindexed_parent(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("selected");
+        std::fs::create_dir_all(&root).unwrap();
+        git::run(&Folder::here(&scratch.0), &["init", "-q"]).unwrap();
+        std::fs::write(scratch.0.join("outside.txt"), "outside").unwrap();
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        check_review_counts(cx, &root, 1, Subfolder::Scoped);
+    }
+
+    enum Subfolder {
+        Shared,
+        Scoped,
+        BecomesRepository,
+    }
+
+    fn check_review_counts(
+        cx: &mut TestAppContext,
+        root: &Path,
+        initial: usize,
+        subfolder: Subfolder,
+    ) {
+        let sub = root.join("package");
+        std::fs::create_dir(&sub).unwrap();
+        if !matches!(subfolder, Subfolder::Scoped) {
+            commit(root, "package/lib.txt", "package");
+        }
+        let second = root.join("second");
+        if matches!(subfolder, Subfolder::Shared) {
+            std::fs::create_dir(&second).unwrap();
+        }
+        let other = root.with_file_name("other");
+        assert!(repository(&other, "independent"));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.into()), 1280., 1.);
+        let (tree, sessions) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                for dir in [other.as_path(), &sub, &sub, root, root] {
+                    ws.open_agent_tab(dir.into(), window, cx);
+                }
+                let shared = matches!(subfolder, Subfolder::Shared);
+                if shared {
+                    ws.open_agent_tab(second.clone(), window, cx);
+                }
+                let sessions = ws.sessions();
+                assert_eq!(sessions.len(), 5 + usize::from(shared));
+                for tab in &sessions {
+                    tab.update(cx, |s, cx| s.refresh_git(cx));
+                }
+                (ws.sidebar.clone().unwrap(), sessions)
+            })
+        });
+        let check = |cx: &mut VisualTestContext, count| {
+            cx.run_until_parked();
+            for tab in &sessions {
+                tab.read_with(cx, |s, _| {
+                    let expected = if s.cwd() == &other {
+                        0
+                    } else if s.cwd() == &sub {
+                        match subfolder {
+                            Subfolder::Shared => count,
+                            Subfolder::Scoped => 0,
+                            Subfolder::BecomesRepository => initial,
+                        }
+                    } else {
+                        count
+                    };
+                    assert_eq!(s.review_count(), Some(expected), "{}", s.cwd().display());
+                });
+            }
+        };
+        check(&mut cx, initial);
+        if matches!(subfolder, Subfolder::BecomesRepository) {
+            // The tab's last successful inventory still belongs to the parent.
+            git::run(&Folder::here(&sub), &["init", "-q"]).unwrap();
+        }
+        let added = root.join("external.txt");
+        std::fs::write(&added, "outside editor").unwrap();
+        if matches!(subfolder, Subfolder::Shared) {
+            // A newer direct read leaves only package eligible for the first
+            // poll. Both need its successor before verification can run.
+            let first = git::observe(&Folder::here(root), None).unwrap();
+            let direct = git::observe(&Folder::here(&second), None).unwrap();
+            for tab in &sessions {
+                tab.update(&mut cx, |s, cx| s.observe_sidebar_git(&direct, cx));
+            }
+            let extra = root.join("another.txt");
+            std::fs::write(&extra, "second poll").unwrap();
+            let latest = git::observe(&Folder::here(root), None).unwrap();
+            tree.update(&mut cx, |_, cx| {
+                cx.emit(first);
+                cx.emit(latest);
+            });
+            check(&mut cx, initial + 2);
+            std::fs::remove_file(extra).unwrap();
+        }
+        tree.update(&mut cx, |tree, cx| tree.refresh(cx));
+        check(&mut cx, initial + 1);
+        std::fs::remove_file(added).unwrap();
+        tree.update(&mut cx, |tree, cx| tree.refresh(cx));
+        check(&mut cx, initial);
     }
 
     /// The subjects the docked history lists, without pressing its refresh

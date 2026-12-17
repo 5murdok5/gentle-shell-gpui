@@ -323,6 +323,9 @@ impl BotSheet {
                 let on = schedule.days[day as usize];
                 div()
                     .id(("bot-daily-day", day as usize))
+                    .role(Role::CheckBox)
+                    .aria_label(language::text(cx, DAY_NAMES[day as usize]))
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
                     .flex_none()
                     .track_focus(focus)
                     .rounded_md()
@@ -336,6 +339,7 @@ impl BotSheet {
                         language::text(cx, DAY_NAMES[day as usize]),
                         if on { ui::accent() } else { ui::muted() },
                     ))
+                    .test_support()
             });
             section = section
                 .child(caption("bots.daily.time"))

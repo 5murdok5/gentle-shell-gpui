@@ -85,6 +85,92 @@ impl Field {
     }
 }
 
+/// Validate every visible draft before producing a single setting to apply.
+fn switch_host(
+    setting: RemoteHost,
+    enabled: bool,
+    drafts: [&str; 3],
+) -> (Option<RemoteHost>, [Option<&'static str>; 3]) {
+    if !enabled {
+        return (setting.switched(false).ok(), [None; 3]);
+    }
+    let mut candidate = setting;
+    let mut errors = [None; 3];
+    for field in Field::ALL {
+        match field.apply(candidate.clone(), drafts[field.index()]) {
+            Ok(updated) => candidate = updated,
+            Err(reason) => errors[field.index()] = Some(reason),
+        }
+    }
+    if errors.iter().any(Option::is_some) {
+        (None, errors)
+    } else {
+        (candidate.switched(true).ok(), errors)
+    }
+}
+
+/// Read the live inputs at the moment of the switch, and dispatch at most once.
+fn dispatch_host_switch(
+    setting: RemoteHost,
+    enabled: bool,
+    inputs: &[Entity<InputState>; 3],
+    refused: &mut [Option<&'static str>; 3],
+    cx: &mut App,
+    dispatch: impl FnOnce(RemoteHost, &mut App),
+) {
+    let drafts = inputs
+        .each_ref()
+        .map(|input| input.read(cx).value().to_string());
+    let (setting, errors) = switch_host(setting, enabled, drafts.each_ref().map(String::as_str));
+    if enabled {
+        *refused = errors;
+    }
+    if let Some(setting) = setting {
+        dispatch(setting, cx);
+    }
+}
+
+fn apply_valid_remote_draft(
+    setting: RemoteHost,
+    field: Field,
+    drafts: [&str; 3],
+) -> (Option<RemoteHost>, Option<&'static str>) {
+    let applied = field.apply(setting.clone(), drafts[field.index()]);
+    let reason = applied.as_ref().err().copied();
+    let complete = Field::ALL.into_iter().try_fold(setting, |current, each| {
+        each.apply(current, drafts[each.index()])
+    });
+    (complete.ok(), reason)
+}
+
+fn validation_key(reason: &str) -> Option<&'static str> {
+    match reason {
+        "Enter the address to listen on, like 0.0.0.0." => {
+            Some("settings.remote.validation.listen_empty")
+        }
+        "Enter an IP address to listen on, like 0.0.0.0 or 127.0.0.1." => {
+            Some("settings.remote.validation.listen_invalid")
+        }
+        "Enter a port from 1 to 65535." => Some("settings.remote.validation.port"),
+        "Enter the address other machines use to reach this one." => {
+            Some("settings.remote.validation.reach")
+        }
+        "Enter a name." => Some("settings.remote.validation.name"),
+        _ => None,
+    }
+}
+
+fn validation_text(cx: &App, reason: &'static str) -> String {
+    validation_key(reason).map_or_else(|| reason.to_string(), |key| language::text(cx, key))
+}
+
+fn machine_add_error_text(cx: &App, error: &remote::AddMachineError) -> String {
+    error.key().map_or_else(
+        || error.message().to_string(),
+        |key| language::text(cx, key),
+    )
+}
+
 /// The catalog key of a choice's label.
 fn close_choice_label(choice: RemoteTabClose) -> &'static str {
     match choice {
@@ -94,7 +180,169 @@ fn close_choice_label(choice: RemoteTabClose) -> &'static str {
     }
 }
 
+type PhoneError = pi_rpc::remote::phone_serve::ProbeError<gentle_core::phone_serve::ServeError>;
+type PhoneResult = Result<String, PhoneError>;
+
+fn phone_error_key(error: &PhoneError) -> &'static str {
+    use gentle_core::phone_serve::ServeError;
+    use pi_rpc::remote::phone_serve::ProbeError;
+    match error {
+        ProbeError::Verification(ServeError::NoRoute) => "settings.remote.web.no_route",
+        ProbeError::Verification(ServeError::Unavailable) => {
+            "settings.remote.web.tailscale_unavailable"
+        }
+        ProbeError::Unavailable => "settings.remote.web.probe_failed",
+        ProbeError::Changed | ProbeError::Verification(ServeError::Unsafe) => {
+            "settings.remote.web.unsafe_config"
+        }
+    }
+}
+
+#[derive(Default)]
+struct PhoneChecks {
+    generation: u64,
+    probe: Option<PhoneProbe>,
+}
+
+struct PhoneProbe {
+    target: String,
+    result: Option<PhoneResult>,
+}
+
+impl PhoneChecks {
+    fn start(&mut self, target: String) -> u64 {
+        self.generation += 1;
+        self.probe = Some(PhoneProbe {
+            target,
+            result: None,
+        });
+        self.generation
+    }
+
+    fn for_target(&self, target: &str) -> Option<&PhoneProbe> {
+        self.probe.as_ref().filter(|probe| probe.target == target)
+    }
+
+    fn invalidate_unless(&mut self, target: Option<&str>) -> bool {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| Some(probe.target.as_str()) != target)
+        {
+            self.probe = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn complete(&mut self, target: &str, generation: u64, result: PhoneResult) -> bool {
+        if self.generation == generation
+            && let Some(probe) = &mut self.probe
+            && probe.target == target
+            && probe.result.is_none()
+        {
+            probe.result = Some(result);
+            return true;
+        }
+        false
+    }
+
+    fn copy_url(&self, target: &str, generation: u64) -> Option<&str> {
+        if self.generation != generation {
+            return None;
+        }
+        self.for_target(target)?
+            .result
+            .as_ref()?
+            .as_ref()
+            .ok()
+            .map(String::as_str)
+    }
+}
+
+fn phone_check_step(check: Button, outcome: Option<Div>, cx: &App) -> Div {
+    v_flex()
+        .pt_3()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.remote.web.check_hint")),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .child(check.debug_selector(|| "remote-phone-check-action".into())),
+        )
+        .children(outcome)
+}
+
+fn phone_outcome(
+    checks: &PhoneChecks,
+    target: &str,
+    copy: impl Fn(&u64, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Option<Div> {
+    let generation = checks.generation;
+    let result = checks.for_target(target)?.result.as_ref()?;
+    let Ok(url) = result else {
+        let Err(error) = result else { unreachable!() };
+        return Some(
+            div().child(
+                div()
+                    .id("remote-phone-unverified")
+                    .debug_selector(|| "remote-phone-unverified".into())
+                    .pt_2()
+                    .child(error_notice(language::text(cx, phone_error_key(error)))),
+            ),
+        );
+    };
+    let code = qr::Qr::new(url).map(|code| {
+        div()
+            .id("remote-phone-qr")
+            .debug_selector(|| "remote-phone-qr".into())
+            .child(qr::view(std::rc::Rc::new(code), rems(184. / 16.)))
+    });
+    Some(
+        h_flex().pt_2().gap_4().flex_wrap().children(code).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(language::text(cx, "settings.remote.web.ready_label")),
+                )
+                .child(language::text(cx, "settings.remote.web.ready"))
+                .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
+                .child(
+                    Button::new("remote-copy-phone-link")
+                        .debug_selector(|| "remote-copy-phone-link".into())
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label(language::text(cx, "settings.remote.web.copy_link"))
+                        .on_click(move |_, window, cx| copy(&generation, window, cx)),
+                ),
+        ),
+    )
+}
+
+fn phone_target(cx: &App) -> Option<String> {
+    let state = remote::get(cx)?;
+    if state.host() != Some(THIS_MACHINE) {
+        return None;
+    }
+    let web = state.web().filter(|web| web.on && web.error.is_none())?;
+    Some(format!("http://127.0.0.1:{}/{}", web.port, web.prefix))
+}
+
 pub(super) struct RemoteUi {
+    phone_checks: PhoneChecks,
+    phone_task: Option<Task<()>>,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
     /// Why the text in each field was refused; the setting kept its value.
@@ -202,6 +450,14 @@ impl RemoteUi {
             cx.observe_global_in::<remote::Remote>(window, |this, window, cx| {
                 this.clear_added_field(window, cx);
                 this.show_ntfy_url(window, cx);
+                if this
+                    .remote
+                    .phone_checks
+                    .invalidate_unless(phone_target(cx).as_deref())
+                {
+                    this.remote.phone_task = None;
+                    cx.notify();
+                }
             }),
         );
         // How many phones subscribed changes on the phone: asked afresh.
@@ -219,6 +475,8 @@ impl RemoteUi {
             ntfy_token,
             ntfy_refused: None,
             seen_ntfy_url: None,
+            phone_checks: PhoneChecks::default(),
+            phone_task: None,
             _inputs: subscriptions,
         }
     }
@@ -242,6 +500,7 @@ impl SettingsView {
         )
         .child(div().pt_2().child(ui::segmented(
             "remote-close-tab",
+            language::text(cx, "settings.remote.close_tab.title"),
             &labels,
             RemoteTabClose::ALL.iter().position(|each| *each == choice),
             cx.listener(|_, index: &usize, _, cx| {
@@ -332,13 +591,15 @@ impl SettingsView {
         let Some(setting) = remote::get(cx).map(|remote| remote.setting().clone()) else {
             return;
         };
-        let text = self.remote.inputs[field.index()]
-            .read(cx)
-            .value()
-            .to_string();
-        let applied = field.apply(setting, &text);
-        self.remote.refused[field.index()] = applied.as_ref().err().copied();
-        if let Ok(setting) = applied {
+        let drafts = self
+            .remote
+            .inputs
+            .each_ref()
+            .map(|input| input.read(cx).value().to_string());
+        let (applied, reason) =
+            apply_valid_remote_draft(setting, field, drafts.each_ref().map(String::as_str));
+        self.remote.refused[field.index()] = reason;
+        if let Some(setting) = applied {
             remote::set(setting, cx);
         }
         cx.notify();
@@ -361,20 +622,18 @@ impl SettingsView {
         let listening = state.listening();
         let error = state.error().map(str::to_string);
         let unsaved = state.save_error().map(|error| {
-            status_line(
-                IconName::CircleAlert,
-                ui::danger(),
-                language::text(cx, "settings.remote.unsaved").replace("{}", error),
-            )
+            error_notice(language::text(cx, "settings.remote.unsaved").replace("{}", error))
         });
-        // Switching on with no address to be reached at is refused under
-        // that field, as a typed value is.
         let switch = cx.listener(|this, index: &usize, _, cx| {
             if let Some(setting) = remote::get(cx).map(|remote| remote.setting().clone()) {
-                match setting.switched(*index == 1) {
-                    Ok(setting) => remote::set(setting, cx),
-                    Err(reason) => this.remote.refused[Field::Reach.index()] = Some(reason),
-                }
+                dispatch_host_switch(
+                    setting,
+                    *index == 1,
+                    &this.remote.inputs,
+                    &mut this.remote.refused,
+                    cx,
+                    remote::set,
+                );
             }
             cx.notify();
         });
@@ -384,9 +643,7 @@ impl SettingsView {
                 ui::success(),
                 language::text(cx, "settings.remote.listening").replace("{}", &address.to_string()),
             )),
-            (None, Some(error)) => Some(status_line(
-                IconName::CircleAlert,
-                ui::danger(),
+            (None, Some(error)) => Some(error_notice(
                 language::text(cx, "settings.remote.not_listening").replace("{}", &error),
             )),
             (None, None) => None,
@@ -400,6 +657,7 @@ impl SettingsView {
             false,
             ui::segmented(
                 "remote-host",
+                language::text(cx, "settings.remote.host"),
                 &[
                     language::text(cx, "settings.toggle.off"),
                     language::text(cx, "settings.toggle.on"),
@@ -435,9 +693,7 @@ impl SettingsView {
                         .small(),
                     refused.is_some(),
                 ))
-                .children(
-                    refused.map(|reason| div().text_xs().text_color(ui::danger()).child(reason)),
-                ),
+                .children(refused.map(|reason| error_notice(validation_text(cx, reason)))),
         )
     }
 
@@ -468,9 +724,7 @@ impl SettingsView {
         let shown = state.pairing();
         let code: AnyElement = match shown {
             None => div().into_any_element(),
-            Some(Err(error)) => {
-                status_line(IconName::CircleAlert, ui::danger(), error.clone()).into_any_element()
-            }
+            Some(Err(error)) => error_notice(error.clone()).into_any_element(),
             Some(Ok(pairing)) => {
                 let link = pairing.link.clone();
                 let copied = language::text(cx, "session.view.copied");
@@ -568,9 +822,7 @@ impl SettingsView {
         // Dimmed while this machine's server isn't connected.
         let on = state.tailnet_on();
         let status = match (on, state.tailnet_error()) {
-            (Some(true), Some(error)) => Some(status_line(
-                IconName::CircleAlert,
-                ui::danger(),
+            (Some(true), Some(error)) => Some(error_notice(
                 language::text(cx, "settings.remote.tailnet.not_listening").replace("{}", error),
             )),
             (Some(true), None) => Some(status_line(
@@ -590,6 +842,7 @@ impl SettingsView {
                 on.is_none(),
                 ui::segmented(
                     "remote-tailnet",
+                    language::text(cx, "settings.remote.tailnet.switch"),
                     &[
                         language::text(cx, "settings.toggle.off"),
                         language::text(cx, "settings.toggle.on"),
@@ -693,23 +946,20 @@ impl SettingsView {
         let on = web.as_ref().map(|web| web.on);
         let status = match &web {
             Some(web) if web.on => Some(match &web.error {
-                Some(error) => status_line(
-                    IconName::CircleAlert,
-                    ui::danger(),
+                Some(error) => error_notice(
                     language::text(cx, "settings.remote.web.not_serving").replace("{}", error),
                 ),
                 None => status_line(
                     IconName::CircleCheck,
                     ui::success(),
-                    language::text(cx, "settings.remote.web.serving").replace(
-                        "{}",
-                        &format!("http://127.0.0.1:{}/{}/", web.port, web.prefix),
-                    ),
+                    language::text(cx, "settings.remote.web.serving"),
                 ),
             }),
             _ => None,
         };
-        let switch = cx.listener(|_, index: &usize, _, cx| {
+        let switch = cx.listener(|this, index: &usize, _, cx| {
+            this.remote.phone_checks.invalidate_unless(None);
+            this.remote.phone_task = None;
             remote::set_web(*index == 1, cx);
             cx.notify();
         });
@@ -720,6 +970,7 @@ impl SettingsView {
                 on.is_none(),
                 ui::segmented(
                     "remote-web",
+                    language::text(cx, "settings.remote.web.switch"),
                     &[
                         language::text(cx, "settings.toggle.off"),
                         language::text(cx, "settings.toggle.on"),
@@ -736,12 +987,39 @@ impl SettingsView {
                     .text_color(ui::faint())
                     .child(language::text(cx, "settings.remote.web.switch_hint")),
             );
-        let Some(serving) = web.filter(|web| web.on && web.error.is_none()) else {
+        let Some(target) = phone_target(cx) else {
             return Some(rows);
         };
-        let (port, prefix) = (serving.port, &serving.prefix);
-        let command = format!("tailscale serve --bg http://127.0.0.1:{port}/{prefix}");
+        let command = format!("tailscale serve --bg {target}");
+        let checking = self
+            .remote
+            .phone_checks
+            .for_target(&target)
+            .is_some_and(|probe| probe.result.is_none());
         let copied = language::text(cx, "session.view.copied");
+        let link_copied = copied.clone();
+        let copy = cx.listener(move |this, generation: &u64, window, cx| {
+            if let Some(target) = phone_target(cx)
+                && let Some(url) = this.remote.phone_checks.copy_url(&target, *generation)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+                window.push_notification(Notification::success(link_copied.clone()), cx);
+            }
+        });
+        let outcome = phone_outcome(&self.remote.phone_checks, &target, copy, cx);
+        let check = Button::new("remote-check-phone-link")
+            .primary()
+            .small()
+            .disabled(checking)
+            .label(language::text(
+                cx,
+                if checking {
+                    "settings.remote.web.checking"
+                } else {
+                    "settings.remote.web.check"
+                },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.check_phone_connection(cx)));
         Some(
             rows.child(
                 div()
@@ -751,34 +1029,74 @@ impl SettingsView {
                     .child(language::text(cx, "settings.remote.web.command")),
             )
             .child(
-                h_flex()
-                    .pt_2()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .id("remote-web-command")
-                            .p_2()
-                            .rounded_md()
-                            .bg(ui::well())
-                            .text_size(ui::code_rems(12.))
-                            .font_family(ui::mono())
-                            .text_color(ui::fg())
-                            .child(command.clone()),
-                    )
-                    .child(
-                        Button::new("remote-copy-web-command")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Copy))
-                            .label(language::text(cx, "settings.remote.web.copy"))
-                            .on_click(move |_, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                                window.push_notification(Notification::success(copied.clone()), cx);
-                            }),
-                    ),
-            ),
+                div()
+                    .id("remote-web-command")
+                    .mt_2()
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .rounded_md()
+                    .bg(ui::well())
+                    .text_size(ui::code_rems(12.))
+                    .font_family(ui::mono())
+                    .text_color(ui::fg())
+                    .truncate()
+                    .child(command.clone()),
+            )
+            .child(
+                h_flex().pt_2().gap_2().flex_wrap().child(
+                    Button::new("remote-copy-web-command")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label(language::text(cx, "settings.remote.web.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                            window.push_notification(Notification::success(copied.clone()), cx);
+                        }),
+                ),
+            )
+            .child(phone_check_step(check, outcome, cx)),
         )
+    }
+
+    fn check_phone_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = phone_target(cx) else {
+            return;
+        };
+        if self
+            .remote
+            .phone_checks
+            .for_target(&target)
+            .is_some_and(|probe| probe.result.is_none())
+        {
+            return;
+        }
+        let generation = self.remote.phone_checks.start(target.clone());
+        self.remote.phone_task = Some(cx.spawn(async move |this, cx| {
+            let upstream = target.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    pi_rpc::remote::phone_serve::probe_diagnosed(|status, node| {
+                        gentle_core::phone_serve::diagnose_current_https_url(
+                            status, &upstream, node,
+                        )
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if phone_target(cx).as_deref() == Some(target.as_str())
+                    && this
+                        .remote
+                        .phone_checks
+                        .complete(&target, generation, result)
+                {
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     /// Notifications, while this machine is the host: the phones Web Push
@@ -803,9 +1121,7 @@ impl SettingsView {
                     ui::success(),
                     language::text(cx, "settings.remote.notify.tested"),
                 ),
-                Some(Err(why)) => status_line(
-                    IconName::CircleAlert,
-                    ui::danger(),
+                Some(Err(why)) => error_notice(
                     language::text(cx, "settings.remote.notify.test_failed").replace("{}", why),
                 ),
             })
@@ -838,12 +1154,10 @@ impl SettingsView {
             }
             cx.notify();
         });
-        let refused = self.remote.ntfy_refused.map(|key| {
-            div()
-                .text_xs()
-                .text_color(ui::danger())
-                .child(language::text(cx, key))
-        });
+        let refused = self
+            .remote
+            .ntfy_refused
+            .map(|key| error_notice(language::text(cx, key)));
         section(
             IconName::Bell,
             language::text(cx, "settings.remote.notify.section"),
@@ -862,6 +1176,7 @@ impl SettingsView {
             ntfy_on.is_none(),
             ui::segmented(
                 "remote-ntfy",
+                language::text(cx, "settings.remote.notify.ntfy"),
                 &[
                     language::text(cx, "settings.toggle.off"),
                     language::text(cx, "settings.toggle.on"),
@@ -974,7 +1289,7 @@ impl SettingsView {
             .children(
                 state
                     .devices_error()
-                    .map(|error| status_line(IconName::CircleAlert, ui::danger(), error.into())),
+                    .map(|error| error_notice(error.to_string())),
             )
             .when(state.devices().is_empty(), |section| {
                 section.child(
@@ -1030,8 +1345,10 @@ impl SettingsView {
                     .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
                     .collect();
                 let open_error = machine.open_error.clone();
+                let (offer, blocked_reason) = state.host_offer_for(machine);
                 let host = HostPart {
-                    offer: machine.host_offer(),
+                    offer,
+                    blocked_reason,
                     is_host: state.host() == Some(machine.saved.fingerprint.as_str()),
                 };
                 (
@@ -1058,8 +1375,8 @@ impl SettingsView {
         });
         // The last add's outcome, under the field.
         let outcome = state
-            .add_machine_error()
-            .map(|error| status_line(IconName::CircleAlert, ui::danger(), error.to_string()))
+            .add_machine_error_detail()
+            .map(|error| error_notice(machine_add_error_text(cx, error)))
             .or_else(|| {
                 state.added_machine().map(|added| {
                     status_line(IconName::CircleCheck, ui::success(), added.to_string())
@@ -1149,9 +1466,7 @@ impl SettingsView {
                     .text_color(ui::muted())
                     .child(language::text(cx, "settings.remote.machines.hint")),
             )
-            .children(
-                list_error.map(|error| status_line(IconName::CircleAlert, ui::danger(), error)),
-            )
+            .children(list_error.map(error_notice))
             .children(rows)
             .child(stacked(
                 language::text(cx, "settings.remote.machines.add_title"),
@@ -1187,13 +1502,12 @@ impl SettingsView {
                     window.dispatch_action(Box::new(remote::BrowseMachine(fingerprint.clone())), cx)
                 })),
         );
-        Some(v_flex().py_0p5().child(row).children(open_error.map(|why| {
-            div()
-                .pl_4()
-                .text_xs()
-                .text_color(ui::danger())
-                .child(why.to_string())
-        })))
+        Some(
+            v_flex()
+                .py_0p5()
+                .child(row)
+                .children(open_error.map(|why| div().pl_4().child(error_notice(why.to_string())))),
+        )
     }
 
     /// One machine: its name (or the field renaming it), where it is, how
@@ -1228,27 +1542,7 @@ impl SettingsView {
         };
         let label = language::text(cx, label);
         let connected = matches!(connection, remote::MachineState::Connected);
-        let make_host = (host.offer == HostOffer::Offered && !host.is_host).then(|| {
-            let fingerprint = fingerprint.clone();
-            Button::new(("remote-make-host", ix))
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::Crown))
-                .label(language::text(cx, "settings.remote.machines.make_host"))
-                .tooltip(language::text(cx, "settings.remote.machines.make_host_tip"))
-                .disabled(!connected)
-                .on_click(move |_, window, cx| {
-                    if let Err(why) = remote::make_host(&fingerprint, cx) {
-                        window.push_notification(Notification::warning(why), cx);
-                    }
-                })
-        });
-        let windows = (host.offer == HostOffer::Windows).then(|| {
-            div()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(language::text(cx, "settings.remote.machines.host_windows"))
-        });
+        let (make_host, windows) = host.row_elements(ix, &fingerprint, connected, cx);
         let name: AnyElement = if renaming {
             v_flex()
                 .gap_1()
@@ -1262,7 +1556,7 @@ impl SettingsView {
                 .children(
                     self.remote
                         .name_refused
-                        .map(|reason| div().text_xs().text_color(ui::danger()).child(reason)),
+                        .map(|reason| error_notice(validation_text(cx, reason))),
                 )
                 .into_any_element()
         } else {
@@ -1270,7 +1564,9 @@ impl SettingsView {
                 .truncate()
                 .text_sm()
                 .text_color(ui::fg())
-                .child(saved.name.clone())
+                .child(remote_machine_display_name(saved, || {
+                    language::text(cx, "settings.remote.this_machine")
+                }))
                 .into_any_element()
         };
         let rename = {
@@ -1294,17 +1590,20 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .child(name)
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::faint())
-                            .child(saved.address()),
-                    )
-                    .children(
-                        reason
-                            .map(|why| div().text_xs().text_color(ui::muted()).child(why.clone())),
-                    )
+                    .child(div().truncate().text_xs().text_color(ui::faint()).child(
+                        if saved.is_this_machine() {
+                            language::text(cx, "settings.remote.machines.this_machine_server")
+                        } else {
+                            saved.address()
+                        },
+                    ))
+                    .children(reason.map(|why| {
+                        if matches!(connection, remote::MachineState::Refused(_)) {
+                            error_notice(why.clone())
+                        } else {
+                            remote_notice(IconName::TriangleAlert, ui::warning(), why.clone())
+                        }
+                    }))
                     .children(windows),
             )
             .child(
@@ -1346,6 +1645,17 @@ impl SettingsView {
                         )
                     }),
             )
+    }
+}
+
+fn remote_machine_display_name(
+    saved: &remote::SavedMachine,
+    localized: impl FnOnce() -> String,
+) -> String {
+    if saved.is_this_machine() && saved.name == remote::SavedMachine::this_machine().name {
+        localized()
+    } else {
+        saved.name.clone()
     }
 }
 
@@ -1429,8 +1739,7 @@ fn idle_timeout_row(fingerprint: &str, timeout: &remote::IdleTimeout, cx: &App) 
         ))
         .children(timeout.error.as_ref().map(|error| {
             let refused = format!("{id}:error:{error}");
-            status_line(IconName::CircleAlert, ui::danger(), error.clone())
-                .debug_selector(|| refused.clone())
+            error_notice(error.clone()).debug_selector(|| refused.clone())
         }))
 }
 
@@ -1439,8 +1748,95 @@ fn idle_timeout_row(fingerprint: &str, timeout: &remote::IdleTimeout, cx: &App) 
 #[derive(Clone, Copy)]
 struct HostPart {
     offer: HostOffer,
+    blocked_reason: Option<&'static str>,
     is_host: bool,
 }
+
+impl HostPart {
+    fn row_elements(
+        self,
+        ix: usize,
+        fingerprint: &str,
+        connected: bool,
+        cx: &App,
+    ) -> (Option<gpui_kit::AnyElement>, Option<Div>) {
+        let make_host = (self.offer == HostOffer::Offered && !self.is_host)
+            .then(|| {
+                let fingerprint = fingerprint.to_owned();
+                Button::new(("remote-make-host", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Crown))
+                    .label(language::text(cx, "settings.remote.machines.make_host"))
+                    .tooltip(language::text(cx, "settings.remote.machines.make_host_tip"))
+                    .disabled(!connected)
+                    .on_click(move |_, window, cx| {
+                        if let Err(why) = remote::make_host(&fingerprint, cx) {
+                            window.push_notification(Notification::warning(why), cx);
+                        }
+                    })
+            })
+            .map(|button| {
+                div()
+                    .debug_selector(|| "remote-make-host".to_owned())
+                    .child(button)
+                    .into_any_element()
+            });
+        let windows = (self.offer == HostOffer::Windows).then(|| {
+            let text = if self.blocked_reason
+                == Some("settings.remote.machines.windows_host_confirmation_pending")
+            {
+                language::text(
+                    cx,
+                    "settings.remote.machines.windows_host_confirmation_pending",
+                )
+            } else if self.is_host {
+                language::text(cx, "settings.remote.machines.windows_host_active")
+            } else if let Some(reason) = self.blocked_reason {
+                language::text(cx, reason)
+            } else {
+                language::text(cx, "settings.remote.machines.host_windows")
+            };
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(|| format!("remote-host-guidance:{text}"))
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(text),
+                )
+                .when(
+                    self.blocked_reason
+                        == Some("settings.remote.machines.windows_host_confirmation_pending"),
+                    |row| {
+                        row.child(
+                            h_flex().flex_wrap().child(
+                                Button::new(("remote-retry-first-host", ix))
+                                    .debug_selector(|| "remote-retry-first-host".into())
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(!connected)
+                                    .label(language::text(
+                                        cx,
+                                        "settings.remote.machines.windows_host_retry",
+                                    ))
+                                    .on_click(|_, _, cx| remote::retry_first_host(cx)),
+                            ),
+                        )
+                    },
+                )
+        });
+        (make_host, windows)
+    }
+}
+
+#[cfg(test)]
+mod host_offer_tests;
+#[cfg(test)]
+mod host_validation_tests;
+#[cfg(test)]
+mod idle_timeout_notice_tests;
 
 /// One of a machine's sessions: its title, what it does, and Open, which
 /// never yields; it opens as a tab of the shown workspace.
@@ -1558,14 +1954,60 @@ fn pairing_request(request: &pi_rpc::remote::PairingRequest, cx: &App) -> Div {
         )
 }
 
-/// A status line under a control: an icon and wrapping text in `color`.
-fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
+/// A Remote-only tinted notice; Settings' shared notes remain unchanged.
+fn remote_notice(icon: IconName, color: Hsla, text: impl Into<SharedString>) -> Div {
+    let text = text.into();
+    notice_contents(icon, color, text, ui::muted())
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(color.opacity(0.08))
+}
+
+fn error_notice(text: impl Into<SharedString>) -> Div {
+    remote_notice(IconName::CircleX, ui::danger(), text)
+        .debug_selector(|| "remote-error-notice".into())
+}
+
+/// Center the icon in the first text line, not in the full wrapped block.
+fn notice_contents(icon: IconName, color: Hsla, text: SharedString, text_color: Hsla) -> Div {
+    let detail = format!("remote-error-detail:{text}");
     h_flex()
-        .pt_2()
         .gap_2()
         .items_start()
         .text_xs()
-        .text_color(color)
-        .child(Icon::new(icon).xsmall().flex_none())
-        .child(div().flex_1().min_w_0().child(text))
+        .child(
+            div().flex_none().h(rems(1.)).flex().items_center().child(
+                div()
+                    .debug_selector(|| "remote-notice-icon".into())
+                    .child(Icon::new(icon).xsmall().text_color(color)),
+            ),
+        )
+        .child(
+            div()
+                .debug_selector(|| "remote-notice-text".into())
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .line_height(rems(1.))
+                .text_color(text_color)
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(rems(1.))
+                        .debug_selector(|| detail.clone())
+                        .child(text),
+                ),
+        )
 }
+
+/// A status line under a control: an icon and wrapping text in `color`.
+fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
+    notice_contents(icon, color, text.into(), color).pt_2()
+}
+
+#[cfg(test)]
+mod notice_alignment_tests;
+#[cfg(test)]
+mod phone_access_tests;

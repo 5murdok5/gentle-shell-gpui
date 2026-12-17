@@ -151,6 +151,9 @@ impl SessionsView {
         let (rename_title, delete_title) = (title.clone(), title.clone());
         let row = h_flex()
             .id(("session-row", ix))
+            .role(Role::ListBoxOption)
+            .aria_label(title.clone())
+            .aria_selected(current)
             .debug_selector(move || format!("session-row-{ix}"))
             .group("session-row")
             .relative()
@@ -232,12 +235,16 @@ impl SessionsView {
                                             ),
                                         )
                                         .child(
-                                            ui::key_button("session-rename-enter", "↵").on_click(
-                                                cx.listener(|this, _, window, cx| {
+                                            ui::key_button("session-rename-enter", "↵")
+                                                .aria_label(language::text(
+                                                    cx,
+                                                    "sessions.rename.tooltip",
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.finish_rename(true, window, cx);
-                                                }),
-                                            ),
+                                                }))
+                                                .test_support(),
                                         ),
                                 ),
                                 None => d.child(
@@ -325,7 +332,8 @@ impl SessionsView {
                                 );
                             })),
                     ),
-            );
+            )
+            .test_support();
         ui::appear(("session-row-in", ix), div().child(row))
     }
 
@@ -461,6 +469,7 @@ impl Render for SessionsView {
             )
             .child(ui::segmented_icons(
                 "sessions-scope",
+                language::text(cx, "sessions.scope"),
                 &scope_labels.map(|(_, icon, label)| (icon, label)),
                 Some(if self.scope == Scope::Project { 0 } else { 1 }),
                 cx.listener(|this, index: &usize, _, cx| {
@@ -488,7 +497,7 @@ impl Render for SessionsView {
             (Some(machine), false) => format!("{prefix}{leaf} · {machine}"),
             (None, _) => format!("{prefix}{leaf}"),
         };
-        let hint = |key: Stateful<Div>, label: String| {
+        let hint = |key: AnyElement, label: String| {
             h_flex()
                 .gap_1p5()
                 .text_xs()
@@ -531,6 +540,7 @@ impl Render for SessionsView {
                         })
                         .child(
                             ActionButton::new("sessions-close")
+                                .aria_label(language::text(cx, "ui.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -577,12 +587,18 @@ impl Render for SessionsView {
                         .border_color(ui::border())
                         .child(hint(
                             ui::key_button("sessions-open-first", "↵")
-                                .on_click(cx.listener(|this, _, _, cx| this.open_first(cx))),
+                                .aria_label(open_first.clone())
+                                .on_click(cx.listener(|this, _, _, cx| this.open_first(cx)))
+                                .test_support()
+                                .into_any_element(),
                             open_first,
                         ))
                         .child(hint(
                             ui::key_button("sessions-close-hint", "esc")
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SessionsEvent::Close))),
+                                .aria_label(close_hint.clone())
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SessionsEvent::Close)))
+                                .test_support()
+                                .into_any_element(),
                             close_hint,
                         ))
                         .child(div().flex_1())

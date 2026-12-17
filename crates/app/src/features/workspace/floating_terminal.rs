@@ -42,7 +42,7 @@ impl Workspace {
         };
         // A later dialog or launch may already own the keyboard.
         if float.view.focus_handle(cx).is_focused(window) {
-            if window.is_action_available_in(&OpenPalette, &origin) {
+            if window.is_action_available_in(&OpenPalette, &origin, cx) {
                 origin.focus(window, cx);
             } else if self.overlay.is_some() {
                 self.focus.focus(window, cx);
@@ -117,7 +117,9 @@ impl Workspace {
                     .rounded_xl()
                     .border_1()
                     .border_color(crate::shared::panel_borders::edge(cx))
-                    .bg(ui::well())
+                    // Solid like menus and screens: the app's transparency
+                    // would let the dimmed workspace bleed through the text.
+                    .bg(ui::popover_bg())
                     .overflow_hidden()
                     .pr_8()
                     .child(float.view.clone())
@@ -132,12 +134,12 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::Minus))
-                                    .tooltip(ui::with_action_keys(
-                                        &language::text(cx, "workspace.floating_terminal.hide"),
+                                    .action_tooltip(
+                                        language::text(cx, "workspace.floating_terminal.hide"),
                                         &ToggleFloatingTerminal,
                                         None,
                                         cx,
-                                    ))
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.hide_floating_terminal(window, cx)
                                     })),

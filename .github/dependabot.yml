@@ -34,9 +34,8 @@ updates:
       - dependency-name: gpui-kit
         update-types: ["version-update:semver-major"]
       # Pinned (`=`) to the GPUI that gpui-kit brings, for UI tests.
-      - dependency-name: gpui-pre
-      # Must match the resvg/fontdb GPUI uses (resvg 0.49 dropped
-      # `fontdb::Database::load_system_fonts`).
+      - dependency-name: gpui
+      # Must match the resvg/fontdb GPUI uses.
       - dependency-name: resvg
         update-types: ["version-update:semver-major"]
       - dependency-name: fontdb

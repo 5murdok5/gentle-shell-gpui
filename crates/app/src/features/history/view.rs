@@ -264,6 +264,8 @@ impl HistoryView {
             .child(
                 h_flex()
                     .id("git-history-change-folder")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "history.change_folder"))
                     .flex_1()
                     .min_w_0()
                     .h(rems(26. / 16.))
@@ -286,7 +288,8 @@ impl HistoryView {
                     .tooltip(|window, cx| {
                         ui::tooltip(language::text(cx, "history.change_folder")).build(window, cx)
                     })
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(super::ChooseGitFolder))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(super::ChooseGitFolder)))
+                    .test_support(),
             )
             .child(self.refresh_button(cx))
     }
@@ -301,8 +304,11 @@ impl HistoryView {
             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
     }
 
-    fn render_git_sections(&self, cx: &mut Context<Self>) -> Div {
+    fn render_git_sections(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         h_flex()
+            .id("history-git-sections")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "history.git_sections"))
             .flex_none()
             .px_2()
             .pb_1p5()
@@ -314,7 +320,8 @@ impl HistoryView {
                     0,
                     false,
                 )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Changes))),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Changes)))
+                .test_support(),
             )
             .child(
                 ui::sidebar_section_tab(
@@ -323,14 +330,18 @@ impl HistoryView {
                     0,
                     false,
                 )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Branches))),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Branches)))
+                .test_support(),
             )
-            .child(ui::sidebar_section_tab(
-                IconName::GitGraph,
-                language::text(cx, "files.tree.tab.history"),
-                0,
-                true,
-            ))
+            .child(
+                ui::sidebar_section_tab(
+                    IconName::GitGraph,
+                    language::text(cx, "files.tree.tab.history"),
+                    0,
+                    true,
+                )
+                .test_support(),
+            )
     }
 
     fn render_graph_modes(&self, cx: &mut Context<Self>) -> Div {
@@ -1015,6 +1026,8 @@ impl HistoryView {
                     .into_any_element()
             }
             Line::Earlier(count) => row
+                .role(Role::Button)
+                .aria_label(language::text(cx, "history.row.earlier"))
                 .cursor_pointer()
                 .hover(|s| s.bg(ui::surface_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx)))
@@ -1068,6 +1081,7 @@ impl HistoryView {
                 .when(self.loading, |d| {
                     d.child(Spinner::new().xsmall().color(ui::muted()))
                 })
+                .test_support()
                 .into_any_element(),
             Line::Commit(i, graph_index) => {
                 self.render_commit(row, i, graph_index, lanes, window, cx)
@@ -1257,7 +1271,10 @@ impl HistoryView {
                 .child(refs)
                 .into_any_element()
         };
-        row.cursor_pointer()
+        row.role(Role::ListBoxOption)
+            .aria_label(commit.subject.clone())
+            .aria_selected(selected)
+            .cursor_pointer()
             .when(selected, |d| d.bg(ui::raised()))
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, _, _, cx| this.select(hash.clone(), cx)))
@@ -1812,6 +1829,8 @@ impl HistoryView {
         let color = status_color(file.status);
         h_flex()
             .id(("git-file", ix))
+            .role(Role::Button)
+            .aria_label(file.path.clone())
             .h(rems(24. / 16.))
             .px_1p5()
             .gap_2()
@@ -1887,6 +1906,7 @@ impl HistoryView {
                         ),
                     }),
             )
+            .test_support()
             .into_any_element()
     }
 
@@ -2052,6 +2072,7 @@ impl HistoryView {
             )
             .child(ui::segmented(
                 "git-activity-source",
+                language::text(cx, "history.activity.source"),
                 &switcher,
                 Some(usize::from(source == Source::GitHub)),
                 move |choice, _, cx| {

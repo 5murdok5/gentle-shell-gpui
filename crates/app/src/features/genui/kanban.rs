@@ -685,6 +685,7 @@ impl PanelView {
         let column_h = geometry.height - PAD * 2.;
         let starts_tip = language::text(cx, "genui.kanban.starts_tip");
         let add_card_label = language::text(cx, "genui.kanban.add_card");
+        let add_card_to = language::text(cx, "genui.kanban.add_card_to");
         for (column, &(x, _)) in shown.columns.iter().zip(&geometry.columns) {
             let count = shown.ids(&column.id).len();
             let over = column.limit.is_some_and(|l| count > l as usize);
@@ -758,10 +759,13 @@ impl PanelView {
                             .text_color(ui::faint())
                             .hover(|d| d.text_color(ui::muted()))
                             .child(Icon::new(IconName::Plus).xsmall())
+                            .role(Role::Button)
+                            .aria_label(add_card_to.replace("{}", &column.label))
                             .child(add_card_label.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_add_card(Some(column_id.clone()), window, cx)
-                            })),
+                            }))
+                            .test_support(),
                     ),
             );
         }

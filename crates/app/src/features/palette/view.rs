@@ -17,6 +17,9 @@ use super::{Activity, CATEGORIES, Category, Line, PaletteAction, PaletteEvent, P
 impl PaletteView {
     fn render_categories(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
+            .id("palette-categories")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "palette.categories"))
             .px_4()
             .py_2()
             .gap_1()
@@ -31,6 +34,9 @@ impl PaletteView {
                 let active = category == self.category;
                 div()
                     .id(SharedString::from(format!("palette-cat-{category:?}")))
+                    .role(Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
                     .debug_selector(move || format!("palette-cat-{category:?}"))
                     .flex_none()
                     .h(rems(28. / 16.))
@@ -55,6 +61,7 @@ impl PaletteView {
                         this.set_category(category, window, cx)
                     }))
                     .child(label)
+                    .test_support()
             }))
     }
 
@@ -73,6 +80,9 @@ impl PaletteView {
             .and_then(|w| activity_badge(w.activity, cx));
         h_flex()
             .id(("palette-row", i))
+            .role(Role::ListBoxOption)
+            .aria_label(row.title.clone())
+            .aria_selected(selected)
             .group("palette-row")
             .relative()
             .h(rems(44. / 16.))
@@ -124,20 +134,21 @@ impl PaletteView {
                     .child(Icon::new(row.icon).small()),
             )
             .map(|d| match renaming {
-                Some(state) => {
-                    d.child(
-                        ui::field()
-                            .h(rems(30. / 16.))
-                            .w(rems(280. / 16.))
-                            .child(div().flex_1().child(Input::new(&state).appearance(false)))
-                            .child(ui::key_button("palette-rename-enter", "↵").on_click(
-                                cx.listener(|this, _, window, cx| {
+                Some(state) => d.child(
+                    ui::field()
+                        .h(rems(30. / 16.))
+                        .w(rems(280. / 16.))
+                        .child(div().flex_1().child(Input::new(&state).appearance(false)))
+                        .child(
+                            ui::key_button("palette-rename-enter", "↵")
+                                .aria_label(language::text(cx, "palette.row.rename"))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.press_enter(window, cx);
-                                }),
-                            )),
-                    )
-                }
+                                }))
+                                .test_support(),
+                        ),
+                ),
                 None => d.child(
                     h_flex()
                         .flex_1()
@@ -225,6 +236,7 @@ impl PaletteView {
                         }),
                 )
             })
+            .test_support()
     }
 
     fn render_empty(&self, cx: &App) -> AnyElement {
@@ -322,6 +334,25 @@ impl Render for PaletteView {
         if empty {
             list = list.child(self.render_empty(cx));
         }
+        // Enter and Escape finish a rename in progress (`press_enter`,
+        // `press_escape`), so their controls say so.
+        let renaming = self.renaming.is_some();
+        let enter_label = language::text(
+            cx,
+            if renaming {
+                "palette.footer.rename"
+            } else {
+                "palette.footer.run"
+            },
+        );
+        let escape_label = language::text(
+            cx,
+            if renaming {
+                "palette.footer.cancel_rename"
+            } else {
+                "palette.footer.close"
+            },
+        );
         let panel = v_flex()
             .id("palette")
             .w(rems(680. / 16.))
@@ -355,6 +386,7 @@ impl Render for PaletteView {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
+                            .tooltip(escape_label.clone())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
                             ),
@@ -387,10 +419,12 @@ impl Render for PaletteView {
                             ),
                             ui::hint(
                                 [ui::key_button("palette-run", "↵")
+                                    .aria_label(enter_label)
                                     .debug_selector(|| "palette-run".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.press_enter(window, cx)
-                                    }))],
+                                    }))
+                                    .test_support()],
                                 language::text(cx, "palette.footer.run"),
                             ),
                             ui::hint(
@@ -406,10 +440,12 @@ impl Render for PaletteView {
                     )
                     .child(ui::hint(
                         [ui::key_button("palette-close", "esc")
+                            .aria_label(escape_label)
                             .debug_selector(|| "palette-esc".into())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
-                            )],
+                            )
+                            .test_support()],
                         language::text(cx, "palette.footer.close"),
                     )),
             );

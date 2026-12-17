@@ -444,19 +444,18 @@ mod tests {
             pinned: false,
             focused: 0,
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                cx.set_global(PaneFactories {
-                    terminal: Some(Rc::new(terminal)),
-                    ..Default::default()
-                });
-                // The app's root, so the notice of a folder that's gone shows.
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let view = cx.new(|_| Invisible);
-                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(terminal)),
+                ..Default::default()
+            });
+            // The app's root, so the notice of a folder that's gone shows.
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|_| Invisible);
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
             })
-            .unwrap();
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
                 let mut source = Space::new("Source".into(), root.join("source"));

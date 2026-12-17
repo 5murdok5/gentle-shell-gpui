@@ -116,13 +116,15 @@ Built-in scenes: BUILTIN_SCENES.
 ## Scenes
 
 A scene is JavaScript, run sandboxed: no files, network, timers, DOM or
-modules, only computing and drawing. A frame may take at most 250 ms and
+modules, only computing and drawing. A frame may take at most 500 ms and
 memory is capped. A frame that takes 2 ms or less runs at the full rate of
 the person's Scene motion (20 fps at Smooth, 12 at Calm; Fluid's 60 needs
-8 ms or less); a heavier one is shown less often, so it never takes more
-than its share of the CPU (a 20 ms frame runs at 2 fps, a 100 ms one every 2
-s), and looks choppier: keep frames cheap, also on a large screen. The file
-registers itself:
+8 ms or less); a heavier one is shown less often to limit CPU use (at
+Smooth or Calm, which keep a scene's script to 4% of a core, a 20 ms frame
+runs at 2 fps and a 100 ms one every 2.5 s). The interval is capped at 4 s,
+so extremely heavy scenes can still exceed their selected CPU share and
+look choppy: keep frames cheap, also on a large screen. The file registers
+itself:
 
 ```js
 SCENES['rainy-cafe'] = {

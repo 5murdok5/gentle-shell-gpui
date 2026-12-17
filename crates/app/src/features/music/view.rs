@@ -182,6 +182,12 @@ impl Music {
                         // The main control: a round petal button.
                         div()
                             .id("music-toggle")
+                            .role(Role::Button)
+                            .aria_label(if playing {
+                                language::text(cx, "music.pause_tip")
+                            } else {
+                                language::text(cx, "music.play_tip")
+                            })
                             .size(rems(32. / 16.))
                             .flex_none()
                             .flex()
@@ -208,7 +214,8 @@ impl Music {
                                     IconName::Play
                                 })
                                 .small(),
-                            ),
+                            )
+                            .test_support(),
                     )
                     .child(
                         ActionButton::new("music-next")
@@ -256,9 +263,12 @@ impl Music {
                             .child(Input::new(&self.mood).appearance(false).small()),
                     )
                     .child(
-                        ui::key_button("music-mood-send", "↵").on_click(
-                            cx.listener(|this, _, window, cx| this.submit_mood(window, cx)),
-                        ),
+                        ui::key_button("music-mood-send", "↵")
+                            .aria_label(language::text(cx, "session.composer.send"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_mood(window, cx)),
+                            )
+                            .test_support(),
                     ),
             )
             .child(match (&self.job, &self.note) {
@@ -355,10 +365,16 @@ impl Selectable for MusicTrigger {
 }
 
 impl RenderOnce for MusicTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         const BARS: [f32; 3] = [6., 11., 8.];
         div()
             .id("music-button")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "music.title"))
+            .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .size(rems(28. / 16.))
             .flex()
             .items_center()
@@ -387,5 +403,6 @@ impl RenderOnce for MusicTrigger {
                     .text_color(ui::fg())
                     .into_any_element()
             })
+            .test_support()
     }
 }

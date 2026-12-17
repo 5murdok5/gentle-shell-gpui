@@ -258,6 +258,9 @@ impl Tone {
 /// A hint, a warning or an error inside a group: its icon and text on a
 /// soft tint of its tone.
 pub(super) fn note(tone: Tone, text: impl Into<SharedString>) -> Div {
+    let text = text.into();
+    #[cfg(test)]
+    let detail_selector = format!("remote-error-detail:{text}");
     let (color, icon) = tone.look();
     h_flex()
         .w_full()
@@ -279,7 +282,17 @@ pub(super) fn note(tone: Tone, text: impl Into<SharedString>) -> Div {
                 .min_w_0()
                 .text_xs()
                 .text_color(ui::muted())
-                .child(text.into()),
+                .when(cfg!(test), |element| {
+                    #[cfg(test)]
+                    {
+                        element.debug_selector(|| detail_selector.clone())
+                    }
+                    #[cfg(not(test))]
+                    {
+                        element
+                    }
+                })
+                .child(text),
         )
 }
 

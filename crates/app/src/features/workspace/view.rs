@@ -110,13 +110,17 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = if space.is_some() {
-            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        // Named as its tooltip reads, without the keys.
+        let (label, tip): (SharedString, SharedString) = if space.is_some() {
+            let keyed = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
+            (tip.into(), keyed)
         } else {
-            name.clone().into()
+            (name.clone().into(), name.clone().into())
         };
         h_flex()
             .id("workspace-chip")
+            .role(Role::Button)
+            .aria_label(label)
             .debug_selector(|| "workspace-chip".into())
             .h(rems(TITLE_ITEM / 16.))
             .pl(rems(5. / 16.))
@@ -200,6 +204,7 @@ impl Workspace {
                     .xsmall()
                     .text_color(ui::faint()),
             )
+            .test_support()
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -210,8 +215,11 @@ impl Workspace {
         // Drawn in the chosen order; `i` stays the tab's own position, which
         // clicks, drops and closing act on.
         let order = self.tab_display_order(self.current, cx);
+        let close_label: SharedString = language::text(cx, "workspace.tabs.close").into();
         let strip = h_flex()
             .id("horizontal-tab-scroll")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "workspace.tabs.list"))
             .track_scroll(&self.tab_list.strip)
             .gap(px(2.))
             .min_w_0()
@@ -262,6 +270,9 @@ impl Workspace {
                             .min_w_0()
                             .overflow_hidden()
                             .id(("tab", tab.id))
+                            .role(Role::Tab)
+                            .aria_label(title.clone())
+                            .aria_selected(active)
                             .group("tab")
                             .child(self.track_tab_row(tab.id, sidebars::TabListKind::Strip))
                             .when(active, |d| d.child(self.reveal_strip_tab()))
@@ -426,6 +437,8 @@ impl Workspace {
                             .child(
                                 div()
                                     .id(("close-tab", tab.id))
+                                    .role(Role::Button)
+                                    .aria_label(close_label.clone())
                                     .size(rems(18. / 16.))
                                     .flex()
                                     .items_center()
@@ -439,7 +452,8 @@ impl Workspace {
                                         cx.stop_propagation();
                                         this.close_tab(i, window, cx);
                                     }))
-                                    .child(Icon::new(IconName::X).xsmall()),
+                                    .child(Icon::new(IconName::X).xsmall())
+                                    .test_support(),
                             )
                             .when(running && !needs_you, |d| {
                                 d.child(ui::tab_work_orbit(rems(8. / 16.), cx.reduce_motion()))
@@ -457,7 +471,7 @@ impl Workspace {
                                     .flex()
                                     .min_w_0()
                                     .max_w(rems(TAB_MAX_WIDTH / 16.))
-                                    .child(item),
+                                    .child(item.test_support()),
                             ),
                         )
                     }),
@@ -477,12 +491,12 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         title_button("new-tab", IconName::Plus)
-                            .tooltip(ui::with_action_keys(
-                                &language::text(cx, "workspace.tabs.new"),
+                            .action_tooltip(
+                                language::text(cx, "workspace.tabs.new"),
                                 &NewTab,
                                 None,
                                 cx,
-                            ))
+                            )
                             .dropdown_menu(move |menu, window, cx| {
                                 new_tab_menu(menu, weak.clone(), window, cx)
                             })
@@ -712,12 +726,12 @@ impl Workspace {
             .child(
                 title_button("title-screens", IconName::Settings)
                     .selected(open_screen)
-                    .tooltip(ui::with_action_keys(
-                        &language::text(cx, "workspace.screens.tooltip"),
+                    .action_tooltip(
+                        language::text(cx, "workspace.screens.tooltip"),
                         &OpenSettings,
                         None,
                         cx,
-                    ))
+                    )
                     .dropdown_menu(move |menu, window, cx| {
                         type Open = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
                         let entry = |icon: IconName,
@@ -1315,88 +1329,86 @@ pub(super) mod tests {
             crate::features::hydration::init(cx);
             cx.set_global(PaneFactories::default());
         });
-        let (window_handle, workspace) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Workspace {
-                        spaces: vec![
-                            Space::new("A".into(), std::env::temp_dir()),
-                            Space::new("B".into(), std::env::temp_dir()),
-                        ],
-                        current: 0,
-                        panes: HashMap::new(),
-                        next_id: 0,
-                        tab_stamps: HashMap::new(),
-                        last_stamp: 0,
-                        overlay: None,
-                        floating_terminal: None,
-                        web_shown: Default::default(),
-                        sidebar: None,
-                        sidebar_cwd: None,
-                        sidebar_memory_active: false,
-                        sidebar_memory: None,
-                        sidebar_agents_active: false,
-                        sidebar_agents: None,
-                        sidebar_history_active: false,
-                        sidebar_history: None,
-                        layout_profiles: {
-                            let mut profiles =
-                                crate::features::workspaces::LayoutProfiles::default();
-                            profiles.current_mut().sidebar_visible = false;
-                            profiles
-                        },
-                        sidebar_visible: false,
-                        tab_layout: TabLayout::Horizontal,
-                        tabs_sidebar_motion: Default::default(),
-                        files_sidebar_motion: Default::default(),
-                        sidebar_compact: false,
-                        tabs_sidebar_hidden: false,
-                        tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
-                        files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
-                        badge_picker: None,
-                        bots: Default::default(),
-                        open_menu: None,
-                        workspace_rename: None,
-                        tab_selection: None,
-                        tab_search: cx.new(|cx| InputState::new(window, cx)),
-                        save_task: Some(gpui_kit::Task::ready(())),
-                        _title_poll: gpui_kit::Task::ready(()),
-                        _lifecycle: Vec::new(),
-                        shell_check: Default::default(),
-                        notices: cx.new(|_| Notices::default()),
-                        renaming: None,
-                        surge: None,
-                        surge_runs: 0,
-                        _surge_end: None,
-                        stages: Vec::new(),
-                        next_stage: 1,
-                        opened_outside: Default::default(),
-                        canvas_outside: Default::default(),
-                        browser_dock_drag: None,
-                        browser_dock_room: Default::default(),
-                        resume_welcome: None,
-                        drop_hint: None,
-                        pane_mode: false,
-                        pane_mode_focus: cx.focus_handle(),
-                        leader: None,
-                        selected_machine: None,
-                        tab_remote_roots: HashMap::new(),
-                        which_key: None,
-                        tab_list: crate::features::workspace::sidebars::TabList::new(cx),
-                        closed: Vec::new(),
-                        recent_folders: Vec::new(),
-                        collapsed_project_groups: Vec::new(),
-                        project_group_styles: Vec::new(),
-                        group_logos: Default::default(),
-                        group_rename: None,
-                        music: cx.new(|cx| Music::new(window, cx)),
-                        devices: cx.new(DevicePanel::new),
-                        focus: cx.focus_handle(),
-                        right_sidebar_focus: cx.focus_handle(),
-                    })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace {
+                    spaces: vec![
+                        Space::new("A".into(), std::env::temp_dir()),
+                        Space::new("B".into(), std::env::temp_dir()),
+                    ],
+                    current: 0,
+                    panes: HashMap::new(),
+                    next_id: 0,
+                    tab_stamps: HashMap::new(),
+                    last_stamp: 0,
+                    overlay: None,
+                    floating_terminal: None,
+                    web_shown: Default::default(),
+                    sidebar: None,
+                    sidebar_cwd: None,
+                    sidebar_memory_active: false,
+                    sidebar_memory: None,
+                    sidebar_agents_active: false,
+                    sidebar_agents: None,
+                    sidebar_history_active: false,
+                    sidebar_history: None,
+                    layout_profiles: {
+                        let mut profiles = crate::features::workspaces::LayoutProfiles::default();
+                        profiles.current_mut().sidebar_visible = false;
+                        profiles
+                    },
+                    sidebar_visible: false,
+                    tab_layout: TabLayout::Horizontal,
+                    tabs_sidebar_motion: Default::default(),
+                    files_sidebar_motion: Default::default(),
+                    sidebar_compact: false,
+                    tabs_sidebar_hidden: false,
+                    tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
+                    files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
+                    badge_picker: None,
+                    bots: Default::default(),
+                    open_menu: None,
+                    workspace_rename: None,
+                    tab_selection: None,
+                    tab_search: cx.new(|cx| InputState::new(window, cx)),
+                    save_task: Some(gpui_kit::Task::ready(())),
+                    _title_poll: gpui_kit::Task::ready(()),
+                    _lifecycle: Vec::new(),
+                    shell_check: Default::default(),
+                    notices: cx.new(|_| Notices::default()),
+                    renaming: None,
+                    surge: None,
+                    surge_runs: 0,
+                    _surge_end: None,
+                    stages: Vec::new(),
+                    next_stage: 1,
+                    opened_outside: Default::default(),
+                    canvas_outside: Default::default(),
+                    browser_dock_drag: None,
+                    browser_dock_room: Default::default(),
+                    resume_welcome: None,
+                    drop_hint: None,
+                    pane_mode: false,
+                    pane_mode_focus: cx.focus_handle(),
+                    leader: None,
+                    selected_machine: None,
+                    tab_remote_roots: HashMap::new(),
+                    which_key: None,
+                    tab_list: crate::features::workspace::sidebars::TabList::new(cx),
+                    closed: Vec::new(),
+                    recent_folders: Vec::new(),
+                    collapsed_project_groups: Vec::new(),
+                    project_group_styles: Vec::new(),
+                    group_logos: Default::default(),
+                    group_rename: None,
+                    music: cx.new(|cx| Music::new(window, cx)),
+                    devices: cx.new(DevicePanel::new),
+                    focus: cx.focus_handle(),
+                    right_sidebar_focus: cx.focus_handle(),
                 })
             })
-            .unwrap();
+        });
+        let (window_handle, workspace) = cx.foreground_executor().block_test(opening).unwrap();
         (
             workspace,
             gpui_kit::VisualTestContext::from_window(window_handle, cx),
@@ -1573,9 +1585,9 @@ exec /bin/cat >/dev/null
         cx.update(|window, cx| {
             let focus = workspace.read(cx).focus.clone();
             assert!(focus.is_focused(window));
-            assert!(window.is_action_available_in(&super::super::NewTab, &focus));
-            assert!(window.is_action_available_in(&super::super::NewTerminalTab, &focus));
-            assert!(window.is_action_available_in(&super::super::OpenExplorer, &focus));
+            assert!(window.is_action_available_in(&super::super::NewTab, &focus, cx));
+            assert!(window.is_action_available_in(&super::super::NewTerminalTab, &focus, cx));
+            assert!(window.is_action_available_in(&super::super::OpenExplorer, &focus, cx));
         });
 
         // Make a tab available and open the actual title-bar dropdown.
@@ -2503,117 +2515,116 @@ exec /bin/cat >/dev/null
         }
         let _cleanup = Cleanup(root.clone());
 
-        let (window_handle, workspace) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let tree = cx.new(|cx| {
-                        crate::features::files::FileTreeView::new(root.clone(), window, cx)
+        let opening = cx.update(|cx| {
+            let root = root.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let tree = cx
+                    .new(|cx| crate::features::files::FileTreeView::new(root.clone(), window, cx));
+                cx.new(|cx| {
+                    let mut ws = Workspace {
+                        spaces: vec![Space::new("A".into(), root.clone())],
+                        current: 0,
+                        panes: HashMap::new(),
+                        next_id: 1,
+                        tab_stamps: HashMap::new(),
+                        last_stamp: 0,
+                        overlay: None,
+                        floating_terminal: None,
+                        web_shown: Default::default(),
+                        sidebar: Some(tree),
+                        sidebar_cwd: None,
+                        sidebar_memory_active: false,
+                        sidebar_memory: None,
+                        sidebar_agents_active: false,
+                        sidebar_agents: None,
+                        sidebar_history_active: false,
+                        sidebar_history: None,
+                        sidebar_visible: true,
+                        layout_profiles: crate::features::workspaces::LayoutProfiles::default(),
+                        tab_layout: TabLayout::Horizontal,
+                        tabs_sidebar_motion: Default::default(),
+                        files_sidebar_motion: Default::default(),
+                        tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
+                        files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
+                        sidebar_compact: false,
+                        tabs_sidebar_hidden: false,
+                        badge_picker: None,
+                        bots: Default::default(),
+                        open_menu: None,
+                        workspace_rename: None,
+                        tab_selection: None,
+                        tab_search: cx.new(|cx| InputState::new(window, cx)),
+                        save_task: Some(gpui_kit::Task::ready(())),
+                        _title_poll: gpui_kit::Task::ready(()),
+                        _lifecycle: Vec::new(),
+                        notices: cx.new(|_| Notices::default()),
+                        renaming: None,
+                        surge: None,
+                        surge_runs: 0,
+                        _surge_end: None,
+                        stages: Vec::new(),
+                        next_stage: 1,
+                        opened_outside: Default::default(),
+                        canvas_outside: Default::default(),
+                        browser_dock_drag: None,
+                        browser_dock_room: Default::default(),
+                        resume_welcome: None,
+                        drop_hint: None,
+                        closed: Vec::new(),
+                        music: cx.new(|cx| Music::new(window, cx)),
+                        devices: cx.new(DevicePanel::new),
+                        focus: cx.focus_handle(),
+                        right_sidebar_focus: cx.focus_handle(),
+                        shell_check: Default::default(),
+                        pane_mode: false,
+                        pane_mode_focus: cx.focus_handle(),
+                        leader: None,
+                        selected_machine: None,
+                        tab_remote_roots: HashMap::new(),
+                        which_key: None,
+                        tab_list: crate::features::workspace::sidebars::TabList::new(cx),
+                        recent_folders: Vec::new(),
+                        collapsed_project_groups: Vec::new(),
+                        project_group_styles: Vec::new(),
+                        group_logos: Default::default(),
+                        group_rename: None,
+                    };
+                    ws.panes.insert(
+                        1,
+                        Pane {
+                            item: PaneItem {
+                                kind: PaneKind::Terminal,
+                                view: cx.new(|_| Invisible).into(),
+                                focus: cx.focus_handle(),
+                                title: Rc::new(|_| "Terminal".into()),
+                                unsaved: None,
+                            },
+                            session: None,
+                            cwd: root.clone(),
+                            path: None,
+                            session_file: None,
+                            conversation: 0,
+                            title: "Terminal".into(),
+                            running: false,
+                            needs_you: false,
+                            todo: None,
+                            _subscriptions: Vec::new(),
+                        },
+                    );
+                    ws.spaces[0].tabs.push(Tab {
+                        id: 1,
+                        pinned: false,
+                        state: TabState::Built {
+                            zoomed: false,
+                            tree: PaneTree::Leaf(1),
+                            focused: 1,
+                        },
                     });
-                    cx.new(|cx| {
-                        let mut ws = Workspace {
-                            spaces: vec![Space::new("A".into(), root.clone())],
-                            current: 0,
-                            panes: HashMap::new(),
-                            next_id: 1,
-                            tab_stamps: HashMap::new(),
-                            last_stamp: 0,
-                            overlay: None,
-                            floating_terminal: None,
-                            web_shown: Default::default(),
-                            sidebar: Some(tree),
-                            sidebar_cwd: None,
-                            sidebar_memory_active: false,
-                            sidebar_memory: None,
-                            sidebar_agents_active: false,
-                            sidebar_agents: None,
-                            sidebar_history_active: false,
-                            sidebar_history: None,
-                            sidebar_visible: true,
-                            layout_profiles: crate::features::workspaces::LayoutProfiles::default(),
-                            tab_layout: TabLayout::Horizontal,
-                            tabs_sidebar_motion: Default::default(),
-                            files_sidebar_motion: Default::default(),
-                            tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
-                            files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
-                            sidebar_compact: false,
-                            tabs_sidebar_hidden: false,
-                            badge_picker: None,
-                            bots: Default::default(),
-                            open_menu: None,
-                            workspace_rename: None,
-                            tab_selection: None,
-                            tab_search: cx.new(|cx| InputState::new(window, cx)),
-                            save_task: Some(gpui_kit::Task::ready(())),
-                            _title_poll: gpui_kit::Task::ready(()),
-                            _lifecycle: Vec::new(),
-                            notices: cx.new(|_| Notices::default()),
-                            renaming: None,
-                            surge: None,
-                            surge_runs: 0,
-                            _surge_end: None,
-                            stages: Vec::new(),
-                            next_stage: 1,
-                            opened_outside: Default::default(),
-                            canvas_outside: Default::default(),
-                            browser_dock_drag: None,
-                            browser_dock_room: Default::default(),
-                            resume_welcome: None,
-                            drop_hint: None,
-                            closed: Vec::new(),
-                            music: cx.new(|cx| Music::new(window, cx)),
-                            devices: cx.new(DevicePanel::new),
-                            focus: cx.focus_handle(),
-                            right_sidebar_focus: cx.focus_handle(),
-                            shell_check: Default::default(),
-                            pane_mode: false,
-                            pane_mode_focus: cx.focus_handle(),
-                            leader: None,
-                            selected_machine: None,
-                            tab_remote_roots: HashMap::new(),
-                            which_key: None,
-                            tab_list: crate::features::workspace::sidebars::TabList::new(cx),
-                            recent_folders: Vec::new(),
-                            collapsed_project_groups: Vec::new(),
-                            project_group_styles: Vec::new(),
-                            group_logos: Default::default(),
-                            group_rename: None,
-                        };
-                        ws.panes.insert(
-                            1,
-                            Pane {
-                                item: PaneItem {
-                                    kind: PaneKind::Terminal,
-                                    view: cx.new(|_| Invisible).into(),
-                                    focus: cx.focus_handle(),
-                                    title: Rc::new(|_| "Terminal".into()),
-                                    unsaved: None,
-                                },
-                                session: None,
-                                cwd: root.clone(),
-                                path: None,
-                                session_file: None,
-                                conversation: 0,
-                                title: "Terminal".into(),
-                                running: false,
-                                needs_you: false,
-                                todo: None,
-                                _subscriptions: Vec::new(),
-                            },
-                        );
-                        ws.spaces[0].tabs.push(Tab {
-                            id: 1,
-                            pinned: false,
-                            state: TabState::Built {
-                                zoomed: false,
-                                tree: PaneTree::Leaf(1),
-                                focused: 1,
-                            },
-                        });
-                        ws
-                    })
+                    ws
                 })
             })
-            .unwrap();
+        });
+        let (window_handle, workspace) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = gpui_kit::VisualTestContext::from_window(window_handle, cx);
         cx.run_until_parked();
 
@@ -2880,6 +2891,58 @@ exec /bin/cat >/dev/null
         });
         cx.run_until_parked();
         (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn resume_enter_opens_sessions_from_local_and_remote_tabs(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::resume_enter_opens_sessions_from_local_and_remote_tabs",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = with_remote_tab(cx);
+        for remote in [true, false] {
+            let composer = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if !remote {
+                        ws.close_overlay(window, cx);
+                        cx.set_global(crate::features::session::InertTestBackend(
+                            Default::default(),
+                        ));
+                        ws.open_tab(PaneKind::Agent, ws.root(), None, None, window, cx);
+                    }
+                    let session = ws.active_session().unwrap();
+                    assert_eq!(session.read(cx).remote_session().is_some(), remote);
+                    session.read(cx).composer()
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                composer.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    state.set_value("/resume", window, cx);
+                    state.set_cursor_position(
+                        gpui_kit::component::input::Position::new(0, 7),
+                        window,
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(composer.focus_handle(cx).is_focused(window));
+                assert_eq!(composer.read(cx).value().to_string(), "/resume");
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            workspace.read_with(&cx, |ws, cx| {
+                assert!(composer.read(cx).value().is_empty());
+                assert!(
+                    matches!(ws.overlay, Some((super::super::Overlay::Sessions(_), _))),
+                    "Sessions stays open (remote: {remote})"
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -3389,5 +3452,66 @@ exec /bin/cat >/dev/null
             workspace.update(cx, |ws, cx| ws.reveal_pane(pane, window, cx));
             assert!(prompt.is_focused(window));
         });
+    }
+
+    /// What a screen reader gets from the window's chrome: every control it
+    /// can act on takes a click (GPUI offers one only to an element that
+    /// listens for clicks, so a menu opened on mouse down had none), and
+    /// every group of tabs has a name.
+    #[gpui::test]
+    fn every_control_takes_a_screen_readers_click_and_every_tab_list_is_named(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = workspace_window(cx);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.sidebar_visible = true;
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree: serde_json::Value = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .expect("an accessibility tree");
+        let mut controls = 0;
+        let mut problems = Vec::new();
+        for node in tree["nodes"].as_object().expect("nodes").values() {
+            let aria = &node["aria"];
+            let role = aria["role"].as_str().unwrap_or_default();
+            let what = || format!("{role} {} ({})", aria["label"], node["element_id"]);
+            // The Kit's minimize, maximize and close. On Windows the system
+            // runs them as the caption's own buttons (`window_control_area`),
+            // so GPUI has no click to offer there.
+            let caption = cfg!(windows)
+                && matches!(
+                    node["element_id"].as_str(),
+                    Some(
+                        r#"Name("minimize")"#
+                            | r#"Name("maximize")"#
+                            | r#"Name("restore")"#
+                            | r#"Name("close")"#
+                    )
+                );
+            match role {
+                "Button" | "Tab" | "ListBoxOption" | "TreeItem" | "CheckBox" | "Switch"
+                | "Link"
+                    if !caption =>
+                {
+                    controls += 1;
+                    let clicks = aria["on_action"]
+                        .as_array()
+                        .is_some_and(|actions| actions.iter().any(|action| action == "Click"));
+                    if !clicks {
+                        problems.push(format!("no click: {}", what()));
+                    }
+                }
+                "TabList" if aria["label"].as_str().is_none_or(str::is_empty) => {
+                    problems.push(format!("unnamed: {}", what()));
+                }
+                _ => {}
+            }
+        }
+        assert!(controls > 10, "only {controls} controls in the tree");
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 }

@@ -22,7 +22,9 @@ use pi_rpc::remote::relay::{EXEC_MAX_TIMEOUT_MS, Exec, ExecOutput};
 
 mod changes;
 mod log;
+mod observation;
 pub mod ops;
+mod passive;
 mod refs;
 mod snapshot;
 
@@ -40,7 +42,10 @@ pub use refs::{
     StashAction, add_worktree, checkout_remote, folder_contents, other_worktree_at, refs_snapshot,
     remove_worktree, stash, unlock_worktree,
 };
+#[cfg(test)]
+pub(crate) use snapshot::hold_inventory;
 pub use snapshot::snapshot;
+pub(crate) use snapshot::{Observation, observe};
 
 /// A read: git's output when it succeeded. On another machine, not when
 /// its output was cut: the parsers would take part of it for all of it.
@@ -162,7 +167,11 @@ fn there(cwd: &Folder, path: &Path) -> String {
 
 /// The repository's top level for any path inside it.
 pub fn toplevel(cwd: &Folder) -> Option<Folder> {
-    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    toplevel_with(cwd, git)
+}
+
+fn toplevel_with(cwd: &Folder, read: fn(&Folder, &[&str]) -> Option<String>) -> Option<Folder> {
+    let top = read(cwd, &["rev-parse", "--show-toplevel"])?;
     let top = top.trim();
     (!top.is_empty()).then(|| printed_path(cwd, top))
 }
@@ -732,6 +741,9 @@ pub(crate) mod tests {
 
         // Before the first commit: no HEAD, nothing to unstage against.
         std::fs::write(dir.join("a file.txt"), "one\n").unwrap();
+        let unborn = snapshot(&top).unwrap();
+        assert_eq!(unborn.branch.as_deref(), Some("main"));
+        assert_eq!(unborn.files[0].path, "a file.txt");
         let tree = work_tree(&top).unwrap();
         assert_eq!(tree.branch.head.as_deref(), Some("main"));
         assert_eq!(tree.branch.oid, None);

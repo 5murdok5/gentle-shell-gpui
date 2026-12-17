@@ -18,7 +18,10 @@ use gentle_core::transcript::format_tokens;
 impl SessionView {
     fn filtered_models(&self, cx: &App) -> Vec<ModelInfo> {
         let query = self.model_search.read(cx).value().trim().to_lowercase();
-        self.ordered_models()
+        // One header per provider: the current and default models lead
+        // with their provider's whole group instead of splitting it. Grouped
+        // before the search, so the providers keep that order in any search.
+        gentle_core::profiles::group_by_provider(self.ordered_models(), |m| m.provider.clone())
             .into_iter()
             .filter(|m| {
                 query.is_empty()
@@ -52,7 +55,7 @@ impl SessionView {
                 .models
                 .current
                 .as_ref()
-                .and_then(|current| self.ordered_models().iter().position(|m| m == current))
+                .and_then(|current| self.filtered_models(cx).iter().position(|m| m == current))
                 .unwrap_or(0);
         } else {
             self.focus_composer(window, cx);
@@ -275,6 +278,9 @@ impl SessionView {
                     list = list.child(
                         h_flex()
                             .id(("model-row", i))
+                            .role(Role::ListBoxOption)
+                            .aria_label(model.name.clone())
+                            .aria_selected(is_current)
                             .relative()
                             .w_full()
                             .gap_2()
@@ -302,6 +308,23 @@ impl SessionView {
                                         .rounded_full(),
                                 )
                             })
+                            .when_some(model.price.clone(), |this, price| {
+                                this.child(
+                                    div()
+                                        .id(("model-price", i))
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                language::text(cx, "session.picker.price"),
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child(
+                                            ui::chip(price, ui::success())
+                                                .border_0()
+                                                .rounded_full(),
+                                        ),
+                                )
+                            })
                             .when(model.reasoning, |this| {
                                 this.child(
                                     ui::chip(
@@ -321,7 +344,8 @@ impl SessionView {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.pick_model(pick.clone(), window, cx)
                                 });
-                            }),
+                            })
+                            .test_support(),
                     );
                 }
                 if models.is_empty() {

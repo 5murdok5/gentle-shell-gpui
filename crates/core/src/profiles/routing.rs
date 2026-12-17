@@ -96,6 +96,36 @@ pub fn sort_like_shell<T>(
     });
 }
 
+/// Gathers each provider's models together, providers in the order they
+/// first appear (so after [`sort_like_shell`], the current model's provider
+/// leads, then the default's) and models in their order within it.
+pub fn group_by_provider<T, K: PartialEq>(models: Vec<T>, provider: impl Fn(&T) -> K) -> Vec<T> {
+    let mut groups: Vec<(K, Vec<T>)> = Vec::new();
+    for model in models {
+        let key = provider(&model);
+        match groups.iter_mut().find(|(p, _)| *p == key) {
+            Some((_, group)) => group.push(model),
+            None => groups.push((key, vec![model])),
+        }
+    }
+    groups.into_iter().flat_map(|(_, group)| group).collect()
+}
+
+/// A model's price as `$input/$output`, in USD per million tokens, the way
+/// Gentle Shell's catalog states it. `None` when it has no price (local and
+/// custom models report zeros).
+pub fn format_model_price(input: f64, output: f64) -> Option<String> {
+    if !input.is_finite() || !output.is_finite() || (input <= 0. && output <= 0.) {
+        return None;
+    }
+    let amount = |usd: f64| {
+        let text = format!("{:.3}", usd.max(0.));
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        format!("${text}")
+    };
+    Some(format!("{}/{}", amount(input), amount(output)))
+}
+
 pub fn is_thinking_level(value: &str) -> bool {
     THINKING_LEVELS.contains(&value)
 }
@@ -307,7 +337,47 @@ pub fn clamp_level(level: &str, supported: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelChoice, sort_like_shell};
+    use super::{ModelChoice, format_model_price, group_by_provider, sort_like_shell};
+
+    #[test]
+    fn grouping_keeps_each_provider_together_in_first_seen_order() {
+        // The current model (openai) and the default (anthropic) lead.
+        let models = vec![
+            ("openai", "gpt-a"),
+            ("anthropic", "sonnet"),
+            ("anthropic", "opus"),
+            ("google", "gemini"),
+            ("openai", "gpt-b"),
+        ];
+        let models = group_by_provider(models, |m| m.0);
+        assert_eq!(
+            models,
+            [
+                ("openai", "gpt-a"),
+                ("openai", "gpt-b"),
+                ("anthropic", "sonnet"),
+                ("anthropic", "opus"),
+                ("google", "gemini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn price_reads_input_and_output_per_million_tokens() {
+        assert_eq!(format_model_price(3.0, 15.0).as_deref(), Some("$3/$15"));
+        assert_eq!(
+            format_model_price(0.25, 1.25).as_deref(),
+            Some("$0.25/$1.25")
+        );
+        assert_eq!(
+            format_model_price(0.075, 0.3).as_deref(),
+            Some("$0.075/$0.3")
+        );
+        assert_eq!(format_model_price(0.0, 2.5).as_deref(), Some("$0/$2.5"));
+        // Local and custom models report zeros: no price to show.
+        assert_eq!(format_model_price(0.0, 0.0), None);
+        assert_eq!(format_model_price(f64::NAN, 1.0), None);
+    }
 
     /// Gentle Shell's `supportsOpenAIFast` list, provider included.
     #[test]

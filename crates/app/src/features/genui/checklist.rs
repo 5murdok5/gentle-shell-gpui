@@ -13,6 +13,7 @@ use gentle_core::genui::checklist::{Change, Checklist, Item, Run, Status};
 use gentle_core::genui::edits::{Editable as _, Edits};
 use gentle_core::genui::kanban::drop_index;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -668,8 +669,11 @@ impl PanelView {
                 .text_color(ui::faint())
                 .hover(|d| d.text_color(ui::muted()))
                 .child(Icon::new(IconName::Plus).xsmall())
+                .role(Role::Button)
+                .aria_label(add_label.clone())
                 .child(add_label)
                 .on_click(cx.listener(|this, _, window, cx| this.start_add_item(window, cx)))
+                .test_support()
                 .into_any_element(),
         };
         v_flex()
@@ -857,21 +861,40 @@ impl PanelView {
             Status::Skipped => (IconName::Ban, ui::faint()),
             Status::Pending => (IconName::Circle, ui::faint()),
         };
+        // A fresh check pops in: a wrapper grows it, so the check itself
+        // keeps its observation and disabled state through the animation.
+        let pop = animate && item.done;
         let check = div()
             .id(SharedString::from(format!("genui-item-check-{}", item.id)))
             .debug_selector(move || check_selector)
-            .size(rems(18. / 16.))
-            .flex_shrink_0()
+            .map(|d| {
+                if pop {
+                    d.size_full()
+                } else {
+                    d.size(rems(18. / 16.)).flex_shrink_0()
+                }
+            })
             .flex()
             .items_center()
             .justify_center()
             .when(!locked, |d| d.cursor_pointer())
             .child(Icon::new(icon).small().text_color(color))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(&toggle_id, cx)));
-        // A fresh check pops in.
-        let check = if animate && item.done {
-            check
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(&toggle_id, cx)))
+            .role(Role::CheckBox)
+            .aria_label(label.clone())
+            .aria_toggled(if item.done {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .test_support()
+            .a11y_disabled(locked);
+        let check = if pop {
+            div()
+                .flex_shrink_0()
+                .size(rems(18. / 16.))
+                .child(check)
                 .with_animation(
                     SharedString::from(format!("genui-item-done-{}", item.id)),
                     Animation::new(std::time::Duration::from_millis(260)),
@@ -1013,6 +1036,9 @@ impl PanelView {
         let row = h_flex()
             .id(SharedString::from(format!("genui-item-{}", item.id)))
             .debug_selector(move || row_selector)
+            .role(Role::ListBoxOption)
+            .aria_label(item.label.clone())
+            .aria_selected(selected)
             .group("genui-item")
             .h(rems(ROW_H / 16.))
             .flex_shrink_0()
@@ -1075,8 +1101,11 @@ impl PanelView {
                 .shadow_lg()
                 .rounded_md()
                 .bg(ui::raised())
+                .test_support()
                 .into_any_element(),
-            None => motion::placed(row, self.glides.at(&item.id)).into_any_element(),
+            None => motion::placed(row, self.glides.at(&item.id))
+                .test_support()
+                .into_any_element(),
         };
         match adding_here {
             Some(edit) => v_flex()

@@ -165,7 +165,8 @@ impl ProfilesView {
         let open = self.effort_menu.as_deref() == Some(key);
         let key = key.to_string();
         let toggle_key = key.clone();
-        let current = current.ok().flatten();
+        // `None` when the agents differ: then no option is the chosen one.
+        let current = current.ok();
         let trigger = ActionButton::new(SharedString::from(format!("effort-{key}")))
             .ghost()
             .xsmall()
@@ -192,17 +193,21 @@ impl ProfilesView {
             .content(move |_, window, cx| {
                 // ↑/↓ from the row's effort (Inherit first), Enter picks, as a click.
                 let start = current
-                    .as_deref()
+                    .as_ref()
+                    .and_then(Option::as_deref)
                     .and_then(|level| options.iter().position(|o| *o == level))
                     .map_or(0, |i| i + 1);
                 let keys = ui::PopoverKeys::new("effort-menu-keys", start, window, cx);
                 let cursor = keys.cursor(cx);
                 let row = |i: usize, label: SharedString, level: Option<String>| {
-                    let chosen = current == level;
+                    let chosen = current.as_ref() == Some(&level);
                     let weak = weak.clone();
                     let key = key.clone();
                     h_flex()
                         .id(("effort-row", i))
+                        .role(Role::ListBoxOption)
+                        .aria_label(label.clone())
+                        .aria_selected(chosen)
                         .w_full()
                         .gap_2()
                         .px_3()
@@ -238,6 +243,7 @@ impl ProfilesView {
                                 this.set_thinking(&key, level.clone(), cx);
                             });
                         })
+                        .test_support()
                 };
                 let rows = std::iter::once(row(0, inherit.clone().into(), None)).chain(
                     options

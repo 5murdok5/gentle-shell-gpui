@@ -64,7 +64,7 @@ impl SettingsView {
                     })
                     .collect();
                 stacked(
-                    title,
+                    title.clone(),
                     None,
                     with_summary(
                         self.choice_grid(
@@ -85,10 +85,11 @@ impl SettingsView {
                 )
             }
             None => setting(
-                title,
+                title.clone(),
                 Some(language::text(cx, summary_key(current)).into()),
                 ui::segmented(
                     "input-style",
+                    title,
                     &labels,
                     Some(selected),
                     cx.listener(|_, index: &usize, _, cx| {
@@ -139,7 +140,7 @@ impl SettingsView {
                     })
                     .collect();
                 stacked(
-                    title,
+                    title.clone(),
                     None,
                     with_summary(
                         self.choice_grid(
@@ -160,10 +161,11 @@ impl SettingsView {
                 )
             }
             None => setting(
-                title,
+                title.clone(),
                 Some(language::text(cx, summary_key(current)).into()),
                 ui::segmented(
                     "chat-width",
+                    title,
                     &labels,
                     Some(selected),
                     cx.listener(|_, index: &usize, _, cx| {

@@ -120,6 +120,7 @@ fn command_key_setting(cx: &mut Context<SettingsView>) -> Div {
             Some(language::text(cx, "settings.keyboard.command_key.hint").into()),
             ui::segmented(
                 "command-key",
+                language::text(cx, "settings.keyboard.command_key"),
                 &labels,
                 CommandKey::ALL.iter().position(|key| *key == chosen),
                 cx.listener(|_, index: &usize, _, cx| {
@@ -356,12 +357,13 @@ impl SettingsView {
                     .gap_2()
                     .items_center()
                     .child(
-                        ui::key_button("shortcut-capture-esc", "esc").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        ui::key_button("shortcut-capture-esc", "esc")
+                            .aria_label(language::text(cx, "settings.keyboard.shortcuts.cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.keymap.capture = None;
                                 cx.notify();
-                            },
-                        )),
+                            }))
+                            .test_support(),
                     )
                     .child(
                         div()
@@ -385,7 +387,7 @@ impl SettingsView {
             )
     }
 
-    fn shortcut_row(&self, row: ActionRow, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn shortcut_row(&self, row: ActionRow, cx: &mut Context<Self>) -> impl IntoElement {
         let action = row.action.clone();
         let id = move |what: &str| ElementId::Name(format!("shortcut-{what}-{action}").into());
         let capturing = self
@@ -434,6 +436,8 @@ impl SettingsView {
         // with the accent while it does.
         h_flex()
             .id(id("row"))
+            .role(Role::Button)
+            .aria_label(action_title(&row, cx))
             .debug_selector({
                 let action = row.action.clone();
                 move || format!("shortcut-row-{action}")
@@ -568,6 +572,7 @@ impl SettingsView {
                             })),
                     ),
             )
+            .test_support()
     }
 }
 

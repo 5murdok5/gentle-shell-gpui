@@ -43,6 +43,9 @@ pub fn panel(
             h_flex()
                 .id(("genui-pinned-tab", i))
                 .debug_selector(move || tab_selector)
+                .role(Role::Tab)
+                .aria_label(title.clone())
+                .aria_selected(active)
                 .flex_shrink_0()
                 .max_w(rems(180. / 16.))
                 .gap_1()
@@ -65,6 +68,8 @@ pub fn panel(
                         .text_color(ui::faint())
                         .hover(|d| d.text_color(ui::fg()))
                         .child(Icon::new(IconName::X).xsmall())
+                        .role(Role::Button)
+                        .aria_label(tip.clone())
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                 .build(window, cx)
@@ -72,10 +77,12 @@ pub fn panel(
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             unpin.emit(DiagramEvent::Pin(false), cx);
-                        }),
+                        })
+                        .test_support(),
                 )
                 // Pinning again brings it to the front.
                 .on_click(move |_, _, cx| show.emit(DiagramEvent::Pin(true), cx))
+                .test_support()
         }));
     let body = pinned
         .iter()

@@ -26,6 +26,7 @@ impl SettingsView {
             Some(language::text(cx, "settings.language.description").into()),
             ui::segmented(
                 "interface-language",
+                language::text(cx, "settings.language.title"),
                 &labels,
                 LANGUAGES.iter().position(|each| each.code() == current),
                 cx.listener(|_, index: &usize, _, cx| {

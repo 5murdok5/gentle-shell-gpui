@@ -430,6 +430,16 @@ pub fn canvas_notice(text: &str) -> Option<CanvasNotice> {
     None
 }
 
+/// The page an address field opens for what was typed (see
+/// [`gentle_core::web_browsers::typed_address`]), once it parses with a host.
+fn address_url(text: &str) -> Option<String> {
+    gentle_core::web_browsers::typed_address(text).filter(|url| {
+        url.parse::<wry::http::Uri>()
+            .ok()
+            .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+    })
+}
+
 fn is_loopback(url: &str) -> bool {
     ["http://127.0.0.1:", "http://localhost:"]
         .iter()
@@ -499,7 +509,9 @@ pub const CONTEXT: &str = "BrowserCard";
 actions!(browser, [RestoreCard]);
 
 pub enum BrowserEvent {
-    /// A blank card submitted a web address; the workspace resolves duplicates.
+    /// A web address typed in a blank card's field or over a page's header
+    /// address; the workspace resolves duplicates (a card already showing
+    /// it is shown instead).
     OpenAddress(String),
     /// The card's − button: send it to the instance tray.
     Hide,
@@ -580,6 +592,8 @@ struct AddressField {
 pub struct BrowserPanel {
     url: String,
     address_field: Option<AddressField>,
+    /// The header's address, while the user types another one over it.
+    editing: Option<AddressField>,
     /// What the header calls this page. `None` derives it from the URL (the
     /// host), so any web app can use the card, not only Gentle Design.
     label: Option<String>,
@@ -615,6 +629,8 @@ pub struct BrowserPanel {
     focus: FocusHandle,
     /// Esc the page didn't use: restores the card.
     _escapes: Task<()>,
+    /// Pages the page opens in a new window: they load here.
+    _popups: Task<()>,
 }
 
 #[derive(Default)]
@@ -675,15 +691,26 @@ impl Focusable for BrowserPanel {
 impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
         let (escapes, escaped) = async_channel::bounded(1);
-        let surface = cx.new(|cx| {
+        let (popups, popped) = async_channel::bounded::<String>(8);
+        let surface = cx.new(|_| {
             let mut surface = WebSurface::new(url.clone(), None);
-            surface.follow_popups(cx);
+            surface.follow_popups(popups);
             surface.relay_escape(escapes);
             surface
         });
         let escaped = cx.spawn(async move |this, cx| {
             while escaped.recv().await.is_ok() {
                 if this.update(cx, |this, cx| this.restore(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let popped = cx.spawn(async move |this, cx| {
+            while let Ok(url) = popped.recv().await {
+                if this
+                    .update(cx, |this, cx| this.follow_popup(url, cx))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -696,6 +723,7 @@ impl BrowserPanel {
             repository: None,
             choosing: None,
             address_field: None,
+            editing: None,
             geometry: Rc::default(),
             screen_covered: false,
             mode: if card_layout(cx).docked {
@@ -713,6 +741,7 @@ impl BrowserPanel {
             surface,
             focus: cx.focus_handle(),
             _escapes: escaped,
+            _popups: popped,
         }
     }
 
@@ -731,14 +760,8 @@ impl BrowserPanel {
             if this.driven || !matches!(event, InputEvent::PressEnter { .. }) {
                 return;
             }
-            let url = input.read(cx).value();
-            if gentle_core::web_browsers::is_web_url(&url)
-                && url
-                    .parse::<wry::http::Uri>()
-                    .ok()
-                    .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
-            {
-                cx.emit(BrowserEvent::OpenAddress(url.to_string()));
+            if let Some(url) = address_url(&input.read(cx).value()) {
+                cx.emit(BrowserEvent::OpenAddress(url));
             } else if let Some(field) = &mut this.address_field {
                 field.invalid = true;
                 cx.notify();
@@ -805,6 +828,11 @@ impl BrowserPanel {
         self.responsive_floating = false;
         self.responsive_suspended = false;
         cx.notify();
+    }
+
+    /// Whether its pane is zoomed over the others.
+    pub(crate) fn pane_zoomed(&self) -> bool {
+        self.pane_zoomed
     }
 
     pub(crate) fn set_pane_zoomed(&mut self, zoomed: bool, cx: &mut Context<Self>) {
@@ -916,6 +944,10 @@ impl BrowserPanel {
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
         if self.driven != driven {
             self.driven = driven;
+            // An agent takes the page: what the user was typing doesn't apply.
+            if driven {
+                self.editing = None;
+            }
             self.surface
                 .update(cx, |surface, cx| surface.set_live(driven, cx));
             cx.notify();
@@ -932,12 +964,82 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    /// Turn the header's address into a field holding the whole URL,
+    /// selected, to copy it or type another page over it.
+    fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.driven || self.address_field.is_some() || self.editing.is_some() {
+            return;
+        }
+        let url = self.url.clone();
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder(language::text(cx, "browser.address_placeholder"));
+            state.set_value(url, window, cx);
+            state
+        });
+        // After the click that asked for it, which focuses the card; the
+        // page's native view holds the keyboard until it is taken back.
+        let field = input.clone();
+        window.defer(cx, move |window, cx| {
+            reclaim_keyboard(window);
+            field.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        });
+        let enter = cx.subscribe(&input, |this, input, event, cx| match event {
+            InputEvent::PressEnter { .. } if !this.driven => {
+                match address_url(&input.read(cx).value()) {
+                    Some(url) => {
+                        this.editing = None;
+                        if url == this.url {
+                            this.reload(cx);
+                        } else {
+                            cx.emit(BrowserEvent::OpenAddress(url));
+                        }
+                    }
+                    None => {
+                        if let Some(field) = &mut this.editing {
+                            field.invalid = true;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => this.stop_editing_address(cx),
+            _ => {}
+        });
+        self.editing = Some(AddressField {
+            input,
+            invalid: false,
+            _enter: enter,
+        });
+        cx.notify();
+    }
+
+    fn stop_editing_address(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Follow the page's own navigation (an agent's link), for the header.
     pub fn set_url(&mut self, url: String, cx: &mut Context<Self>) {
         if self.url != url {
             self.url = url;
             cx.notify();
         }
+    }
+
+    /// Load what the page opened in a new window in its place; the header
+    /// (and what Copy copies) follows it, unless the page can't load.
+    fn follow_popup(&mut self, url: String, cx: &mut Context<Self>) {
+        if gentle_core::web::loadable_url(&url).is_none() {
+            return;
+        }
+        self.surface
+            .update(cx, |surface, cx| surface.load(url.clone(), cx));
+        self.set_url(url, cx);
     }
 
     /// Put the card in a stage slot; see [`crate::shared::floating::CardState`].
@@ -953,8 +1055,11 @@ impl BrowserPanel {
     }
 
     /// Show `url`, or reload when it is already showing (the canvas was
-    /// refreshed).
+    /// refreshed). A URL the page can't load leaves the card as it was.
     pub fn navigate(&mut self, url: String, label: Option<String>, cx: &mut Context<Self>) {
+        if gentle_core::web::loadable_url(&url).is_none() {
+            return;
+        }
         self.surface
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
@@ -1161,6 +1266,13 @@ impl BrowserPanel {
             })
     }
 
+    /// [`Self::tipped`] for an icon-only button, which takes its tooltip as
+    /// its accessible name (a label it shows wins over it).
+    fn tipped_button(&self, button: ActionButton, label: impl Into<SharedString>) -> Stateful<Div> {
+        let label = label.into();
+        self.tipped(button.aria_label(label.clone()), label)
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.title(cx);
         let icon = if self.label.is_some() {
@@ -1174,6 +1286,8 @@ impl BrowserPanel {
             .trim_start_matches("https://")
             .to_string();
         let url = self.url.clone();
+        let copied_url = self.url.clone();
+        let editable = !self.driven && self.address_field.is_none();
         let maximized = self.card.maximized();
         let zoomed = maximized || self.pane_zoomed;
         let id = cx.entity_id().as_u64();
@@ -1242,24 +1356,62 @@ impl BrowserPanel {
                     .gap_1()
                     .overflow_hidden()
                     .child(
+                        // At most half, so a long title leaves the address
+                        // room to be read and clicked.
                         div()
                             .min_w_0()
+                            .max_w(relative(0.5))
                             .text_size(rems(12.5 / 16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui::fg())
                             .truncate()
                             .child(title),
                     )
-                    .child(
-                        div()
+                    .child(match &self.editing {
+                        Some(field) => div()
+                            .debug_selector(|| "browser-address-edit".into())
+                            .min_w_0()
+                            .flex_1()
+                            // Before the field's own Escape (which only clears it).
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "escape" {
+                                    cx.stop_propagation();
+                                    this.stop_editing_address(cx);
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                ui::field()
+                                    .h(rems(24. / 16.))
+                                    .px_2()
+                                    .when(field.invalid, |f| f.border_color(ui::danger()))
+                                    .child(Input::new(&field.input).appearance(false).xsmall()),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .id("browser-address")
+                            .debug_selector(|| "browser-address".into())
                             .min_w_0()
                             .flex_1()
                             .truncate()
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(10.5))
                             .text_color(ui::faint())
-                            .child(address),
-                    ),
+                            .when(editable, |address| {
+                                address
+                                    .cursor(CursorStyle::IBeam)
+                                    .hover(|s| s.text_color(ui::muted()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.edit_address(window, cx);
+                                        }),
+                                    )
+                            })
+                            .child(address)
+                            .into_any_element(),
+                    }),
             )
             .child(
                 // Buttons keep their mouse-down from starting a drag.
@@ -1284,6 +1436,7 @@ impl BrowserPanel {
                     })
                     .child(
                         ActionButton::new("browser-profile")
+                            .aria_expanded(self.choosing.is_some())
                             .disabled(self.address_field.is_some())
                             .secondary()
                             .xsmall()
@@ -1309,7 +1462,36 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::RotateCw))
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.reload"))
+                                self.tipped_button(button, language::text(cx, "browser.reload"))
+                            }),
+                    )
+                    .child(
+                        ActionButton::new("browser-copy-url")
+                            .disabled(self.address_field.is_some())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Copy))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied_url.clone()))
+                            })
+                            .map(|button| {
+                                self.tipped_button(button, language::text(cx, "browser.copy_url"))
+                            }),
+                    )
+                    .child(
+                        ActionButton::new("browser-clear-data")
+                            .disabled(self.address_field.is_some())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose(Some(Choosing::Clearing), cx)
+                            }))
+                            .map(|button| {
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.profiles.clear"),
+                                )
                             }),
                     )
                     .child(
@@ -1320,7 +1502,10 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::ArrowUpRight))
                             .on_click(move |_, _, cx| external::open(&url, cx))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.open_external"))
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.open_external"),
+                                )
                             }),
                     )
                     .when(!in_pane, |row| {
@@ -1334,7 +1519,10 @@ impl BrowserPanel {
                                         cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Promote)),
                                     )
                                     .map(|button| {
-                                        self.tipped(button, language::text(cx, "browser.to_pane"))
+                                        self.tipped_button(
+                                            button,
+                                            language::text(cx, "browser.to_pane"),
+                                        )
                                     }),
                             ),
                         )
@@ -1360,7 +1548,7 @@ impl BrowserPanel {
                                     )
                                 }))
                                 .map(|button| {
-                                    self.tipped(
+                                    self.tipped_button(
                                         button,
                                         language::text(
                                             cx,
@@ -1398,7 +1586,7 @@ impl BrowserPanel {
                                     cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)),
                                 )
                                 .map(|button| {
-                                    self.tipped(
+                                    self.tipped_button(
                                         button,
                                         language::text(
                                             cx,
@@ -1421,7 +1609,7 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::Minus))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide)))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.hide_tip"))
+                                self.tipped_button(button, language::text(cx, "browser.hide_tip"))
                             }),
                     )
                     .child(
@@ -1430,7 +1618,9 @@ impl BrowserPanel {
                             .xsmall()
                             .icon(Icon::new(IconName::X))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close)))
-                            .map(|button| self.tipped(button, language::text(cx, "browser.close"))),
+                            .map(|button| {
+                                self.tipped_button(button, language::text(cx, "browser.close"))
+                            }),
                     ),
             )
     }
@@ -1497,6 +1687,7 @@ impl BrowserPanel {
                             .map_or_else(|| kind.clone(), |name| format!("{name} · {kind}"));
                         let selected = profile == current;
                         ActionButton::new(("browser-profile-pick", ix))
+                            .aria_toggled(selected.into())
                             .secondary()
                             .small()
                             .icon(Icon::new(if selected {
@@ -1844,6 +2035,59 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    /// A link the page opens in a new window loads in the card, and the
+    /// header's address (what Copy copies and the editor starts from)
+    /// follows it.
+    #[gpui::test]
+    fn a_page_opened_in_a_new_window_becomes_the_cards_address(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .surface()
+                .read(cx)
+                .request_popup("https://example.com/next")
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "https://example.com/next")
+        });
+    }
+
+    /// An address the web view can't load (a dev command's
+    /// `localhost:${PORT}` placeholder) leaves the card as it was: the header
+    /// keeps showing the page that is loaded, whether a navigation or a
+    /// popup asked for it. A loadable address still takes the card.
+    #[gpui::test]
+    fn a_rejected_address_keeps_the_cards_address(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            BrowserPanel::new("http://localhost:5173/".into(), Some("Design".into()), cx)
+        });
+        panel.update(cx, |panel, cx| {
+            panel.navigate("http://localhost:${PORT}/".into(), None, cx)
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.url(), "http://localhost:5173/");
+            assert!(panel.is_design());
+            panel
+                .surface()
+                .read(cx)
+                .request_popup("http://localhost:PORT/");
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "http://localhost:5173/")
+        });
+        panel.update(cx, |panel, cx| {
+            panel.navigate("http://localhost:3000/".into(), None, cx)
+        });
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.url(), "http://localhost:3000/")
+        });
     }
 
     #[test]

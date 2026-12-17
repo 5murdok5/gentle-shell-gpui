@@ -29,7 +29,8 @@ impl SessionView {
         }
         let machine = voice.machine();
         let starting = machine.phase() == VoicePhase::Starting && !voice.start_unconfirmed();
-        let (icon, color, tip, active) = if machine.installing() {
+        // `keyed`: the tooltip adds Voice's keys, which the name leaves out.
+        let (icon, color, tip, active, keyed) = if machine.installing() {
             let installing = language::text(cx, "session.voice.installing");
             let tip = match machine.download().filter(|d| d.total_bytes > 0) {
                 Some(d) => format!(
@@ -38,7 +39,7 @@ impl SessionView {
                 ),
                 None => installing,
             };
-            (IconName::Download, ui::faint(), tip, false)
+            (IconName::Download, ui::faint(), tip, false, false)
         } else {
             match machine.phase() {
                 VoicePhase::Transcribing => (
@@ -46,17 +47,20 @@ impl SessionView {
                     ui::faint(),
                     language::text(cx, "session.voice.transcribing"),
                     false,
+                    false,
                 ),
                 VoicePhase::Starting if voice.start_unconfirmed() => (
                     IconName::Mic,
                     ui::danger(),
                     language::text(cx, "session.voice.unconfirmed"),
                     true,
+                    false,
                 ),
                 VoicePhase::Starting => (
                     IconName::LoaderCircle,
                     ui::accent(),
                     language::text(cx, "session.voice.starting"),
+                    false,
                     false,
                 ),
                 VoicePhase::Recording => (
@@ -68,15 +72,15 @@ impl SessionView {
                         language::text(cx, "session.voice.stop_tooltip")
                     ),
                     true,
+                    false,
                 ),
-                VoicePhase::Idle => {
-                    let label = language::text(cx, "session.voice.tooltip");
-                    let tip = match ui::action_keys(&ToggleVoice, Some(CONTEXT), cx) {
-                        Some(keys) => format!("{label} ({keys})"),
-                        None => label,
-                    };
-                    (IconName::Mic, ui::muted(), tip, true)
-                }
+                VoicePhase::Idle => (
+                    IconName::Mic,
+                    ui::muted(),
+                    language::text(cx, "session.voice.tooltip"),
+                    true,
+                    true,
+                ),
             }
         };
         let weak = cx.entity().downgrade();
@@ -84,8 +88,13 @@ impl SessionView {
             .ghost()
             .small()
             .text_color(color)
-            .icon(Icon::new(icon))
-            .tooltip(tip.clone())
+            .icon(Icon::new(icon));
+        let button = if keyed {
+            button.action_tooltip(tip.clone(), &ToggleVoice, Some(CONTEXT), cx)
+        } else {
+            button.tooltip(tip.clone())
+        };
+        let button = button
             .disabled(!active)
             .debug_selector(|| "voice-button".into())
             .on_click(move |event, _, cx| {

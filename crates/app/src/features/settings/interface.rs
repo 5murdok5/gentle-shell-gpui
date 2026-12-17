@@ -449,7 +449,7 @@ fn preset_card(
     profile: &LayoutProfile,
     selected: bool,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let description = language::text(
         cx,
         match preset {
@@ -460,6 +460,9 @@ fn preset_card(
     let default_chip = language::text(cx, "settings.appearance.layout.default");
     div()
         .id(("layout-preset-card", preset as usize))
+        .role(Role::ListBoxOption)
+        .aria_label(language::text(cx, preset.label_key()))
+        .aria_selected(selected)
         .flex()
         .flex_col()
         .min_w_0()
@@ -503,6 +506,7 @@ fn preset_card(
                 .text_color(ui::muted())
                 .child(description),
         )
+        .test_support()
 }
 
 /// Tabs: one presentation, horizontal or vertical. Switching orientation
@@ -634,7 +638,7 @@ impl SettingsView {
         ))))
         .child(match columns {
             Some(columns) => stacked(
-                tabs_title,
+                tabs_title.clone(),
                 Some(tabs_hint),
                 self.choice_grid(
                     Group::Tabs,
@@ -664,10 +668,11 @@ impl SettingsView {
                 ),
             ),
             None => setting(
-                tabs_title,
+                tabs_title.clone(),
                 Some(tabs_hint),
                 ui::segmented(
                     "layout-tabs",
+                    tabs_title,
                     &tabs,
                     Some(tab_index),
                     cx.listener(|this, index: &usize, _, cx| {
@@ -684,7 +689,7 @@ impl SettingsView {
             let selected = usize::from(profile.navigation_compact());
             d.child(match columns {
                 Some(columns) => stacked(
-                    title,
+                    title.clone(),
                     None,
                     self.choice_grid(
                         Group::Navigator,
@@ -714,10 +719,11 @@ impl SettingsView {
                     ),
                 ),
                 None => control(
-                    title,
+                    title.clone(),
                     false,
                     ui::segmented(
                         "layout-navigator-style",
+                        title,
                         &navigator,
                         Some(selected),
                         cx.listener(|this, index: &usize, _, cx| {

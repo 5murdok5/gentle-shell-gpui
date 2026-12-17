@@ -74,9 +74,9 @@ pub struct WebSurface {
     /// Re-places the view when the window moves (Windows hosts it in a popup
     /// positioned in screen coordinates).
     _window_moves: Option<Subscription>,
-    /// New-window requests (`target="_blank"`) load here; see
+    /// Where new-window requests (`target="_blank"`) go; see
     /// [`Self::follow_popups`].
-    popups: Option<(super::Popups, Task<()>)>,
+    popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
     #[cfg(target_os = "macos")]
@@ -85,6 +85,16 @@ pub struct WebSurface {
 
 /// The size a page out of sight is laid out at (an agent's parked page).
 const PARKED: (f32, f32) = (1280., 800.);
+
+/// `url` as the native view may load it (see
+/// [`gentle_core::web::loadable_url`]); says why when it may not.
+fn loadable(url: &str) -> Option<String> {
+    let page = gentle_core::web::loadable_url(url);
+    if page.is_none() {
+        eprintln!("gentle-shell-gpui: the browser won't load {url:?}: it isn't a valid URL");
+    }
+    page
+}
 
 impl WebSurface {
     pub fn new(url: String, script: Option<String>) -> Self {
@@ -110,20 +120,21 @@ impl WebSurface {
         }
     }
 
-    /// Load what the page asks to open in a new window (`target="_blank"`,
-    /// `window.open`) here instead: a browser card has no other window, and
-    /// an agent following a link must land somewhere it can see. Takes
-    /// effect on the next native view.
-    pub fn follow_popups(&mut self, cx: &mut Context<Self>) {
-        let (tx, rx) = async_channel::bounded::<String>(8);
-        let task = cx.spawn(async move |this, cx| {
-            while let Ok(url) = rx.recv().await {
-                if this.update(cx, |s, cx| s.load(url, cx)).is_err() {
-                    return;
-                }
-            }
-        });
-        self.popups = Some((tx, task));
+    /// Send what the page asks to open in a new window (`target="_blank"`,
+    /// `window.open`) to `popups`: the browser card loads it in place, as it
+    /// has no other window and an agent following a link must land somewhere
+    /// it can see. Takes effect on the next native view.
+    pub fn follow_popups(&mut self, popups: super::Popups) {
+        self.popups = Some(popups);
+    }
+
+    /// What the native view does when the page asks for a new window, for
+    /// tests (a headless window has no native view).
+    #[cfg(test)]
+    pub(crate) fn request_popup(&self, url: &str) {
+        if let Some(popups) = &self.popups {
+            let _ = popups.try_send(url.to_string());
+        }
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -245,13 +256,15 @@ impl WebSurface {
         }
     }
 
-    /// Show `url`, or reload when it is already showing.
+    /// Show `url`, or reload when it is already showing. A URL no web view
+    /// can parse keeps the current page.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(page) = loadable(&url) else { return };
         if let Some(view) = &self.view {
             if url == self.url {
                 view.reload();
             } else {
-                view.load_url(&url);
+                view.load_url(&page);
             }
         }
         self.url = url;
@@ -260,10 +273,12 @@ impl WebSurface {
 
     /// Load `url` even when it is the address showing (an agent's `goto`
     /// after a form posted there, a link opening in a new window): a
-    /// fresh GET, not a reload.
+    /// fresh GET, not a reload. A URL no web view can parse keeps the
+    /// current page.
     pub fn load(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(page) = loadable(&url) else { return };
         if let Some(view) = &self.view {
-            view.load_url(&url);
+            view.load_url(&page);
         }
         self.url = url;
         cx.notify();
@@ -356,11 +371,13 @@ impl WebSurface {
         };
         self.creating = true;
         let url = self.url.clone();
+        // A page no web view can parse opens blank; its address stays.
+        let page = loadable(&url).unwrap_or_else(|| "about:blank".into());
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let relays = super::Relays {
-            popups: self.popups.as_ref().map(|(tx, _)| tx.clone()),
+            popups: self.popups.clone(),
             escapes: self.escapes.clone(),
         };
         let background = page_background();
@@ -368,7 +385,7 @@ impl WebSurface {
         cx.spawn(async move |this, cx| {
             let view = native::NativeView::new(
                 host,
-                &url,
+                &page,
                 background,
                 script.as_deref(),
                 sandbox.as_ref(),
@@ -390,8 +407,10 @@ impl WebSurface {
                                 view.watch_pane_leader(surface.pane_leader.clone());
                             }
                             // The page moved on while the view was starting.
-                            if surface.url != url {
-                                view.load_url(&surface.url);
+                            if surface.url != url
+                                && let Some(page) = loadable(&surface.url)
+                            {
+                                view.load_url(&page);
                             }
                             // A parked page gets its size right away; a shown
                             // one is placed by the next frame.

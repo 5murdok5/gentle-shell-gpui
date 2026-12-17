@@ -180,6 +180,7 @@ impl SessionView {
         self.cwd = cwd;
         // A conversation still waiting to be resumed belongs to the old folder.
         self.backend.pending_session = None;
+        self.backend.launching_session = None;
         self.restored_title = None;
         if self.backend.started {
             self.start(window, cx);
@@ -454,6 +455,7 @@ impl SessionView {
         self.shutdown_backend();
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
+        self.backend.launching_session = None;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -517,6 +519,7 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         let launched = resume.clone();
+        self.backend.launching_session = launched.clone();
         // A session of this machine's server shows its file while it wakes,
         // though it is not resumed from it (it already runs there).
         let served_file = self.served_file.take();
@@ -568,6 +571,7 @@ impl SessionView {
             if here && let Err(why) = this_machine_up(&this, cx).await {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
+                    this.backend.launching_session = None;
                     cx.notify();
                 });
                 return;
@@ -604,6 +608,7 @@ impl SessionView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        this.backend.launching_session = None;
                         cx.notify();
                     });
                     return;
@@ -645,6 +650,7 @@ impl SessionView {
                         Err(why) => {
                             let _ = this.update(cx, |this, cx| {
                                 this.backend.status = BackendStatus::Failed(why);
+                                this.backend.launching_session = None;
                                 cx.notify();
                             });
                             return;
@@ -674,7 +680,7 @@ impl SessionView {
                         spec.args.push("--session".into());
                         spec.args.push(path.clone());
                     }
-                    let spec = spec.clone();
+                    let spec = direct_agent_spec(&spec);
                     cx.background_executor()
                         .spawn(async move { PiProcess::spawn(&spec) })
                         .await
@@ -686,6 +692,7 @@ impl SessionView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        this.backend.launching_session = None;
                         cx.notify();
                     });
                     return;
@@ -707,6 +714,7 @@ impl SessionView {
                 if let Some(path) = launched {
                     this.session_file = Some(path);
                 }
+                this.backend.launching_session = None;
                 this.workspace_linked(cx);
                 cx.notify();
             });
@@ -980,6 +988,22 @@ async fn this_machine_up(
 /// server didn't answer.
 const THIS_MACHINE_WAIT: Duration = Duration::from_secs(15);
 
+/// WSL and containers receive their variables through the inner `env` command.
+/// Keep the original spec unchanged for version probes.
+fn direct_agent_spec(spec: &pi_rpc::LaunchSpec) -> pi_rpc::LaunchSpec {
+    let mut child = spec.clone();
+    if let Some(host) = child
+        .args
+        .iter()
+        .position(|arg| arg == "GENTLE_SHELL_INTERACTIVE_HOST=1")
+    {
+        child
+            .args
+            .insert(host + 1, "GENTLE_SHELL_GPUI_GIT_OWNER=1".into());
+    }
+    child
+}
+
 /// What this machine's server adds to its own launch for a local tab: the
 /// tab's variables (`env`, and its canvas in `files`), the app's instance
 /// record (as `features::backend::launch_spec` gives a local agent), and the
@@ -1092,6 +1116,38 @@ mod tests {
 
     use super::{ModeAction, mode_action, queued_until};
     use super::{ReadFailure, ReadOutcome, Report, Settled, credentials_settled};
+
+    #[test]
+    fn git_owner_is_only_on_the_direct_rpc_child() {
+        for prefix in [
+            ["wsl.exe", "-d", "Ubuntu", "--exec"],
+            ["docker", "exec", "-i", "workspace"],
+        ] {
+            let launch = prefix.map(str::to_string);
+            let spec =
+                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
+                    .unwrap();
+            let child = super::direct_agent_spec(&spec);
+            let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
+            assert!(!spec.args.iter().any(|arg| arg == owner));
+            let env = child.args.iter().position(|arg| arg == "env").unwrap();
+            let shell = child
+                .args
+                .iter()
+                .position(|arg| arg == "gentle-shell")
+                .unwrap();
+            assert_eq!(
+                &child.args[shell..shell + 3],
+                ["gentle-shell", "--mode", "rpc"]
+            );
+            let vars = &child.args[env + 1..shell];
+            assert!(
+                vars.iter()
+                    .any(|arg| arg == "GENTLE_SHELL_INTERACTIVE_HOST=1")
+            );
+            assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
+        }
+    }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {
         ReadOutcome::CredentialsReloaded(ReloadCredentials {
@@ -1497,6 +1553,102 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(starts(), 2, "one offer restarted the tab more than once");
         stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a resume is launching, the tab exposes the conversation it is
+    /// launching separately from `session_file` (which is still empty after
+    /// `pending_session` is taken); the launch identity clears once the launch
+    /// succeeds and `session_file` takes over.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_resuming_tab_keeps_its_launching_session_until_the_launch_ends(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = temp_dir("launch-session");
+        let program = args_launcher(&dir);
+        let conversation = dir.join("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+            assert_eq!(view.session_file(), None);
+            assert_eq!(view.launching_session(), Some(&conversation));
+        });
+        let started = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        assert!(started, "the resuming tab never started");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session_file(), Some(conversation.clone()));
+            assert_eq!(view.launching_session(), None);
+        });
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A resume launch abandoned without finishing (its task dropped, the
+    /// backend not running) no longer reports the conversation as launching,
+    /// so the open-tab checks don't count a tab that never launched it. A
+    /// `shutdown_backend` during the launch does not abandon it: it only stops
+    /// a running backend, and the launch still ends on its own.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_abandoned_resume_launch_stops_reporting_its_session(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("launch-abandoned");
+        let program = args_launcher(&dir);
+        let conversation = dir.join("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+            assert_eq!(view.launching_session(), Some(&conversation));
+            assert!(!view.shutdown_backend(), "nothing runs yet to shut down");
+            assert_eq!(view.launching_session(), Some(&conversation));
+            // The launch task goes and the tab is left with no backend.
+            view._io = gpui_kit::Task::ready(());
+            view.backend.status = BackendStatus::Exited(None);
+            assert_eq!(view.launching_session(), None);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A failed startup clears the launch identity too, so a session that
+    /// failed to launch does not stay blocked as open in its tab.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_failed_resume_launch_clears_its_launching_session(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("launch-fail");
+        let program = dir.join("missing-gentle-shell");
+        let conversation = dir.join("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+            assert_eq!(view.launching_session(), Some(&conversation));
+        });
+        let failed = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                matches!(view.backend.status, BackendStatus::Failed(_))
+            })
+        });
+        assert!(failed, "the tab with a missing launcher did not fail");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.launching_session(), None);
+            assert_eq!(view.session_file(), None);
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

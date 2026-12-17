@@ -137,7 +137,12 @@ impl Level {
 
     /// How long this level's show lasts.
     pub fn duration(self) -> Duration {
-        DURATION.mul_f32(self.end())
+        let end = self.end();
+        if end == 1. {
+            DURATION
+        } else {
+            DURATION.mul_f32(end)
+        }
     }
 }
 
@@ -615,7 +620,8 @@ mod tests {
         // The window only moves once the core starts gathering.
         assert_eq!(tremble(Level::of("medium").unwrap()), 0.);
         assert!(tremble(Level::of("high").unwrap()) > 0.);
-        // Max keeps its full length.
+        // Full-length levels keep the exact duration.
+        assert_eq!(levels[4].duration(), super::DURATION);
         assert_eq!(MAX.duration(), super::DURATION);
     }
 

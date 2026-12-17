@@ -119,6 +119,7 @@ impl Render for UsageView {
                         .child(
                             ui::segmented_icons(
                                 "usage-tab",
+                                language::text(cx, "usage.title"),
                                 &tabs,
                                 Some(if self.tab == Tab::Usage { 0 } else { 1 }),
                                 cx.listener(|this, index: &usize, _, cx| {
@@ -130,6 +131,7 @@ impl Render for UsageView {
                         )
                         .child(
                             ActionButton::new("usage-close")
+                                .aria_label(language::text(cx, "ui.close"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

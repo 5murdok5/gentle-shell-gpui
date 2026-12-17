@@ -1103,6 +1103,9 @@ impl ChangesView {
         let tools = group == ChangeGroup::Staged;
         h_flex()
             .id(SharedString::from(format!("{id}-fold")))
+            .role(Role::Button)
+            .aria_label(language::text(cx, label))
+            .aria_expanded(!folded)
             .group(HEADER_GROUP)
             .w_full()
             .h(rems(ROW_HEIGHT / 16.))
@@ -1165,6 +1168,7 @@ impl ChangesView {
                 }
             })
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(group, cx)))
+            .test_support()
             .into_any_element()
     }
 
@@ -1205,6 +1209,7 @@ impl ChangesView {
                 collapsed,
             } => self
                 .render_dir(*group, dir, *count, *collapsed, cx)
+                .test_support()
                 .into_any_element(),
             Line::Entry {
                 group,
@@ -1244,6 +1249,9 @@ impl ChangesView {
         let key = (group, dir.to_string());
         h_flex()
             .id(SharedString::from(format!("changes-dir-{group:?}-{dir}")))
+            .role(Role::Button)
+            .aria_label(dir.to_string())
+            .aria_expanded(!collapsed)
             .h(rems(ROW_HEIGHT / 16.))
             .w_full()
             .px_1p5()
@@ -1398,6 +1406,9 @@ impl ChangesView {
         h_flex()
             .id(SharedString::from(id.clone()))
             .debug_selector(move || id)
+            .role(Role::ListBoxOption)
+            .aria_label(tip.clone())
+            .aria_selected(selected)
             .w_full()
             .h(rems(ROW_HEIGHT / 16.))
             .pl(rems((6. + indent) / 16.))
@@ -2151,13 +2162,12 @@ mod tests {
         let machine = crate::features::remote::Runner::over("studio", connection.unwrap());
         let there = Folder::on(machine, "/home/me/app");
         let root = std::env::temp_dir();
-        let (window, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = opened.clone();
@@ -2262,13 +2272,12 @@ mod tests {
             )
         });
         let root = std::env::temp_dir();
-        let (window, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = opened.clone();

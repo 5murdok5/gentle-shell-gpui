@@ -1431,6 +1431,7 @@ impl FileView {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
                     "file-view-mode",
+                    language::text(cx, "files.viewer.view_mode"),
                     &MdMode::LABELS,
                     Some(mode.index()),
                     !full_mode,
@@ -1445,6 +1446,7 @@ impl FileView {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
                     "file-view-diff-mode",
+                    language::text(cx, "files.viewer.diff_layout"),
                     &DIFF_LABELS,
                     DIFF_MODES.iter().position(|m| *m == current),
                     !full_mode,
@@ -1480,7 +1482,7 @@ impl FileView {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Save))
-                        .tooltip(ui::with_action_keys(&save_label, &Save, Some(CONTEXT), cx))
+                        .action_tooltip(save_label.clone(), &Save, Some(CONTEXT), cx)
                         .loading(saving)
                         .disabled(!dirty || saving)
                         .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),

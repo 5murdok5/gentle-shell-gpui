@@ -56,6 +56,12 @@ impl SettingsView {
         let (preview, previewing) = self.desk_fonts(cx);
         let header = h_flex()
             .id("reading-desk-toggle")
+            .role(Role::Button)
+            .aria_label(language::text(
+                cx,
+                "settings.appearance.reading_desk.section",
+            ))
+            .aria_expanded(open)
             .gap_2()
             .cursor_pointer()
             .child(
@@ -89,7 +95,8 @@ impl SettingsView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.fonts.desk_open = !this.fonts.desk_open;
                 cx.notify();
-            }));
+            }))
+            .test_support();
         let mut desk = v_flex().gap_2().pt_2().pb_3().child(header);
         if open {
             let interface = ui::default_interface(cx);

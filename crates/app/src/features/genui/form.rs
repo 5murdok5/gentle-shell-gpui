@@ -499,7 +499,11 @@ impl PanelView {
                     .children(error.map(problem))
                     .into_any_element();
             }
+            // The question names the group, so two questions' "Yes" stay apart.
             FieldType::Radio => v_flex()
+                .id(SharedString::from(format!("genui-choices-{}", field.id)))
+                .role(Role::ListBox)
+                .aria_label(field.label.clone())
                 .gap_0p5()
                 .children(field.options.iter().enumerate().map(|(i, option)| {
                     let on = choice.as_str() == Some(option.value.as_str());
@@ -508,6 +512,9 @@ impl PanelView {
                     h_flex()
                         .id((SharedString::from(format!("genui-radio-{}", field.id)), i))
                         .debug_selector(move || selector)
+                        .role(Role::ListBoxOption)
+                        .aria_label(option.label.clone())
+                        .aria_selected(on)
                         .gap_2()
                         .min_h(rems(24. / 16.))
                         .py_0p5()
@@ -540,11 +547,17 @@ impl PanelView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.pick_option(&id, json!(value), window, cx)
                         }))
+                        .test_support()
                 }))
                 .into_any_element(),
             FieldType::Select | FieldType::Multiselect => {
                 let multiple = field.kind == FieldType::Multiselect;
                 h_flex()
+                    .id(SharedString::from(format!("genui-choices-{}", field.id)))
+                    // GPUI can't mark a list box multi-select: several picks
+                    // are a group of checkboxes, one pick a list box.
+                    .role(if multiple { Role::Group } else { Role::ListBox })
+                    .aria_label(field.label.clone())
                     .flex_wrap()
                     .gap_1p5()
                     .children(field.options.iter().enumerate().map(|(i, option)| {
@@ -560,6 +573,14 @@ impl PanelView {
                         h_flex()
                             .id((SharedString::from(format!("genui-pill-{}", field.id)), i))
                             .debug_selector(move || selector)
+                            .aria_label(option.label.clone())
+                            .map(|d| {
+                                if multiple {
+                                    d.role(Role::CheckBox).aria_toggled(on.into())
+                                } else {
+                                    d.role(Role::ListBoxOption).aria_selected(on)
+                                }
+                            })
                             .gap_1()
                             .px_2p5()
                             .min_h(rems(26. / 16.))
@@ -597,6 +618,7 @@ impl PanelView {
                                     this.pick_option(&id, json!(value), window, cx)
                                 }
                             }))
+                            .test_support()
                     }))
                     .into_any_element()
             }

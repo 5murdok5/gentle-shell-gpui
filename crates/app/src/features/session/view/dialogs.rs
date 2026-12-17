@@ -116,7 +116,7 @@ impl SessionView {
         let (title, current) = split_current(
             review
                 .as_ref()
-                .map_or(raw_title, |(title, _)| title.as_str()),
+                .map_or(raw_title, |(title, _, _)| title.as_str()),
         );
         let title = if title.is_empty() {
             language::text(cx, "session.dialogs.choose")
@@ -200,21 +200,30 @@ impl SessionView {
                                 .small()
                                 .when(primary, |b| b.primary())
                                 .selected(selected)
+                                .when(selected, |b| b.aria_active_descendant())
                                 .label(option.clone())
                                 .on_click(choose),
                         );
                         continue;
                     }
                     let label = match &review {
-                        Some((_, labels)) => labels[i].clone(),
+                        Some((_, labels, _)) => labels[i].clone(),
                         None => checkbox
                             .map_or(option.as_str(), |(_, rest)| rest)
                             .to_string(),
                     };
-                    let is_current = current.is_some_and(|c| option_matches(option, c));
+                    let is_current = match &review {
+                        Some((_, _, Some(index))) => i == *index,
+                        _ => current.is_some_and(|c| option_matches(option, c)),
+                    };
                     rows = rows.child(
                         ui::option_row(("option", i), selected)
                             .debug_selector(move || format!("dialog-option-{i}"))
+                            .aria_label(label.clone())
+                            // Selected is what is checked (or in force); the
+                            // keyboard's row is the active one.
+                            .aria_selected(checkbox.map_or(is_current, |(checked, _)| checked))
+                            .when(selected, |this| this.aria_active_descendant())
                             .when_some(checkbox, |this, (checked, _)| {
                                 this.child(checkbox_box(checked))
                             })
@@ -225,7 +234,8 @@ impl SessionView {
                                 )
                             })
                             .when(i < 9, |this| this.child(ui::kbd(format!("{}", i + 1))))
-                            .on_click(choose),
+                            .on_click(choose)
+                            .test_support(),
                     );
                 }
                 v_flex()
@@ -564,7 +574,13 @@ fn option_matches(option: &str, current: &str) -> bool {
 
 /// Pi selects carry plain strings, not action IDs. Recognize only the known
 /// host copy, never a position alone. Unknown versions display verbatim.
-fn review_labels(title: &str, options: &[String], cx: &App) -> Option<(String, Vec<String>)> {
+/// Gives the heading, the options' labels and, for the permission, which
+/// option is in force.
+fn review_labels(
+    title: &str,
+    options: &[String],
+    cx: &App,
+) -> Option<(String, Vec<String>, Option<usize>)> {
     let catalog = language::catalog();
     let wire = |key| catalog.text("en", key);
     let allow = "session.review.permission_allow";
@@ -590,7 +606,7 @@ fn review_labels(title: &str, options: &[String], cx: &App) -> Option<(String, V
                 language::text(cx, "session.review.permission_current").replace("{}", &labels[index]),
                 language::text(cx, "session.review.permission_scope"),
             ].join("\n");
-            Some((heading, labels))
+            Some((heading, labels, Some(index)))
         }
         [_, _, session] if title.contains("\nOwnership: The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host.") => {
             let effect = "session.review.permission_effect";
@@ -599,7 +615,7 @@ fn review_labels(title: &str, options: &[String], cx: &App) -> Option<(String, V
             }
             let mut labels = options.to_vec();
             labels[2] = format!("3. {}\n{}", language::text(cx, allow), language::text(cx, effect));
-            Some((title.to_owned(), labels))
+            Some((title.to_owned(), labels, None))
         }
         _ => None,
     }
@@ -626,11 +642,12 @@ mod tests {
             for (index, current) in options.iter().enumerate() {
                 let title = format!("RDD review permission — C:\\repo\\prueba\nCurrent: {current}\nAllow eligible reviews without asking in this session, including sibling worktrees of this clone. Does not authorize delivery.");
                 language::use_for_test("en", cx);
-                let (heading, labels) = review_labels(&title, &options, cx).unwrap();
+                let (heading, labels, in_force) = review_labels(&title, &options, cx).unwrap();
                 assert_eq!(heading, title);
                 assert_eq!(labels, options);
+                assert_eq!(in_force, Some(index));
                 language::use_for_test("es", cx);
-                let (heading, labels) = review_labels(&title, &options, cx).unwrap();
+                let (heading, labels, _) = review_labels(&title, &options, cx).unwrap();
                 assert_eq!(labels, spanish);
                 assert_eq!(heading, format!("Permiso de revisión de RDD — C:\\repo\\prueba\nActual: {}\nPermite las revisiones sin volver a preguntar en esta sesión, incluidos los demás árboles de trabajo de este clon. No autoriza la publicación de cambios.", spanish[index]));
                 assert!(review_labels("Unrelated", &options, cx).is_none());
@@ -646,7 +663,7 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             language::use_for_test("es", cx);
-            let (heading, labels) = review_labels(title, &options, cx).unwrap();
+            let (heading, labels, _) = review_labels(title, &options, cx).unwrap();
             assert_eq!(heading, title);
             assert_eq!(labels[..2], options[..2]);
             assert_eq!(labels[2], "3. Autorizar siempre (esta sesión y este repositorio)\nEfecto: Revisa este cambio y permite futuras revisiones en esta sesión y este repositorio. Puedes revocar el permiso en cualquier momento.");

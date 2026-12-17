@@ -105,6 +105,8 @@ pub(super) fn panel(
     let action = |id: &'static str, label: String| {
         div()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
             .debug_selector(move || id.into())
             .flex_none()
             .px_2()
@@ -154,28 +156,32 @@ pub(super) fn panel(
                     .ml_auto()
                     .gap_2()
                     .when(unread > 0, |d| {
-                        d.child(action("notices-read", mark_all_read).on_click(cx.listener(
-                            move |_, _, _, cx| {
-                                read_store.update(cx, |s, cx| {
-                                    s.mark_all_read();
+                        d.child(
+                            action("notices-read", mark_all_read)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    read_store.update(cx, |s, cx| {
+                                        s.mark_all_read();
+                                        cx.notify();
+                                    });
                                     cx.notify();
-                                });
-                                cx.notify();
-                            },
-                        )))
+                                }))
+                                .test_support(),
+                        )
                     })
                     .child(
                         // Nothing is left to read: close the list instead of
                         // leaving an empty card open.
-                        action("notices-clear", clear).on_click(cx.listener(
-                            move |state: &mut PopoverState, _, window, cx| {
-                                clear_store.update(cx, |s, cx| {
-                                    s.clear();
-                                    cx.notify();
-                                });
-                                state.dismiss(window, cx);
-                            },
-                        )),
+                        action("notices-clear", clear)
+                            .on_click(cx.listener(
+                                move |state: &mut PopoverState, _, window, cx| {
+                                    clear_store.update(cx, |s, cx| {
+                                        s.clear();
+                                        cx.notify();
+                                    });
+                                    state.dismiss(window, cx);
+                                },
+                            ))
+                            .test_support(),
                     ),
             )
         });
@@ -220,6 +226,9 @@ pub(super) fn panel(
             }
             h_flex()
                 .id(("notice", id as usize))
+                .role(Role::ListBoxOption)
+                .aria_label(notice.message.clone())
+                .aria_selected(i == cursor)
                 .w_full()
                 .items_start()
                 .gap_2p5()
@@ -274,6 +283,7 @@ pub(super) fn panel(
                         .rounded_full()
                         .when(!notice.read, |d| d.bg(ui::petal())),
                 )
+                .test_support()
         });
         let scroll = keys.scroll(cx);
         div()

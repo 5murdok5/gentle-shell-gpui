@@ -37,9 +37,7 @@ impl Listener {
     /// Listen at `paths`' endpoint, replacing one a server that is gone left
     /// behind; refused while a server answers there.
     pub fn bind(paths: &Paths) -> Result<Self> {
-        if connect(paths).is_ok() {
-            bail!("a server already listens at {}", paths.endpoint.display());
-        }
+        ensure_available(paths)?;
         let _ = std::fs::remove_file(&paths.endpoint);
         #[cfg(unix)]
         {
@@ -89,6 +87,14 @@ impl Drop for Listener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.endpoint);
     }
+}
+
+/// Refuse an endpoint still served by an older server that ignores the lock.
+pub fn ensure_available(paths: &Paths) -> Result<()> {
+    if connect(paths).is_ok() {
+        bail!("a server already listens at {}", paths.endpoint.display());
+    }
+    Ok(())
 }
 
 /// Join the server at `paths`' endpoint. On Windows the token line is

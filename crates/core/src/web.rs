@@ -70,7 +70,9 @@ pub fn loopback_url(text: &str) -> Option<String> {
         host.to_ascii_lowercase().as_str(),
         "localhost" | "127.0.0.1" | "::1"
     )
-    .then_some(url)
+    // A placeholder (`localhost:${PORT}`, `:PORT`) is no address to open.
+    .then(|| loadable_url(&url).map(|_| url))
+    .flatten()
 }
 
 /// Whether two URLs show the same page, so one browser card serves both: the
@@ -94,9 +96,67 @@ pub fn same_page(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
+/// `url` as a web view can load it: parsed and written back by the URL
+/// standard (spaces and non-ASCII percent-encoded, the host punycoded), or
+/// `None` when it isn't an absolute URL (empty, a bare word, a host or port
+/// no parser accepts). WebKit aborts the app on a URL it can't parse (wry
+/// unwraps the `NSURL`), so nothing reaches a web view without this.
+pub fn loadable_url(url: &str) -> Option<String> {
+    url::Url::parse(url).ok().map(String::from)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{http_url, loopback_url, same_page};
+    use super::{http_url, loadable_url, loopback_url, same_page};
+
+    #[test]
+    fn a_web_view_only_gets_urls_it_can_parse() {
+        // Valid pages load as they are.
+        for url in [
+            "about:blank",
+            "about:blank#x",
+            "http://localhost:5173/",
+            "http://127.0.0.1:59156/fGw3aH90/",
+            "http://[::1]:4000/",
+            "https://example.com/docs?q=1#top",
+            "gentleui://localhost/page",
+            "http://gentleui.localhost/page",
+            // Scheme rules belong to whoever opens the page, not here.
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(loadable_url(url).as_deref(), Some(url), "{url}");
+        }
+        // What the URL standard fixes up is sent fixed up: spaces and
+        // non-ASCII percent-encoded, the host punycoded and lowercased.
+        for (url, loaded) in [
+            ("https://example.com/a b", "https://example.com/a%20b"),
+            (
+                "https://example.com/ñandú",
+                "https://example.com/%C3%B1and%C3%BA",
+            ),
+            ("https://exämple.com/", "https://xn--exmple-cua.com/"),
+            ("HTTP://LocalHost:3000", "http://localhost:3000/"),
+            (" http://localhost:3000/ ", "http://localhost:3000/"),
+        ] {
+            assert_eq!(loadable_url(url).as_deref(), Some(loaded), "{url}");
+        }
+        // WebKit can't parse these (wry would abort the app).
+        for url in [
+            "",
+            "   ",
+            "garbage",
+            "https://",
+            "http://exa mple.com/",
+            "http://foo|bar.com/",
+            "http://[::1",
+            // A tool printing a template literal, `http://localhost:${PORT}`,
+            // as `loopback_url` picks it out.
+            "http://localhost:$",
+            "http://localhost:3000│",
+        ] {
+            assert_eq!(loadable_url(url), None, "{url:?}");
+        }
+    }
 
     #[test]
     fn one_page_whatever_the_trailing_slash_or_host_case() {
@@ -171,6 +231,22 @@ mod tests {
         assert_eq!(loopback_url("http://user@localhost:3000"), None);
         assert_eq!(loopback_url("localhost:3000"), None);
         assert_eq!(loopback_url("http://"), None);
+    }
+
+    #[test]
+    fn placeholders_in_output_open_no_page() {
+        // A template literal or a README the agent printed is not a server.
+        for text in [
+            "listening on `http://localhost:${PORT}`",
+            "open http://localhost:PORT",
+            "http://127.0.0.1:%d",
+        ] {
+            assert_eq!(loopback_url(text), None, "{text}");
+        }
+        assert_eq!(
+            loopback_url("ready on http://localhost:3000"),
+            Some("http://localhost:3000".into())
+        );
     }
 
     #[test]

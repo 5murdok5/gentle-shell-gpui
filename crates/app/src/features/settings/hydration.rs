@@ -48,6 +48,7 @@ impl SettingsView {
             !reminder.enabled,
             ui::segmented(
                 "hydration-every",
+                language::text(cx, "settings.notifications.hydration.every"),
                 &every,
                 INTERVALS.iter().position(|m| *m == reminder.every_minutes),
                 cx.listener(|_, index: &usize, _, cx| {

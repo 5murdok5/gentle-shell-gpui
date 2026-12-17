@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    App, BorderStyle, Bounds, Corners, Pixels, Point, RenderImage, ShapedLine, Size, TextAlign,
-    Window, point, px, quad, size,
+    App, BorderStyle, Bounds, ContentMask, Corners, Pixels, Point, RenderImage, ShapedLine, Size,
+    TextAlign, Window, point, px, quad, size,
 };
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::square::{Square, Wide};
@@ -27,6 +27,57 @@ pub(super) type PathBounds = Vec<(Bounds<Pixels>, usize)>;
 /// The pasted image whose path the pointer is on, and the rectangle it
 /// is on: for its card.
 pub(super) type Hovered = (usize, Bounds<Pixels>);
+
+/// The pasted paths the visible rows show, kept from the last frame: looked
+/// for again when the rows or the paths change, not on each repaint.
+#[derive(Default)]
+pub(super) struct PathSpans {
+    key: Option<u64>,
+    spans: Vec<PathSpan>,
+}
+
+impl PathSpans {
+    /// The spans of the pasted `paths` in `rows`.
+    pub(super) fn get(&mut self, rows: &[Row<Square>], paths: &[PastedImage]) -> &[PathSpan] {
+        let key = spans_key(rows, paths);
+        if self.key != Some(key) {
+            self.spans = path_spans(rows, paths);
+            self.key = Some(key);
+        }
+        &self.spans
+    }
+}
+
+/// The pasted images of a frame, with where their paths were last found in
+/// the rows.
+pub(super) struct PastedPaths<'a> {
+    pub(super) images: &'a [PastedImage],
+    pub(super) spans: &'a mut PathSpans,
+}
+
+impl<'a> PastedPaths<'a> {
+    pub(super) fn new(images: &'a [PastedImage], spans: &'a mut PathSpans) -> Self {
+        Self { images, spans }
+    }
+}
+
+/// What `path_spans` reads of the rows and of the pasted paths: the same
+/// key means the same spans.
+fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher as _};
+    let mut hash = DefaultHasher::new();
+    for cells in rows {
+        for square in &cells.inner {
+            square.c().hash(&mut hash);
+            std::mem::discriminant(&square.wide()).hash(&mut hash);
+            square.wrapline().hash(&mut hash);
+        }
+    }
+    for path in paths {
+        path.path.hash(&mut hash);
+    }
+    hash.finish()
+}
 
 /// Space around the card of a pasted picture.
 const CARD_PADDING: f32 = 3.;
@@ -57,8 +108,14 @@ pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<Pa
                     continue;
                 }
                 let c = square.c();
+                // A wide character takes the next cell too.
+                let width = if matches!(square.wide(), Wide::Wide) {
+                    2
+                } else {
+                    1
+                };
                 text.push(if c.is_control() { ' ' } else { c });
-                cells.push((last, col));
+                cells.push((last, col, width));
             }
             let wrapped = rows[last]
                 .inner
@@ -80,14 +137,14 @@ pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<Pa
                 }
                 let mut parts: Vec<(usize, usize, usize)> = Vec::new();
                 let mut end = None;
-                for (row, col) in cells[start..start + needle.len()].iter().copied() {
+                for (row, col, width) in cells[start..start + needle.len()].iter().copied() {
                     if end != Some((row, col)) {
                         parts.push((row, col, 0));
                     }
                     if let Some((_, _, count)) = parts.last_mut() {
-                        *count += 1;
+                        *count += width;
                     }
-                    end = Some((row, col + 1));
+                    end = Some((row, col + width));
                 }
                 spans.push(PathSpan { image, parts });
             }
@@ -110,7 +167,8 @@ pub(super) fn hovered_path(
 }
 
 /// Where a path's card (its header line and picture, `card` big) fits in
-/// the pane: under the path, or above it when the pane ends first.
+/// the pane: under the path, or above it when the pane ends first. A card
+/// wider than the pane gets the pane's width.
 fn card_bounds(path: Bounds<Pixels>, card: Size<Pixels>, pane: Bounds<Pixels>) -> Bounds<Pixels> {
     let pane_end = pane.origin + pane.size.into();
     let mut origin = point(
@@ -125,7 +183,7 @@ fn card_bounds(path: Bounds<Pixels>, card: Size<Pixels>, pane: Bounds<Pixels>) -
     }
     Bounds::new(
         point(origin.x.max(pane.origin.x), origin.y.max(pane.origin.y)),
-        card,
+        size(card.width.min(pane.size.width), card.height),
     )
 }
 
@@ -167,10 +225,10 @@ pub(super) fn paint_card(
         picture.index + 1,
         picture.natural,
     );
-    let header_width = px(header.chars().count() as f32 * f32::from(cell.width));
+    let line = shaped(&header, &picture.style);
     let card = card_bounds(
         over,
-        size(image.width.max(header_width), cell.height + image.height),
+        size(image.width.max(line.width()), cell.height + image.height),
         pane,
     );
     let panel = Bounds::new(
@@ -185,8 +243,10 @@ pub(super) fn paint_card(
         ui::petal_active(),
         BorderStyle::default(),
     ));
-    let line = shaped(&header, &picture.style);
-    let _ = line.paint(card.origin, cell.height, TextAlign::Left, None, window, cx);
+    // The header stays in the card, cut at the pane's edge in a narrow one.
+    window.with_content_mask(Some(ContentMask { bounds: card }), |window| {
+        let _ = line.paint(card.origin, cell.height, TextAlign::Left, None, window, cx);
+    });
     let at = card.origin + gpui_kit::point(px(0.), cell.height);
     let _ = window.paint_image(
         panel,
@@ -245,6 +305,18 @@ mod tests {
         assert_eq!(
             card_bounds(path, size(px(400.), px(36.)), pane).origin.x,
             px(0.)
+        );
+    }
+
+    /// A card wider than the pane (a long header in a narrow pane) gets the
+    /// pane's width: the header fits in the pane.
+    #[test]
+    fn the_card_of_a_pasted_picture_fits_a_narrow_pane() {
+        let pane = Bounds::new(point(px(10.), px(0.)), size(px(120.), px(100.)));
+        let path = Bounds::new(point(px(10.), px(0.)), size(px(80.), px(16.)));
+        assert_eq!(
+            card_bounds(path, size(px(400.), px(36.)), pane),
+            Bounds::new(point(px(10.), px(19.)), size(px(120.), px(36.)))
         );
     }
 

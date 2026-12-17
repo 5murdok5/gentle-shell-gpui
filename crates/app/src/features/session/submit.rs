@@ -243,6 +243,12 @@ impl SessionView {
     /// sends is what is on screen, which [`after_check`] guarantees is what the
     /// press asked for.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An edit of a queued message waits for `clear_queue`: a send now
+        // could queue ahead of the messages it queues again, so the draft
+        // stays, unsent, for another Enter once the edit is done.
+        if self.edit_waiting() {
+            return;
+        }
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);

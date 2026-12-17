@@ -277,8 +277,9 @@ impl SessionView {
     /// rail), the scroll thumb. Both come from the same estimate, so a mark
     /// sits where the thumb is when that message is at the top. Nothing
     /// while everything fits in the pane. The marks are painted in one
-    /// canvas with one hitbox; only the mark under the mouse is an element
-    /// (its tooltip and click).
+    /// canvas with one hitbox; only the mark under the mouse is a visible
+    /// element (its tooltip and click). Every other mark is an unseen node
+    /// with no hitbox, so screen readers and the driver still find it.
     pub(super) fn render_rail(
         &self,
         geometry: &RailGeometry,
@@ -428,6 +429,33 @@ impl SessionView {
         .bottom_0()
         .map(|d| if left { d.left_0() } else { d.right(px(2.)) })
         .w(px(16.));
+        // The marks the mouse is not on: nodes without a hitbox or a look,
+        // jumping to their message on an accessibility click only.
+        let glide = cx.entity().downgrade();
+        let unseen = rail_marks
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| Some(*at) != hovered)
+            .filter_map(|(at, mark)| {
+                let (ix, text) = marks.get(mark.last)?.clone();
+                let glide = glide.clone();
+                Some(
+                    side(div())
+                        .id(("rail-mark", ix))
+                        .role(Role::Button)
+                        .aria_label(text)
+                        .aria_toggled((Some(at) == active).into())
+                        .absolute()
+                        .top(px(mark.y))
+                        .w(px(16.))
+                        .h(px(9.))
+                        .mt(px(-4.))
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                            let _ = glide.update(cx, |this, cx| this.glide_to_item(ix, cx));
+                        })
+                        .test_support(),
+                )
+            });
         let pointed = hovered.and_then(|at| {
             let mark = rail_marks[at];
             let (ix, text) = marks.get(mark.last)?.clone();
@@ -435,6 +463,9 @@ impl SessionView {
             Some(
                 side(div())
                     .id(("rail-mark", ix))
+                    .role(Role::Button)
+                    .aria_label(text.clone())
+                    .aria_toggled(is_active.into())
                     .absolute()
                     .top(px(mark.y))
                     .w(px(16.))
@@ -458,7 +489,8 @@ impl SessionView {
                             .w(px(if is_active { 12. } else { 9. }))
                             .rounded_full()
                             .bg(if is_active { ui::accent() } else { ui::fg() }),
-                    ),
+                    )
+                    .test_support(),
             )
         });
         Some(
@@ -478,6 +510,7 @@ impl SessionView {
                 .child(thumb)
                 .children(follow)
                 .child(painted)
+                .children(unseen)
                 .children(pointed)
                 .into_any_element(),
         )
@@ -499,6 +532,8 @@ impl SessionView {
                 .child(
                     div()
                         .id("jump-down")
+                        .role(Role::Button)
+                        .aria_label(language::text(cx, "session.rail.latest_output"))
                         .size(rems(32. / 16.))
                         .flex()
                         .items_center()
@@ -515,7 +550,8 @@ impl SessionView {
                                 .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.start_glide(Target::End, cx)))
-                        .child(Icon::new(IconName::ArrowDown).small()),
+                        .child(Icon::new(IconName::ArrowDown).small())
+                        .test_support(),
                 )
                 .into_any_element(),
         )

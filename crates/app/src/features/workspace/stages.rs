@@ -259,14 +259,29 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => {
-                            if let Some((existing, _)) = this.stage_for(url, cx) {
-                                this.remove_stage(id, window, cx);
+                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
+                            // Another card shows it: a blank card gives way,
+                            // a page keeps its own.
+                            Some((existing, _)) if existing != id => {
+                                if panel.read(cx).url().is_empty() {
+                                    this.remove_stage(id, window, cx);
+                                } else {
+                                    // A maximized or zoomed card would keep
+                                    // hiding the one it asked for.
+                                    panel.update(cx, |panel, cx| panel.restore(cx));
+                                    if panel.read(cx).pane_zoomed()
+                                        && let Some(pane) = panel.read(cx).pane()
+                                    {
+                                        this.focus_pane(pane, window, cx);
+                                        this.toggle_pane_zoom(window, cx);
+                                    }
+                                }
                                 this.set_stage_shown(existing, true, window, cx);
-                            } else {
-                                panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx));
                             }
-                        }
+                            _ => {
+                                panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx))
+                            }
+                        },
                         BrowserEvent::ZoomPane => {
                             if let Some(pane) = panel.read(cx).pane() {
                                 this.focus_pane(pane, window, cx);
@@ -529,6 +544,17 @@ impl Workspace {
                 format!("no page named \"{tab}\" is open (see `gentle-browser tabs`)"),
             )
         };
+        // Only an http(s) page the web view can load opens: the page would
+        // stay where it was while the answer said it moved.
+        let refused = |url: &str| {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                Some(error("bad_url", "only http(s) pages open here"))
+            } else if gentle_core::web::loadable_url(url).is_none() {
+                Some(error("bad_url", "the browser can't load this URL"))
+            } else {
+                None
+            }
+        };
         match op {
             Op::Tabs => {
                 let _ = reply.send(ok(json!({ "tabs": self.browser_tabs(cx) })));
@@ -539,10 +565,8 @@ impl Workspace {
                 profile,
                 show,
             } => {
-                if let Some(url) = &url
-                    && !(url.starts_with("http://") || url.starts_with("https://"))
-                {
-                    let _ = reply.send(error("bad_url", "only http(s) pages open here"));
+                if let Some(answer) = url.as_deref().and_then(refused) {
+                    let _ = reply.send(answer);
                     return;
                 }
                 let profile = profile.as_deref().map(Profile::parse);
@@ -623,6 +647,12 @@ impl Workspace {
                     let _ = reply.send(not_found(&tab));
                     return;
                 };
+                if let Op::Goto { url, .. } = &other
+                    && let Some(answer) = refused(url)
+                {
+                    let _ = reply.send(answer);
+                    return;
+                }
                 match other {
                     Op::Close { .. } => {
                         self.remove_stage(id, window, cx);
@@ -1366,6 +1396,8 @@ fn tray_panel(
             d.child(
                 div()
                     .id("instances-hide-all")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "workspace.browser.hide_all"))
                     .px_2()
                     .h(rems(24. / 16.))
                     .flex()
@@ -1378,7 +1410,8 @@ fn tray_panel(
                     .child(language::text(cx, "workspace.browser.hide_all"))
                     .on_click(move |_, window, cx| {
                         let _ = workspace.update(cx, |this, cx| this.hide_all_stages(window, cx));
-                    }),
+                    })
+                    .test_support(),
             )
         });
     let pick = {
@@ -1394,15 +1427,18 @@ fn tray_panel(
             });
         }
     };
+    let new_page_label = language::text(cx, "browser.new_page");
     let new_page = ui::option_row("instances-new", cursor == 0)
+        .aria_label(new_page_label.clone())
         .debug_selector(|| "new-page".into())
         .on_hover(keys.hover(0))
         .child(Icon::new(IconName::Plus).xsmall())
-        .child(language::text(cx, "browser.new_page"))
+        .child(new_page_label)
         .on_click(cx.listener({
             let pick = pick.clone();
             move |state, _, window, cx| pick(None, state, window, cx)
-        }));
+        }))
+        .test_support();
     let rows = rows.into_iter().enumerate().map(|(i, row)| {
         let id = row.id;
         let icon = if row.design {
@@ -1446,6 +1482,9 @@ fn tray_panel(
                 // The row's text opens the card and closes the list.
                 v_flex()
                     .id(("instance-open", id as usize))
+                    .role(Role::ListBoxOption)
+                    .aria_label(row.title.clone())
+                    .aria_selected(i + 1 == cursor)
                     .debug_selector(move || format!("page-row-{id}"))
                     .flex_1()
                     .min_w_0()
@@ -1467,7 +1506,8 @@ fn tray_panel(
                             .text_color(ui::faint())
                             .truncate()
                             .child(meta),
-                    ),
+                    )
+                    .test_support(),
             )
             .child(
                 h_flex()
@@ -1552,9 +1592,15 @@ impl Selectable for TrayTrigger {
 }
 
 impl RenderOnce for TrayTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
             .id("instances-tray")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "workspace.browser.pages_opened"))
+            .aria_expanded(self.open)
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
             .debug_selector(|| "pages-tray".into())
             .relative()
             .size(rems(28. / 16.))
@@ -1595,6 +1641,7 @@ impl RenderOnce for TrayTrigger {
                         .child(self.count.to_string()),
                 )
             })
+            .test_support()
     }
 }
 
@@ -1633,11 +1680,10 @@ mod tests {
         test: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App),
     ) {
         cx.update(gpui_kit::init);
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
                 let root = std::env::temp_dir();
@@ -1803,6 +1849,102 @@ mod tests {
         assert!(cx.debug_bounds("address-error").is_none());
         ws.read_with(&cx, |w, cx| {
             assert_eq!(w.stages[0].panel.read(cx).url(), url)
+        });
+    }
+
+    #[gpui::test]
+    fn address_field_adds_the_scheme_the_user_left_out(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        open_blank(&mut cx);
+        cx.simulate_input("localhost:5173/app");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("address-error").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(
+                w.stages[0].panel.read(cx).url(),
+                "http://localhost:5173/app"
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn header_address_edits_into_another_page(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), None, true, window, cx)
+        });
+        click(&mut cx, "browser-address");
+        assert!(cx.debug_bounds("browser-address-edit").is_some());
+        // Escape gives the address back unchanged.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS)
+        });
+        // Enter on the same address reloads the page in its card. (The
+        // test platform types Enter's newline over a selection, so the
+        // cursor goes to the end first.)
+        click(&mut cx, "browser-address");
+        cx.simulate_keystrokes("right enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS)
+        });
+        // The whole URL comes selected: typing replaces it.
+        click(&mut cx, "browser-address");
+        cx.simulate_input("example.com/docs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages[0].panel.read(cx).url(), "https://example.com/docs")
+        });
+    }
+
+    /// The header's address of a page already open in another card shows
+    /// that card: this one keeps its own page, and no page gets two cards.
+    #[gpui::test]
+    fn header_address_of_an_open_page_shows_its_card(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, false, window, cx);
+            w.open_web(CANVAS.into(), None, true, window, cx);
+        });
+        click(&mut cx, "browser-address");
+        cx.simulate_input("example.com/docs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("browser-address-edit").is_none());
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            assert_eq!(w.stages[0].panel.read(cx).url(), "https://example.com/docs");
+            assert!(w.stages[0].shown);
+            assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
+            assert!(w.stages[1].shown);
+        });
+    }
+
+    #[gpui::test]
+    fn a_maximized_card_gives_way_to_the_page_it_asked_for(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, false, window, cx);
+            w.open_web(CANVAS.into(), None, true, window, cx);
+            let source = w.stages[1].panel.clone();
+            source.update(cx, |panel, cx| panel.maximize(window, cx));
+        });
+        click(&mut cx, "browser-address");
+        cx.simulate_input("example.com/docs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |w, cx| {
+            assert!(w.stages[0].shown);
+            assert!(!w.stages[1].panel.read(cx).is_maximized());
+            assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
         });
     }
 
@@ -3220,6 +3362,47 @@ mod tests {
             assert!(panel.is_driven());
             assert_eq!(panel.name(), Some("gentle-design"));
             assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
+    /// `gentle-browser open` and `goto` of a URL the web view can't load (a
+    /// `localhost:${PORT}` placeholder) answer `bad_url` and leave every card
+    /// as it was, instead of answering for the page that stayed. A non-http
+    /// URL keeps its own answer.
+    #[gpui::test]
+    fn the_browser_refuses_a_url_it_cant_load(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            browser_open(workspace, window, cx);
+            let placeholder = "http://localhost:${PORT}/";
+            let mut ask = |op: serde_json::Value| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                answer.try_recv().ok()
+            };
+            let unloadable =
+                json!({"error": {"kind": "bad_url", "message": "the browser can't load this URL"}});
+            assert_eq!(
+                ask(json!({"op": "open", "url": placeholder, "name": "dev"})),
+                Some(unloadable.clone())
+            );
+            assert_eq!(
+                ask(json!({"op": "open", "url": placeholder, "name": "gentle-design"})),
+                Some(unloadable.clone())
+            );
+            assert_eq!(
+                ask(json!({"op": "goto", "tab": "gentle-design", "url": placeholder})),
+                Some(unloadable)
+            );
+            assert_eq!(
+                ask(json!({"op": "goto", "tab": "gentle-design", "url": "file:///tmp/x"})),
+                Some(
+                    json!({"error": {"kind": "bad_url", "message": "only http(s) pages open here"}})
+                )
+            );
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert_eq!(workspace.stages[0].panel.read(cx).url(), CANVAS);
         });
     }
 
