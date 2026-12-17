@@ -255,20 +255,24 @@ fn prefix_writable(prefix: &Path) -> bool {
     dirs.iter().all(|d| writable(d))
 }
 
-/// The prefix Setup's `npm install -g` writes to (see `choose_prefix`),
-/// asking npm once for its global prefix.
-fn npm_install_destination(npm: &Path) -> Option<NpmDestination> {
+/// The prefix Setup's `npm install -g` writes to (see `choose_prefix`) and
+/// whether npm answered `prefix -g`, asking npm once.
+fn npm_install_destination(npm: &Path) -> (Option<NpmDestination>, bool) {
     let toolchain = toolchain_dir();
     let managed_node = toolchain.as_deref().map(|dir| dir.join("node"));
     let user_prefix = toolchain.as_deref().map(|dir| dir.join("npm-global"));
     let global = global_prefix(npm);
     let global_writable = global.as_deref().is_some_and(prefix_writable);
-    choose_prefix(
-        npm,
-        managed_node.as_deref(),
-        global,
-        global_writable,
-        user_prefix.as_deref(),
+    let known = global.is_some();
+    (
+        choose_prefix(
+            npm,
+            managed_node.as_deref(),
+            global,
+            global_writable,
+            user_prefix.as_deref(),
+        ),
+        known,
     )
 }
 
@@ -309,6 +313,19 @@ pub fn install_gentle_shell(log: &Log, words: &Words) -> Result<(), String> {
 struct NpmPlan {
     npm: PathBuf,
     destination: Option<NpmDestination>,
+    /// Whether `npm prefix -g` answered: a broken launcher is approved for
+    /// npm repair only then, even when the fallback destination is known.
+    global_known: bool,
+}
+
+/// Whether Setup's `npm install -g` would replace this broken launcher, and
+/// only when npm reported its global prefix (the refusal rule).
+fn npm_repairs(launcher: &Path, plan: &NpmPlan) -> bool {
+    plan.global_known
+        && plan
+            .destination
+            .as_ref()
+            .is_some_and(|destination| npm_install_replaces(launcher, destination))
 }
 
 /// What Setup decided and, when it needs npm, the executable and destination
@@ -328,9 +345,13 @@ fn installation_action_with(
     let resolve_npm = || {
         npm_cell
             .get_or_init(|| {
-                find_npm().map(|npm| NpmPlan {
-                    destination: npm_install_destination(&npm),
-                    npm,
+                find_npm().map(|npm| {
+                    let (destination, global_known) = npm_install_destination(&npm);
+                    NpmPlan {
+                        destination,
+                        npm,
+                        global_known,
+                    }
                 })
             })
             .as_ref()
@@ -346,11 +367,7 @@ fn installation_action_with(
     });
     let broken = found.filter(|launcher| !protected && launcher.version.is_none());
     let npm_global = broken.is_some_and(|launcher| {
-        resolve_npm().is_some_and(|plan| {
-            plan.destination.as_ref().is_some_and(|destination| {
-                npm_install_replaces(&launcher.spec.launcher, destination)
-            })
-        })
+        resolve_npm().is_some_and(|plan| npm_repairs(&launcher.spec.launcher, plan))
     });
     let stderr = found
         .filter(|launcher| launcher.version.is_none() && (protected || !npm_global))
@@ -946,6 +963,7 @@ mod tests {
             npm: Some(NpmPlan {
                 npm: npm.clone(),
                 destination: Some(NpmDestination::Global(prefix.clone())),
+                global_known: true,
             }),
         };
 
@@ -1387,6 +1405,34 @@ mod tests {
             Some("4.3.1")
         );
         assert_eq!(installer_pin("const OTHER = '1';"), None);
+    }
+
+    #[test]
+    fn broken_launcher_is_refused_when_npm_prefix_query_fails() {
+        let dir = TempDir::new("gs-prefix-fail");
+        let prefix = dir.path.join("toolchain").join("npm-global");
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        write_broken_launcher(&launcher);
+        let plan = NpmPlan {
+            npm: dir.path.join("npm"),
+            destination: Some(NpmDestination::User(prefix.clone())),
+            global_known: false,
+        };
+        assert!(
+            !npm_repairs(&launcher, &plan),
+            "a failed npm prefix query must not approve repairing a broken launcher"
+        );
+        let known = NpmPlan {
+            global_known: true,
+            ..plan
+        };
+        assert!(npm_repairs(&launcher, &known));
     }
 
     #[test]
